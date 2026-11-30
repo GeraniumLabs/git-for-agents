@@ -387,6 +387,20 @@ export default {
       return Response.json({ error: "not found" }, { status: 404 });
     }
 
+    // Clear an account's plan (a login, or org:<slug>): back to Free, forgetting its Stripe customer.
+    // For rows left over from a Stripe sandbox, whose customer the live account doesn't have.
+    if (path.startsWith("/api/admin/plans/") && req.method === "DELETE") {
+      const user = await sessionUser(env, req);
+      const allowed = (await isAdmin(env, req)) || (!!user && logins(env.LOOM_OWNERS).includes(user.login.toLowerCase()));
+      if (!allowed) return Response.json({ error: user ? "only the site's owners can do this" : "sign in first" }, { status: user ? 403 : 401 });
+      const account = decodeURIComponent(path.slice("/api/admin/plans/".length)).toLowerCase();
+      if (!account) return Response.json({ error: "name an account" }, { status: 400 });
+      const r = await registry(env).fetch(`https://do/registry/plan?login=${encodeURIComponent(account)}`, { method: "DELETE" }).then((r) => r.json<{ cleared: boolean; owned: { name: string }[] }>());
+      const plan = await accountPlan(env, account);
+      for (const p of r.owned ?? []) await (await coordinator(env, p.name)).fetch("https://do/plan", { method: "POST", body: JSON.stringify({ plan }) });
+      return Response.json({ account, cleared: r.cleared, plan, projects: (r.owned ?? []).length });
+    }
+
     // The admin page's report: signups and usage, for the server's owners (LOOM_OWNERS) or the admin token.
     if (path === "/api/admin/overview" && req.method === "GET") {
       const user = await sessionUser(env, req);

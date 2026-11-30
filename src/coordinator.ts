@@ -907,6 +907,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
           const owned = this.ownedBy(login);
           return json({ ...(r ?? { login, plan: "free", status: null, customer: null, subscription: null, renews: null }), owned });
         }
+        // An admin clears a plan row (say, one left from a Stripe sandbox), so the account is back on Free with no customer.
+        if (m === "DELETE") {
+          const login = (url.searchParams.get("login") ?? "").toLowerCase();
+          const gone = this.sql.exec("DELETE FROM plans WHERE login = ?", login).rowsWritten > 0;
+          return json({ cleared: gone, owned: this.ownedBy(login) });
+        }
         const u = body as PlanRow & { at: number };
         const r = this.sql.exec("SELECT event_at FROM plans WHERE login = ?", u.login).toArray()[0];
         // Stripe doesn't promise order: an older event never undoes a newer one.
