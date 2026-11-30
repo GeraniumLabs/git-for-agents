@@ -1006,6 +1006,17 @@ test("the free plan has three projects, one of them private, and unlimited agent
   await webhook({ type: "customer.subscription.deleted", created: created + 10, data: { object: { id: "sub_e2e", status: "canceled", customer: "cus_e2e", metadata: { app: "loom", login } } } });
   assert.equal((await (await as("GET", "/api/billing")).json()).plan, "free");
   assert.equal((await (await as("GET", `/api/projects/${first}/overview`)).json()).project.limits.checkMinutes, 30);
+
+  // An admin clears a leftover plan row, customer and all.
+  await webhook({ type: "checkout.session.completed", created: created + 20, data: { object: { mode: "subscription", client_reference_id: login, metadata: { app: "loom", login }, customer: "cus_old", subscription: "sub_old" } } });
+  assert.equal((await (await as("GET", "/api/billing")).json()).plan, "pro");
+  assert.equal((await fetch(`${url}/api/admin/plans/${login}`, { method: "DELETE" })).status, 401);
+  const cleared = await (await fetch(`${url}/api/admin/plans/${login}`, { method: "DELETE", headers: { authorization: `Bearer ${env.LOOM_ADMIN_TOKEN}` } })).json();
+  assert.equal(cleared.cleared, true);
+  const after = await (await as("GET", "/api/billing")).json();
+  assert.equal(after.plan, "free");
+  assert.equal(after.manage, false, "the old customer is forgotten");
+  assert.equal((await (await as("GET", `/api/projects/${first}/overview`)).json()).project.limits.checkMinutes, 30);
 });
 
 test("an organization: people invited once are members of all its projects, its owners own them, and it has its own plan", { skip: !url, timeout: 90_000 }, async () => {
