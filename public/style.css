@@ -570,6 +570,8 @@ a.tile-link:hover span { color: var(--accent); text-decoration: underline; }
 .tasks-tools .seg { float: none; }
 .tasks-tools .seg button { padding: 3px 10px; font-size: var(--fs-12_5); margin-top: 0; }
 .tasks-tools input { flex: 1; min-width: 160px; }
+.pill.pri-urgent { color: #fff; background: var(--bad); font-weight: 600; } .pill.pri-high { color: var(--warn); border: 1px solid currentColor; }
+.pri-pick select { margin-left: 4px; }
 table.dir.tasks td:first-child { min-width: 220px; }
 table.dir.tasks .mono { font-size: var(--fs-11_5); }
 #detail:has(table.tasks) { width: min(1100px, 96vw); }
