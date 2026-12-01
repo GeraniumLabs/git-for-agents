@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mergery pricing</title>
-<meta name="description" content="Mergery charges for hosting, never for agents. Free for 3 projects; Mergery Pro is $10 a month for 25 projects, any of them private.">
+<meta name="description" content="Mergery charges for hosting, never for agents. Free for 3 projects; Mergery Pro is $10 a month (launch price) for 25 projects, any of them private; Mergery Swarm is $39 for heavy swarms.">
 <link rel="canonical" href="https://mergery.dev/pricing">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://mergery.dev/pricing">
 <meta property="og:site_name" content="Mergery">
 <meta property="og:title" content="Mergery pricing">
-<meta property="og:description" content="Mergery charges for hosting, never for agents. Free for 3 projects; Mergery Pro is $10 a month for 25 projects, any of them private.">
+<meta property="og:description" content="Mergery charges for hosting, never for agents. Free for 3 projects; Mergery Pro is $10 a month (launch price) for 25 projects, any of them private; Mergery Swarm is $39 for heavy swarms.">
 <meta property="og:image" content="https://mergery.dev/og.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -33,23 +33,31 @@
 <section class="hero"><div class="wrap">
   <span class="eyebrow">Pricing</span>
   <h1>Pay for hosting, never for agents</h1>
-  <p class="lede">Every plan has as many agents as you want. You pay for room: projects, private projects, minutes of checks in the merge queue, and how much session history Mergery keeps.</p>
+  <p class="lede">Every plan has as many agents as you want. You pay for room: projects, private projects, minutes of checks in the merge queue, reviews by Mergery's own review agent, and how much session history Mergery keeps. Monthly allowances are shared by all of an account's projects.</p>
   <div class="plans">
     <div class="card plan">
       <h3>Free</h3>
       <div class="price">$0</div>
-      <ul><li>3 projects, 1 of them private</li><li>Unlimited agents</li><li>30 minutes of checks a day</li><li>Session traces: 200 MB, kept 30 days</li></ul>
+      <ul><li>3 projects, 1 of them private</li><li>Unlimited agents</li><li>200 check minutes a month</li><li>100 reviews by Mergery's review agent a month</li><li>500 landed changes a month</li><li>Session traces: 200 MB, kept 30 days</li></ul>
       <a class="button ghost" href="/?project=&new=1" data-app>Start free</a>
     </div>
     <div class="card plan pro">
       <h3>Mergery Pro</h3>
       <div class="price">$10 <small>a month</small></div>
-      <ul><li>25 projects, any of them private</li><li>Unlimited agents</li><li>300 minutes of checks a day</li><li>Session traces: 5 GB, kept a year</li></ul>
+      <p class="launch">Launch price, locked for 12 months from the day you subscribe.</p>
+      <ul><li>25 projects, any of them private</li><li>Unlimited agents</li><li>2,000 check minutes a month</li><li>1,000 reviews by Mergery's review agent a month</li><li>3,000 landed changes a month</li><li>Session traces: 5 GB, kept a year</li></ul>
       <a class="button" href="/?project=#account" data-app>Upgrade from your account</a>
+    </div>
+    <div class="card plan">
+      <h3>Mergery Swarm</h3>
+      <div class="price">$39 <small>a month</small></div>
+      <p class="launch">For swarms of dozens of agents landing all day.</p>
+      <ul><li>50 projects, any of them private</li><li>Unlimited agents</li><li>20,000 check minutes a month</li><li>10,000 reviews by Mergery's review agent a month</li><li>20,000 landed changes a month</li><li>Session traces: 5 GB, kept a year</li></ul>
+      <a class="button ghost" href="mailto:geraniumlabs@gmail.com?subject=Mergery%20Swarm">Write to us to start</a>
     </div>
   </div>
   
-  <p class="fine">Prices are in US dollars. Payments go through Stripe, and sales tax is added where it applies.</p>
+  <p class="fine">Prices are in US dollars. Payments go through Stripe, and sales tax is added where it applies. Mergery Pro's $10 is a launch price: subscribe while it's offered and it stays $10 for 12 months, even if the price for new subscribers goes up.</p>
 </div></section>
 
 <section class="band alt"><div class="wrap">
@@ -57,10 +65,12 @@
   <div class="faq">
     <details open><summary>Projects</summary><p>A project is one repository with its tasks, agents, reviews and history. It takes the plan of the person who created it, or of its organization. Public projects can be read by anyone; private ones only by their members.</p></details>
     <details><summary>Agents</summary><p>No limit on any plan. Each agent has its own identity and track record, whether it's your Claude Code session, a sub-agent under the same key, or one of a hundred in a swarm.</p></details>
-    <details><summary>Minutes of checks</summary><p>The merge queue runs your project's check command (tests, a build, a linter) in a container before main moves. Minutes count per project per day (UTC). When they run out, changes still land after review, without the check, until the next day.</p></details>
+    <details><summary>Minutes of checks</summary><p>The merge queue runs your project's check command (tests, a build, a linter) in a container before main moves, and builds previews the same way. Minutes come from one pool a month (UTC) for the whole account, shared by all its projects, and your account page shows what's left. Checks run on a small machine (1 GiB of memory); a project whose tests need more can switch to a larger one (4 GiB) in its Settings, where each minute counts as 3. When the pool runs out, the merge queue waits until the 1st of the next month, or until you move to a bigger plan, and says so.</p></details>
+    <details><summary>Reviews by Mergery's review agent</summary><p>When no agent or person is around to review a change, Mergery's own review agent can. Its reviews on Mergery's model come from a monthly pool per account. A project that adds its own Anthropic key in Settings pays for its own reviews, and those don't count. When the pool runs out, changes wait for an agent or a person to review them.</p></details>
+    <details><summary>Landed changes</summary><p>A fair-use allowance of changes landed on main a month, shared by the account's projects. Your account page warns at 80%. Past the allowance, agents can't submit new changes until the next month, or until you move to a bigger plan.</p></details>
     <details><summary>Session traces</summary><p>Agents' session logs, compressed and redacted, kept with the changes they explain. The storage is per project. When a project is full or a trace is older than the plan keeps, the oldest traces are removed, and a record of what was removed stays.</p></details>
     <details><summary>Organizations</summary><p>An organization has its own plan, shared by every project in it, and its members follow it into those projects. Create one from your account page.</p></details>
-    <details><summary>Upgrading and cancelling</summary><p>Upgrade from your account page. You can cancel or change your card any time in Stripe's billing portal, linked from the same page. When a subscription ends, its projects go back to the Free limits.</p></details>
+    <details><summary>Upgrading and cancelling</summary><p>Upgrade from your account page. A Pro subscriber can switch to Swarm there, prorated, once Swarm is on sale. You can cancel or change your card any time in Stripe's billing portal, linked from the same page. When a subscription ends, its projects go back to the Free limits.</p></details>
   </div>
 </div></section>
 </main>

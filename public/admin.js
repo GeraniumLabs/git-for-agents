@@ -75,7 +75,7 @@
           <td class="${p.firstSeenEstimated ? "est" : ""}" title="${p.firstSeenEstimated ? "estimated" : "first sign-in"}">${date(p.firstSeen)}</td>
           <td>${ago(p.lastActive)}</td>
           <td class="n">${p.signIns || ""}</td>
-          <td>${p.plan === "pro" ? `<span class="tag pro">Pro${p.planStatus && p.planStatus !== "active" ? ` · ${esc(p.planStatus)}` : ""}</span>` : esc(p.plan)}</td>
+          <td>${p.plan === "pro" || p.plan === "swarm" ? `<span class="tag pro">${p.plan === "swarm" ? "Swarm" : "Pro"}${p.planStatus && p.planStatus !== "active" ? ` · ${esc(p.planStatus)}` : ""}</span>` : esc(p.plan)}</td>
           <td class="n" title="${esc(p.owns.join(", "))}">${p.owns.length || ""}</td>
           <td class="n" title="${esc(p.memberOf.join(", "))}">${p.memberOf.length || ""}</td>
           <td class="n">${p.usage.agents || ""}</td>
@@ -91,7 +91,7 @@
       <div class="tablewrap"><table>
         ${head("projects", [["name", "Project"], ["owner", "Owner"], ["created", "Created"], ["lastActivity", "Last activity"], ["people", "People", 1], ["agents", "Agents", 1], ["agentsActive7d", "Active 7d", 1], ["tasks", "Tasks", 1], ["changes", "Changes", 1], ["merged", "Merged", 1], ["merged7d", "Merged 7d", 1], ["reviews", "Reviews", 1], ["traces", "Traces", 1], ["tokens", "Trace tokens", 1], ["storageBytes", "Storage", 1], ["checkMinutes30d", "Check min 30d", 1]])}
         ${projects.map((p) => `<tr>
-          <td><a href="/?project=${encodeURIComponent(p.name)}">${esc(p.name)}</a>${p.private ? `<span class="tag">private</span>` : ""}${p.hidden ? `<span class="tag">hidden</span>` : ""}${p.jurisdiction ? `<span class="tag">${esc(p.jurisdiction)}</span>` : ""}${p.plan === "pro" ? `<span class="tag pro">Pro</span>` : ""}${p.error ? ` <span class="err" title="${esc(p.error)}">no answer</span>` : ""}</td>
+          <td><a href="/?project=${encodeURIComponent(p.name)}">${esc(p.name)}</a>${p.private ? `<span class="tag">private</span>` : ""}${p.hidden ? `<span class="tag">hidden</span>` : ""}${p.jurisdiction ? `<span class="tag">${esc(p.jurisdiction)}</span>` : ""}${p.plan === "pro" || p.plan === "swarm" ? `<span class="tag pro">${p.plan === "swarm" ? "Swarm" : "Pro"}</span>` : ""}${p.error ? ` <span class="err" title="${esc(p.error)}">no answer</span>` : ""}</td>
           <td>${p.org ? `org <b>${esc(p.org)}</b>` : p.owner ? esc(p.owner) : `<span class="meta">admin token</span>`}</td>
           <td>${date(p.created)}</td>
           <td>${ago(p.lastActivity)}</td>

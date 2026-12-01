@@ -8,7 +8,7 @@ import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
 import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
-import { PLANS, billingOn, testMode, checkoutSession, planUpdate, portalSession, serverLimits, verifyStripe, type PlanRow, type ProjectPlan } from "./billing";
+import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
 import { ORG_SLUG, orgAccount, type OrgPeople, type OrgRole } from "./orgs";
 import { HELP_LIMITS, HELP_WORKERS_AI_MODEL, askHelp, parseHelpInput, projectDigest, type HelpModel } from "./helpdesk";
 import { MERGERY_SKILL } from "./askskill";
@@ -176,7 +176,9 @@ async function mayCreate(env: Env, user: User, org: string | null = null, wantsP
   if (wantsPrivate && privateCap > 0 && r.ownsPrivate >= privateCap) return { ok: false, error: `The ${PLANS[plan].name === "Free" ? "free plan" : PLANS[plan].name} has ${privateCap} private project${privateCap === 1 ? "" : "s"}, and ${whose} ${r.ownsPrivate}. Make this one public, or upgrade to ${PLANS.pro.name} (${PLANS.pro.price}) for as many private projects as you like.` };
   if (r.owns >= cap) return { ok: false, error: plan === "free"
     ? `The free plan has ${cap} project${cap === 1 ? "" : "s"}, and ${whose} ${r.owns}. Mergery Pro (${PLANS.pro.price}) gives ${PLANS.pro.projects}: upgrade on ${org ? `${org}'s page` : "your account page"}, or delete one in its Settings.`
-    : `${org ? `${org} owns` : "You own"} ${r.owns} projects, the most Mergery Pro allows. Delete one in its Settings to make room.` };
+    : plan === "pro"
+      ? `${org ? `${org} owns` : "You own"} ${r.owns} projects, the most Mergery Pro allows. ${PLANS.swarm.name} (${PLANS.swarm.price}) gives ${PLANS.swarm.projects}, or delete one in its Settings to make room.`
+      : `${org ? `${org} owns` : "You own"} ${r.owns} projects, the most ${PLANS[plan].name} allows. Delete one in its Settings to make room.` };
   return { ok: true, plan };
 }
 
@@ -351,10 +353,11 @@ export default {
     }
     if (path.startsWith("/api/billing")) {
       const user = await sessionUser(env, req);
-      const body = req.method === "POST" ? await req.json<{ back?: string; org?: string }>().catch(() => ({} as { back?: string; org?: string })) : {};
+      const body = req.method === "POST" ? await req.json<{ back?: string; org?: string; plan?: string }>().catch(() => ({} as { back?: string; org?: string; plan?: string })) : {};
       // Whose plan: the person's own, or an org's (?org= or {org}), which its owners manage and its members may see.
       const org = String(url.searchParams.get("org") ?? body.org ?? "").toLowerCase() || null;
-      if (path === "/api/billing" && req.method === "GET" && (!billingOn(env) || !user)) return Response.json(billingOn(env) ? { enabled: true, plans: PLANS } : { enabled: false });
+      const forSaleNow = Object.fromEntries(PAID_PLANS.map((p) => [p, forSale(env, p)]));
+      if (path === "/api/billing" && req.method === "GET" && (!billingOn(env) || !user)) return Response.json(billingOn(env) ? { enabled: true, plans: PLANS, forSale: forSaleNow } : { enabled: false });
       if (!billingOn(env)) return Response.json({ error: "this server takes no payments" }, { status: 404 });
       if (!user) return Response.json({ error: "sign in with GitHub first" }, { status: 401 });
       let role: OrgRole | null = null;
@@ -367,15 +370,29 @@ export default {
       const p = await planOf(env, account);
       const effective = await accountPlan(env, account);
       if (path === "/api/billing" && req.method === "GET") {
-        return Response.json({ enabled: true, test: testMode(env), plans: PLANS, org, role, plan: effective, paid: p.plan, status: p.status, renews: p.renews, projects: p.owned.length, manage: !!p.customer && (!org || role === "owner") });
+        // What the account used this month from its pools, shared by all its projects.
+        const usage = effective === "unlimited" ? null : await registry(env).fetch(`https://do/registry/usage?login=${encodeURIComponent(account)}`).then((r) => r.json<{ month: string; resets: number; used: Record<string, number> }>()).catch(() => null);
+        return Response.json({ enabled: true, test: testMode(env), plans: PLANS, forSale: forSaleNow, canSwitch: !!p.subscription && p.plan === "pro" && !!priceId(env, "swarm"), org, role, plan: effective, paid: p.plan, status: p.status, renews: p.renews, projects: p.owned.length, usage, manage: !!p.customer && (!org || role === "owner") });
       }
       if (org && role !== "owner") return Response.json({ error: `only owners of ${org} manage its plan` }, { status: 403 });
       const ret = typeof body.back === "string" && body.back.startsWith("/") && !body.back.startsWith("//") ? body.back : "/";
       try {
+        const want = (body.plan ?? "pro") as PaidPlan;
+        if (!PAID_PLANS.includes(want)) return Response.json({ error: `plan is one of ${PAID_PLANS.join(", ")}` }, { status: 400 });
         if (path === "/api/billing/checkout" && req.method === "POST") {
-          if (p.plan === "pro") return Response.json({ error: `${org ?? "you"} ${org ? "is" : "are"} already on Mergery Pro` }, { status: 409 });
+          if (p.plan === want) return Response.json({ error: `${org ?? "you"} ${org ? "is" : "are"} already on ${PLANS[want].name}` }, { status: 409 });
+          if (p.plan !== "free") return Response.json({ error: `${org ?? "you"} ${org ? "is" : "are"} on ${PLANS[p.plan].name}; switch plans from the account page instead of subscribing twice` }, { status: 409 });
           if (effective === "unlimited" && !testMode(env)) return Response.json({ error: "the server's owners have no limits, so there's nothing to buy" }, { status: 409 });
-          return Response.json({ url: await checkoutSession(env, user.login.toLowerCase(), account, p.customer, url.origin, ret) });
+          if (!forSale(env, want)) return Response.json({ error: `${PLANS[want].name} isn't on sale yet. Write to the site's owners to get on it.` }, { status: 409 });
+          return Response.json({ url: await checkoutSession(env, user.login.toLowerCase(), account, p.customer, url.origin, ret, want) });
+        }
+        // Pro to Swarm (or back) on the same subscription, prorated; the webhook that follows sets the plan.
+        if (path === "/api/billing/switch" && req.method === "POST") {
+          if (p.plan === "free" || !p.subscription) return Response.json({ error: "subscribe first: there's no plan to switch" }, { status: 409 });
+          if (p.plan === want) return Response.json({ error: `${org ?? "you"} ${org ? "is" : "are"} already on ${PLANS[want].name}` }, { status: 409 });
+          if (!priceId(env, want)) return Response.json({ error: `${PLANS[want].name} isn't on sale yet. Write to the site's owners to get on it.` }, { status: 409 });
+          await switchPlan(env, p.subscription, want);
+          return Response.json({ switched: want, url: `${url.origin}${ret}${ret.includes("?") ? "&" : "?"}billing=done` });
         }
         if (path === "/api/billing/portal" && req.method === "POST") {
           if (!p.customer) return Response.json({ error: "no billing account yet" }, { status: 404 });

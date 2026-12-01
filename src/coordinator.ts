@@ -18,7 +18,7 @@ import { GONE_MS, RELEASE_MS, byName, canTakeOver, nextRelease, releaseNow, type
 import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
 import { zip } from "./zip";
 import { FilesShapeError, normalizeFiles } from "./files";
-import { runCheck, untar, type CheckResult } from "./checks";
+import { runCheck, untar, type CheckResult, type CheckSize } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
 import { buildBrief, checkHint, countTests, fileStats, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
@@ -32,7 +32,7 @@ import { needsYouEmail } from "./email";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
-import { projectLimits, type PlanRow, type ProjectPlan } from "./billing";
+import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf } from "./changecontext";
@@ -70,10 +70,22 @@ const aliveAt = (lastSeen: unknown, busyUntil: unknown, now = Date.now()) => Mat
 const DIRECTIVE_TTL = 7 * 24 * 3600_000;
 /** The project's check minutes for the day are used up; the merge queue waits until `until`. */
 class CheckBudgetError extends Error {
-  constructor(readonly minutes: number, readonly until: number) {
-    super(`This project used its ${minutes} minutes of checks for today. The merge queue waits until ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC, or its owner's plan can be raised.`);
+  constructor(readonly minutes: number, readonly until: number, message?: string) {
+    super(message ?? `This project used its ${minutes} minutes of checks for today. The merge queue waits until ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC, or its owner's plan can be raised.`);
   }
 }
+/** A month as people say it: "December". */
+const monthName = (t: number) => new Date(t).toLocaleString("en-US", { month: "long", timeZone: "UTC" });
+/** Which plan to suggest when a pool runs out. */
+const upgradeHint = (plan: string) => plan === "free" ? `${PLANS.pro.name} (${PLANS.pro.price}) gives ${PLANS.pro.checkMinutesMonth.toLocaleString("en-US")} check minutes, ${PLANS.pro.reviewsMonth.toLocaleString("en-US")} reviews and ${PLANS.pro.changesMonth.toLocaleString("en-US")} landed changes a month`
+  : plan === "pro" ? `${PLANS.swarm.name} (${PLANS.swarm.price}) gives ${PLANS.swarm.checkMinutesMonth.toLocaleString("en-US")} check minutes, ${PLANS.swarm.reviewsMonth.toLocaleString("en-US")} reviews and ${PLANS.swarm.changesMonth.toLocaleString("en-US")} landed changes a month`
+  : "write to the site's owners for more";
+/** What each monthly pool counts, in words. */
+const METER_WORDS: Record<Meter, (n: number) => string> = {
+  checks: (n) => `${n.toLocaleString("en-US")} check minute${n === 1 ? "" : "s"}`,
+  reviews: (n) => `${n.toLocaleString("en-US")} review${n === 1 ? "" : "s"} by Mergery's review agent`,
+  changes: (n) => `${n.toLocaleString("en-US")} landed change${n === 1 ? "" : "s"}`,
+};
 /** At most one "needs you" email per person this often. */
 const EMAIL_GAP = 10 * 60_000;
 /** An unacknowledged directive older than this shows under Stuck. */
@@ -110,7 +122,7 @@ const MERGE_IDENTITY = { name: "Mergery merge queue", email: "merge-queue@merger
 /** Project-wide events every agent hears about, whatever it is working on. */
 const STEERING = new Set(["directive", "main.frozen", "main.unfrozen", "paths.protected", "delegate.configured"]);
 /** Events a person might care about, shown on the overview instead of the full stream. */
-const NOTABLE = ["checks.budget", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
+const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
   "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published", "standin.acted", "review.agent_failed"];
 /** Events that can put something in front of a person; stand-in webhooks are checked after them. */
@@ -372,6 +384,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS waitlist (login TEXT PRIMARY KEY, name TEXT, asked_at INTEGER, asks INTEGER DEFAULT 1);
       CREATE TABLE IF NOT EXISTS signins (login TEXT PRIMARY KEY, name TEXT, avatar TEXT, first_at INTEGER, last_at INTEGER, count INTEGER DEFAULT 1);
       CREATE TABLE IF NOT EXISTS help_quota (who TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, minute INTEGER NOT NULL DEFAULT 0, mn INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (who, day));
+      CREATE TABLE IF NOT EXISTS account_usage (account TEXT NOT NULL, month TEXT NOT NULL, meter TEXT NOT NULL, used REAL NOT NULL DEFAULT 0, warned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, month, meter));
       ${ORG_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
@@ -546,22 +559,70 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The project's check command (e.g. `npm ci && npm test`), run before anything lands. Empty: no checks. */
-  private get checks(): { command: string; timeoutSec: number } | null {
+  private get checks(): { command: string; timeoutSec: number; size: CheckSize } | null {
     const command = this.meta("checks_command");
-    return command ? { command, timeoutSec: Number(this.meta("checks_timeout") ?? "600") } : null;
+    return command ? { command, timeoutSec: Number(this.meta("checks_timeout") ?? "600"), size: this.checkSize } : null;
   }
 
-  private setChecks(body: { command?: string | null; timeoutSec?: number } | null) {
-    const command = body?.command?.trim() ?? "";
-    if (command.length > 2000) throw new HttpError(400, "checks.command is too long");
-    if (command && !this.env.CHECKS && !this.env.ARTIFACTS_SHIM_URL) throw new HttpError(409, "this server has no check runner yet: it needs the CHECKS container binding");
-    this.setMeta("checks_command", command);
-    this.setMeta("checks_misconfigured", null);
+  /** The machine checks run on: basic (1 GiB, 1/4 vCPU) unless an owner asks for standard (4 GiB, 1/2 vCPU), whose minutes count three times. */
+  private get checkSize(): CheckSize {
+    return this.meta("checks_size") === "standard" ? "standard" : "basic";
+  }
+
+  private setChecks(body: { command?: string | null; timeoutSec?: number; size?: string } | null) {
+    // Only the size (or only the timeout) leaves the command as it is.
+    const onlyTuning = body != null && body.command === undefined && (body.size !== undefined || body.timeoutSec !== undefined);
+    if (!onlyTuning) {
+      const command = body?.command?.trim() ?? "";
+      if (command.length > 2000) throw new HttpError(400, "checks.command is too long");
+      if (command && !this.env.CHECKS && !this.env.ARTIFACTS_SHIM_URL) throw new HttpError(409, "this server has no check runner yet: it needs the CHECKS container binding");
+      this.setMeta("checks_command", command);
+      this.setMeta("checks_misconfigured", null);
+    }
     if (body?.timeoutSec !== undefined) {
       const t = Number(body.timeoutSec);
       if (!(t >= 10 && t <= 1800)) throw new HttpError(400, "checks.timeoutSec is between 10 and 1800");
       this.setMeta("checks_timeout", String(t));
     }
+    if (body?.size !== undefined) {
+      if (!["basic", "standard"].includes(String(body.size))) throw new HttpError(400, `checks.size is "basic" (1 GiB, the default) or "standard" (4 GiB; its minutes count ${STANDARD_CHECK_WEIGHT} times)`);
+      this.setMeta("checks_size", body.size === "standard" ? "standard" : null);
+    }
+  }
+
+  /**
+   * This project's account's monthly pool for a meter (src/billing.ts): gate
+   * asks whether any is left, add counts what was used. Null when the plan
+   * meters nothing. A registry hiccup never stops the work: it fails open.
+   */
+  private async meter(meter: Meter, opts: { gate?: boolean; add?: number }): Promise<{ ok: boolean; used: number; cap: number; month: string; resets: number } | null> {
+    const plan = this.meta("plan");
+    if (!metered(this.env, plan)) return null;
+    const cap = this.limits[METER_CAP[meter]];
+    if (!cap) return null;
+    try {
+      const r = await this.env.PROJECT.get(this.env.PROJECT.idFromName("__registry")).fetch("https://do/registry/meter", { method: "POST", body: JSON.stringify({ project: this.project, meter, cap, ...opts }) })
+        .then((r) => r.json<{ ok: boolean; account: string | null; used: number; cap: number; month: string; resets: number; warn?: boolean }>());
+      if (!r.account) return null;
+      if (r.warn) this.emit("plan.usage", { data: { meter, used: Math.round(r.used), cap, resets: r.resets,
+        advice: `This account has used ${Math.round((r.used / cap) * 100)}% of its ${METER_WORDS[meter](cap)} for ${monthName(Date.now())}. The pool is shared by all its projects and refills on ${new Date(r.resets).toISOString().slice(0, 10)}. ${upgradeHint(plan)}.` } });
+      return r;
+    } catch (e) {
+      console.error("meter", meter, e);
+      return null;
+    }
+  }
+
+  /** Minutes a run counts against the month's pool: the larger machine's count more. */
+  private checkMinutesOf(ms: number) {
+    return (ms / 60_000) * (this.checkSize === "standard" ? STANDARD_CHECK_WEIGHT : 1);
+  }
+
+  /** The error for a used-up monthly pool, naming the plan to move to. */
+  private poolEmpty(meter: Meter, r: { cap: number; resets: number }, what: string): string {
+    const plan = this.meta("plan") ?? "free";
+    const planName = PLANS[plan as keyof typeof PLANS]?.name ?? "its plan";
+    return `This project's account has used all ${METER_WORDS[meter](r.cap)} that ${planName} includes for ${monthName(Date.now())}, shared by all its projects, so ${what} until ${new Date(r.resets).toISOString().slice(0, 10)} (UTC). ${upgradeHint(plan)}: upgrade on the account page.`;
   }
 
   /** How much agents may ask of people: open questions per agent (0 = no limit), and how long a question with a default waits. */
@@ -864,6 +925,36 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.sql.exec("INSERT INTO waitlist (login, name, asked_at) VALUES (?, ?, ?) ON CONFLICT(login) DO UPDATE SET asks = asks + 1", login, body.name ?? login, Date.now());
         return json({ ok: true });
       }
+      // An account's monthly pools (src/billing.ts): check minutes, Mergery's reviews, landed changes, shared by all its projects.
+      // A project asks with its name and its plan's cap; gate refuses once the pool is used up, add counts what was used.
+      if (b === "meter" && m === "POST") {
+        const p = this.sql.exec("SELECT owner, org FROM projects WHERE name = ?", String(body.project ?? "")).toArray()[0];
+        const { month, resets } = monthOf();
+        if (!p || (!p.org && !p.owner)) return json({ ok: true, account: null, used: 0, cap: 0, month, resets });
+        const account = p.org ? `org:${p.org}` : String(p.owner);
+        const meter = String(body.meter), cap = Number(body.cap) || 0, add = Number(body.add) || 0;
+        this.sql.exec("DELETE FROM account_usage WHERE account = ? AND month < ?", account, month);
+        const row = () => this.sql.exec("SELECT used, warned FROM account_usage WHERE account = ? AND month = ? AND meter = ?", account, month, meter).toArray()[0] as { used: number; warned: number } | undefined;
+        const before = row()?.used ?? 0;
+        if (body.gate && cap > 0 && before >= cap) return json({ ok: false, account, used: before, cap, month, resets });
+        let warn = false;
+        if (add > 0) {
+          this.sql.exec(`INSERT INTO account_usage (account, month, meter, used) VALUES (?, ?, ?, ?)
+            ON CONFLICT(account, month, meter) DO UPDATE SET used = used + excluded.used`, account, month, meter, add);
+          // Once a month, the first time it crosses 80%: the project that crossed it says so.
+          const r = row()!;
+          if (cap > 0 && !r.warned && r.used >= cap * 0.8) { warn = true; this.sql.exec("UPDATE account_usage SET warned = 1 WHERE account = ? AND month = ? AND meter = ?", account, month, meter); }
+        }
+        return json({ ok: true, account, used: before + add, cap, month, resets, warn });
+      }
+      // What an account used this month, for its plan's page.
+      if (b === "usage" && m === "GET") {
+        const account = (url.searchParams.get("login") ?? "").toLowerCase();
+        const { month, resets } = monthOf();
+        const used: Record<string, number> = { checks: 0, reviews: 0, changes: 0 };
+        for (const r of this.sql.exec("SELECT meter, used FROM account_usage WHERE account = ? AND month = ?", account, month).toArray()) used[r.meter as string] = Math.round((r.used as number) * 100) / 100;
+        return json({ account, month, resets, used });
+      }
       // Ask Mergery's allowance (src/helpdesk.ts): questions per person a day and a minute, and for the whole server a day.
       if (b === "help-quota" && m === "POST") {
         const now = Date.now(), day = new Date(now).toISOString().slice(0, 10), minute = Math.floor(now / 60_000);
@@ -968,6 +1059,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // From the Worker when the owner's plan changes; never routed from outside.
     if (a === "plan" && m === "POST" && url.hostname === "do") {
       this.setMeta("plan", String(body.plan));
+      // A queue held for used-up check minutes tries again now: the new plan may have room.
+      if (this.meta("checks_budget_hit")) {
+        this.setMeta("checks_budget_hit", null);
+        this.sql.exec("UPDATE changes SET updated_at = ? WHERE status = 'queued' AND updated_at > ?", Date.now(), Date.now());
+        void this.armAlarm(Date.now() + 1000);
+      }
       return json({ plan: this.meta("plan"), limits: this.limits });
     }
     // From the Worker when the project's org or its people change; never routed from outside.
@@ -2012,6 +2109,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       throw new HttpError(400, `keep the approach to two or three plain sentences (under ${MAX_APPROACH} characters) for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up. File lists, tool names and details go in summary`);
     if (inContest && approach.length < MIN_APPROACH && !this.sql.exec("SELECT 1 FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", body.taskId).toArray().length)
       throw new HttpError(400, `task ${body.taskId} is an attempt in contest #${inContest.id}: explain your approach (approach: two or three plain sentences for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up), so people and voters can compare the attempts without reading every diff`);
+    // Fair use: an account that landed its month's changes waits for the next month, or a bigger plan.
+    const landed = await this.meter("changes", { gate: true });
+    if (landed && !landed.ok) throw new HttpError(429, this.poolEmpty("changes", landed, "new changes can't be submitted"));
     const wsRow = this.sql.exec("SELECT * FROM workspaces WHERE name = ?", task.workspace).toArray()[0] as any;
     // Fail now rather than queue something the merge can never fetch.
     if (!wsRow || wsRow.status === "deleted")
@@ -3141,6 +3241,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What follows a landing: the event, memory, stale-workspace advice, unblocked tasks. */
   private async afterMerged(ch: any, commit: string, version: number, files: FileChange[], data: Record<string, unknown>) {
     this.emit("change.merged", { actor: ch.agent_id, change: ch.id, task: ch.task_id, data: { commit, version, files, ...data } });
+    await this.meter("changes", { add: 1 });
     this.mirrorSoon();
     if (files.some((f) => isTest(f.path))) this.mainTestsStale = true;
     this.learn(ch.agent_id, "wrote", files, ch.symbols ?? {});
@@ -3866,8 +3967,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (settings.command) {
       const all = new Map<string, { bytes: Uint8Array; mode: string }>();
       for (const [path, { oid, mode }] of flat) all.set(path, { bytes: await w.readBytes(oid), mode });
-      const r = await runCheck(this.env, this.project, all, settings.command, this.checks?.timeoutSec ?? 600, await this.secretsFor(true), settings.dir || ".");
+      const pool = await this.meter("checks", { gate: true });
+      if (pool && !pool.ok) throw new Error(this.poolEmpty("checks", pool, "previews don't build"));
+      const r = await runCheck(this.env, this.project, all, settings.command, this.checks?.timeoutSec ?? 600, await this.secretsFor(true), settings.dir || ".", this.checkSize);
       this.chargeChecks([ch.agent_id], r.ms);
+      await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
       if (!r.ok || !r.archive) throw new Error(`the build failed:\n${r.output.slice(-1200)}`);
       files = untar(r.archive);
     } else {
@@ -4145,8 +4249,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const budget = this.limits.checkMinutes * 60_000;
     const used = Number(this.meta(`checks_ms:${day}`) ?? 0);
     if (budget > 0 && used >= budget) throw new CheckBudgetError(budget / 60_000, Date.parse(`${day}T00:00:00Z`) + 86_400_000);
-    const r = await runCheck(this.env, this.project, files, command, timeoutSec, await this.secretsFor(onDemand));
+    const pool = await this.meter("checks", { gate: true });
+    if (pool && !pool.ok) throw new CheckBudgetError(pool.cap, pool.resets, this.poolEmpty("checks", pool, "the merge queue waits"));
+    const r = await runCheck(this.env, this.project, files, command, timeoutSec, await this.secretsFor(onDemand), undefined, this.checkSize);
     this.setMeta(`checks_ms:${day}`, String(used + r.ms));
+    await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
     // Say what ran where, so a failure reads as the code's or the setup's.
     r.output = `[Mergery] ${files.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
     return r;
@@ -6323,6 +6430,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async runAgentEval(runId: number, name: string, id: number, head: string) {
     const model = await this.reviewModel();
     if (!model) return this.emit("eval.failed_to_run", { change: id, data: { eval: name, error: "no model connected: set an Anthropic key in Settings, or bind Workers AI" } });
+    const refused = await this.spendReview();
+    if (refused) return this.emit("eval.failed_to_run", { change: id, data: { eval: name, error: refused } });
     const e = this.evalRow(name);
     const ch = this.change(id);
     const patch = (await (await this.context.get(`${this.project}/changes/${id}/patch.diff`))?.text()) ?? "";
@@ -6348,6 +6457,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return null;
   }
 
+  /**
+   * Count one review on Mergery's model against the account's month; the
+   * reason it's refused, or null. A project with its own Anthropic key pays
+   * for its reviews, so they don't count.
+   */
+  private async spendReview(): Promise<string | null> {
+    if (this.env.LOOM_REVIEW_MODEL_URL || this.sql.exec("SELECT 1 FROM project_keys WHERE kind = 'anthropic'").toArray().length) return null;
+    const r = await this.meter("reviews", { gate: true, add: 1 });
+    return r && !r.ok ? this.poolEmpty("reviews", r, "it reviews nothing more (agents and people still can; or add the project's own Anthropic key in Settings, which doesn't count)") : null;
+  }
+
   /** Where the review agent's model comes from, without decrypting anything. */
   private reviewAgentSource(): string | null {
     const saved = this.sql.exec("SELECT 1 FROM project_keys WHERE kind = 'anthropic'").toArray().length;
@@ -6361,6 +6481,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async runAgentReview(id: number, head: string) {
     const model = await this.reviewModel();
     if (!model) return this.emit("review.agent_failed", { change: id, data: { reason: "no model connected: set an Anthropic key in Settings, or bind Workers AI" } });
+    const refused = await this.spendReview();
+    if (refused) return this.emit("review.agent_failed", { change: id, data: { reason: refused } });
     this.sql.exec("INSERT OR IGNORE INTO agents (id, name, role, key_hash, created_at, last_seen) VALUES (?, ?, 'reviewer', ?, ?, 0)",
       REVIEW_AGENT_ID, REVIEW_AGENT_ID, `reviewer:${randomId(16)}`, Date.now());
     const detail = await this.changeDetail(id);

@@ -23,6 +23,16 @@ export interface CheckResult {
   archive?: Uint8Array;
 }
 
+/**
+ * The machine a project's checks run on. basic (1 GiB, 1/4 vCPU) is enough
+ * for most test suites and costs about a third of standard (4 GiB, 1/2 vCPU).
+ */
+export type CheckSize = "basic" | "standard";
+// workers-types doesn't list "basic" yet; ctx.container.start() takes it (developers.cloudflare.com/containers/platform/limits).
+const INSTANCE = { basic: "basic", standard: "standard-1" } as unknown as Record<CheckSize, "standard-1">;
+/** How long an idle container stays up for the next run. Each minute it idles is paid for. */
+const WARM_MS = 2 * 60_000;
+
 /** How much output to keep: the tail, where failures and summaries are. */
 const OUTPUT_TAIL = 8000;
 const tail = (s: string) => (s.length > OUTPUT_TAIL ? `…\n${s.slice(-OUTPUT_TAIL)}` : s);
@@ -32,11 +42,11 @@ const tail = (s: string) => (s.length > OUTPUT_TAIL ? `…\n${s.slice(-OUTPUT_TA
  * Run `command` over `files` and report. `secrets` become environment
  * variables in the run; their values are masked in the output it returns.
  */
-export async function runCheck(env: Env, project: string, files: Map<string, { bytes: Uint8Array; mode: string }>, command: string, timeoutSec: number, secrets: Record<string, string> = {}, collect?: string): Promise<CheckResult> {
+export async function runCheck(env: Env, project: string, files: Map<string, { bytes: Uint8Array; mode: string }>, command: string, timeoutSec: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<CheckResult> {
   const archive = tar(files);
   const started = Date.now();
   if (env.CHECKS) {
-    const r = await env.CHECKS.getByName(project).run(archive, command, timeoutSec * 1000, secrets, collect);
+    const r = await env.CHECKS.getByName(project).run(archive, command, timeoutSec * 1000, secrets, collect, size);
     return { ...r, output: tail(maskSecrets(r.output, secrets)), ms: Date.now() - started, runner: "container", command };
   }
   if (env.ARTIFACTS_SHIM_URL) {
@@ -54,13 +64,19 @@ export async function runCheck(env: Env, project: string, files: Map<string, { b
 
 /** One container per project. Runs are serialized by the coordinator's merge queue; each gets a fresh directory. */
 export class CheckRunner extends DurableObject<Env> {
-  async run(archive: Uint8Array, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array }> {
+  async run(archive: Uint8Array, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array }> {
     const c = this.ctx.container;
     if (!c) throw new Error("the CHECKS Durable Object has no container configured");
+    // The project changed its machine size: the running container is the old size, so start over.
+    if (c.running && (await this.ctx.storage.get<CheckSize>("size")) !== size) {
+      await c.destroy().catch(() => {});
+      for (let i = 0; i < 20 && c.running; i++) await new Promise((r) => setTimeout(r, 500));
+    }
     if (!c.running) {
       // Installing dependencies needs the network; the code runs isolated in this container.
-      c.start({ image: c.images.checks, enableInternet: true, instance: "standard-1" });
-      await c.setInactivityTimeout(10 * 60_000);
+      c.start({ image: c.images.checks, enableInternet: true, instance: INSTANCE[size] });
+      await this.ctx.storage.put("size", size);
+      await c.setInactivityTimeout(WARM_MS);
     }
     const dir = `/work/${crypto.randomUUID()}`;
     // The container takes a moment to accept commands after it starts.
