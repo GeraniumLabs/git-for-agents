@@ -1687,7 +1687,8 @@ function nextPlanHtml(b, from, o = "") {
     return `<span class="meta">${esc(q.name)} (${esc(q.price)}) for heavy swarms is coming: write to the site's owners to get on it.</span>`;
   }
   if (!b.forSale?.[next]) return "";
-  return `<button data-billing="checkout" data-plan="${next}"${o}>Upgrade to ${esc(q.name)} (${esc(q.price)}${launch})</button>`;
+  const swarm = b.plans.swarm && b.forSale?.swarm ? `<button class="ghost" data-billing="checkout" data-plan="swarm"${o}>Or ${esc(b.plans.swarm.name)} (${esc(b.plans.swarm.price)}) for heavy swarms</button>` : "";
+  return `<button data-billing="checkout" data-plan="${next}"${o}>Upgrade to ${esc(q.name)} (${esc(q.price)}${launch})</button>${swarm}`;
 }
 
 /** The signed-in person's plan, and the buttons to change it. Empty when the server takes no payments. */
