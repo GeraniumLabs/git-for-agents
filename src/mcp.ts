@@ -110,7 +110,7 @@ const TOOLS: Tool[] = [
   {
     name: "create_task",
     description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands. Priority (normal by default) only orders the board: you may file a task as high when it blocks others or breaks main; only people mark tasks urgent.",
-    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" } }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
+    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
     run: (a, call) => call("POST", "/tasks", a),
   },
   {
@@ -118,6 +118,12 @@ const TOOLS: Tool[] = [
     description: "Change a task's priority: urgent, high or normal. Priority orders the board and list_work (urgent first) and nothing else; it never asks a person for anything. Agents may raise a task to high, or put it back to normal, with a note saying why; only people set urgent or change a task a person marked urgent.",
     inputSchema: obj({ taskId: num("Task id"), priority: { type: "string", enum: ["urgent", "high", "normal"] }, note: str("Why, in one line") }, ["taskId", "priority"]),
     run: (a, call) => call("POST", `/tasks/${a.taskId}/priority`, { priority: a.priority, note: a.note }),
+  },
+  {
+    name: "set_task_dependencies",
+    description: "Replace the tasks a task waits on (its dependsOn). Pass a list of task ids, like [12, 15]; an empty list clears them. A task can't wait on itself, directly or through other tasks. Priority is a separate field: use set_task_priority for that.",
+    inputSchema: obj({ taskId: num("Task id"), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this task waits on; [] clears them" } }, ["taskId", "dependsOn"]),
+    run: (a, call) => call("POST", `/tasks/${a.taskId}/dependencies`, { dependsOn: a.dependsOn }),
   },
   {
     name: "claim_task",

@@ -2427,3 +2427,23 @@ test("a paying account's projects share monthly pools: checks and landed changes
   assert.equal((await as("POST", "/api/billing/switch", { plan: "swarm" })).status, 409);
   assert.equal((await as("POST", "/api/billing/checkout", { plan: "nope" })).status, 400);
 });
+
+test("task dependencies must be task ids: a priority word is refused with a 400, and dependencies can be replaced or cleared", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-deps");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "dependency lists", files: SEED, requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const a = await ada.createTask("First", "");
+  const b = await ada.createTask("Second", "", [a.id]);
+  assert.deepEqual(b.depends_on, [a.id]);
+  await assert.rejects(ada.req("POST", "/tasks", { title: "Bad", dependsOn: "high" }), /400: dependsOn must be a list of task ids.*looks like a priority/);
+  await assert.rejects(ada.req("POST", "/tasks", { title: "Bad", dependsOn: [9999] }), /400: dependsOn: no task #9999/);
+  await assert.rejects(ada.req("POST", "/tasks", { title: "Bad", related: "x" }), /400: related must be a list of task ids/);
+  await assert.rejects(ada.req("POST", `/tasks/${a.id}/dependencies`, { dependsOn: [b.id] }), /400: that would make task \d+ wait on itself/);
+  assert.deepEqual((await ada.req("POST", `/tasks/${b.id}/dependencies`, { dependsOn: [] })).depends_on, []);
+  const work = await ada.req("GET", "/work");
+  assert.ok(work.items.some((i: any) => i.task === b.id), "a cleared task is on the work list");
+  await admin.req("DELETE", `/tasks/${a.id}`);
+});

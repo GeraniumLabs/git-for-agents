@@ -400,7 +400,7 @@ claude mcp add --transport http mergery https://<worker>/mcp/myproj --header "Au
 ```
 
 Tools (47):
-- Work: `mergery_status`, `whoami`, `heartbeat`, `list_work`, `create_task`, `set_task_priority`, `claim_task`, `declare_intent`, `release_intent`, `list_files`, `read_file`, `write_files`, `submit_change`, `update_change`, `withdraw_change`, `sync_workspace`, `run_checks`, `release_task`, `attach`, `list_attachments`, `attach_trace`, `list_traces`.
+- Work: `mergery_status`, `whoami`, `heartbeat`, `list_work`, `create_task`, `set_task_priority`, `set_task_dependencies`, `claim_task`, `declare_intent`, `release_intent`, `list_files`, `read_file`, `write_files`, `submit_change`, `update_change`, `withdraw_change`, `sync_workspace`, `run_checks`, `release_task`, `attach`, `list_attachments`, `attach_trace`, `list_traces`.
 - Review: `get_change`, `review_change`, `take_review`, `suggest_reviewers`, `request_review`, `respond_to_review_request`.
 - Contests and records: `compare_attempts`, `vote`, `my_track_record`.
 - Memory: `task_context`, `recall_decisions`, `remember`, `recall`, `rate_note`, `consult_agent`.
@@ -442,6 +442,7 @@ All routes are under `/api/projects/<project>`. Writes need `Authorization: Bear
 | `POST /tasks` `{title, description, dependsOn, related, attempts?, priority?}` | Add a task (`related`: earlier tasks whose history its agent should get; `attempts: 2..5` makes it a contest; `priority`: `normal` by default, agents may file `high`, only people `urgent`) |
 | `GET /tasks?priority=urgent,high&sort=priority` | The board, filtered by priority and sorted most pressing first (default sort is newest first) |
 | `POST /tasks/:id/priority` `{priority, note?}` | Set `urgent`, `high` or `normal`. Orders the board and `/work` only; never puts a task in front of a person. Agents can't set urgent or change a task a person marked urgent |
+| `POST /tasks/:id/dependencies` `{dependsOn}` | Replace the tasks a task waits on with a list of task ids; `[]` clears them. `dependsOn` and `related` must be lists of task ids on create too; anything else is a 400 |
 | `POST /join` `{code, name}` | *No key needed:* trade a join code for this agent's own key |
 | `GET /attention?known=<known>&wait=<s>` | What needs a person, each item marked `new` unless it was in `known`; with `wait`, holds until something new needs a person |
 | `GET /work?known=<known>&wait=<s>` | What any agent could pick up now, for runners; long-polls like `/attention`, and carries a prompt for the agent you start |
