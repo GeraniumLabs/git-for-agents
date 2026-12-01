@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PLANS, checkoutSession, form, planUpdate, projectLimits, signStripe, testMode, verifyStripe } from "../src/billing";
+import { PLANS, checkoutSession, forSale, form, metered, monthOf, planUpdate, projectLimits, signStripe, switchPlan, testMode, verifyStripe } from "../src/billing";
 
 test("Stripe params are form-encoded with nested keys", () => {
   assert.equal(form({ mode: "subscription", line_items: { 0: { price: "p_1", quantity: 1 } }, skip: undefined }),
@@ -33,8 +33,14 @@ test("checkout makes a person Pro; a subscription's status keeps or ends it", ()
 
 test("a project's limits come from its plan only when the server takes payments", () => {
   const paid = { STRIPE_SECRET_KEY: "sk", STRIPE_WEBHOOK_SECRET: "wh" } as any;
-  assert.deepEqual(projectLimits(paid, "free"), PLANS.free);
-  assert.equal(projectLimits(paid, "pro").checkMinutes, 300);
+  const { name: _n, price: _p, ...free } = PLANS.free;
+  assert.deepEqual(projectLimits(paid, "free"), free);
+  assert.equal(projectLimits(paid, "pro").checkMinutes, 0, "plans have no per-project daily cap");
+  assert.equal(projectLimits(paid, "pro").checkMinutesMonth, 2000);
+  assert.equal(projectLimits(paid, "free").checkMinutesMonth, 200);
+  assert.equal(projectLimits(paid, "pro").reviewsMonth, 1000);
+  assert.equal(projectLimits(paid, "swarm").checkMinutesMonth, 20000);
+  assert.equal(projectLimits(paid, "unlimited").checkMinutesMonth, 0);
   assert.equal(projectLimits(paid, "unlimited").agents, 0);
   assert.equal(projectLimits(paid, null).agents, 300, "projects from before plans keep the server's limits");
   assert.equal(projectLimits({ LOOM_MAX_AGENTS: "7" } as any, "free").agents, 7, "no Stripe, no plans");
@@ -70,6 +76,57 @@ test("checkout starts fresh when a saved customer is from the other Stripe mode"
     assert.equal(await checkoutSession(env, "mia", "mia", "cus_sandbox", "https://mergery.dev", "/"), "https://checkout.stripe.com/c/pay/cs_live_1");
     assert.equal(seen.length, 2);
     assert.ok(!seen[1].includes("customer="));
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("plans pool usage by month; only paying servers meter, and owners never", () => {
+  const paid = { STRIPE_SECRET_KEY: "sk", STRIPE_WEBHOOK_SECRET: "wh" } as any;
+  assert.equal(metered(paid, "pro"), true);
+  assert.equal(metered(paid, "swarm"), true);
+  assert.equal(metered(paid, "unlimited"), false);
+  assert.equal(metered(paid, null), false);
+  assert.equal(metered({} as any, "pro"), false);
+  assert.equal(PLANS.pro.price, "$10 a month");
+  assert.equal(PLANS.pro.launch, true);
+  const m = monthOf(Date.UTC(2026, 11, 31, 23, 59));
+  assert.equal(m.month, "2026-12");
+  assert.equal(new Date(m.resets).toISOString(), "2027-01-01T00:00:00.000Z");
+});
+
+test("a subscription says which paid plan it is; old ones without a plan are Pro", () => {
+  const ev = (metadata: any) => planUpdate({ type: "customer.subscription.updated", created: 1, data: { object: { id: "sub_1", status: "active", metadata: { app: "loom", login: "mia", ...metadata } } } })!.plan;
+  assert.equal(ev({}), "pro");
+  assert.equal(ev({ plan: "swarm" }), "swarm");
+  assert.equal(ev({ plan: "pro" }), "pro");
+  assert.equal(planUpdate({ type: "checkout.session.completed", created: 1, data: { object: { mode: "subscription", customer: "c", subscription: "s", metadata: { app: "loom", login: "mia", plan: "swarm" } } } })!.plan, "swarm");
+  assert.equal(planUpdate({ type: "customer.subscription.deleted", created: 1, data: { object: { id: "sub_1", status: "canceled", metadata: { app: "loom", login: "mia", plan: "swarm" } } } })!.plan, "free");
+});
+
+test("Swarm is for sale only with its own Stripe price, or in test mode; Pro carries its launch date", async () => {
+  assert.equal(forSale({ STRIPE_SECRET_KEY: "sk_live_x" } as any, "swarm"), false);
+  assert.equal(forSale({ STRIPE_SECRET_KEY: "sk_live_x", STRIPE_SWARM_PRICE_ID: "price_s" } as any, "swarm"), true);
+  assert.equal(forSale({ STRIPE_SECRET_KEY: "sk_test_x" } as any, "swarm"), true);
+  assert.equal(forSale({ STRIPE_SECRET_KEY: "sk_live_x" } as any, "pro"), true);
+  await assert.rejects(checkoutSession({ STRIPE_SECRET_KEY: "sk_live_x" } as any, "mia", "mia", null, "https://x", "/", "swarm"), /isn't for sale/);
+  const seen: string[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (u: string, init: RequestInit) => {
+    seen.push(`${init.method} ${u} ${decodeURIComponent(String(init.body ?? ""))}`);
+    if (String(u).includes("/subscriptions/sub_1") && init.method === "GET") return new Response(JSON.stringify({ items: { data: [{ id: "si_1" }] }, metadata: { app: "loom", login: "mia", plan: "pro" } }));
+    return new Response(JSON.stringify({ url: "https://checkout.stripe.com/c/pay/cs_test_1" }));
+  }) as typeof fetch;
+  try {
+    await checkoutSession({ STRIPE_SECRET_KEY: "sk_test_x" } as any, "mia", "mia", null, "https://x", "/", "swarm");
+    assert.match(seen[0], /unit_amount\]=3900/);
+    assert.match(seen[0], /metadata\[plan\]=swarm/);
+    await checkoutSession({ STRIPE_SECRET_KEY: "sk_test_x" } as any, "mia", "mia", null, "https://x", "/");
+    assert.match(seen[1], /unit_amount\]=1000/);
+    assert.match(seen[1], /launch_price_until\]=\d{4}-\d{2}-\d{2}/);
+    await switchPlan({ STRIPE_SECRET_KEY: "sk_test_x", STRIPE_SWARM_PRICE_ID: "price_s" } as any, "sub_1", "swarm");
+    assert.match(seen[3], /^POST .*subscriptions\/sub_1 .*items\[0\]\[id\]=si_1&items\[0\]\[price\]=price_s.*metadata\[plan\]=swarm/);
+    await assert.rejects(switchPlan({ STRIPE_SECRET_KEY: "sk_test_x" } as any, "sub_1", "swarm"), /no Stripe price/);
   } finally {
     globalThis.fetch = real;
   }

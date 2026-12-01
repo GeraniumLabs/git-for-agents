@@ -1038,14 +1038,14 @@ test("the free plan has three projects, one of them private, and unlimited agent
   assert.match((await (await as("POST", "/api/billing/portal", {})).json()).url, /\/stripe\/portal\/cus_e2e/);
   assert.equal((await as("POST", "/api/projects", { name: project("e2e-pay5"), description: "x", visibility: "private" })).status, 200);
   const ov = await (await as("GET", `/api/projects/${first}/overview`)).json();
-  assert.equal(ov.project.limits.checkMinutes, 300, "the project they already had moved to Pro's limits");
+  assert.equal(ov.project.limits.checkMinutesMonth, 2000, "the project they already had moved to Pro's limits");
 
   // An older event arriving late doesn't undo a newer one; cancelling does end it.
   await webhook({ type: "customer.subscription.updated", created: created - 10, data: { object: { id: "sub_e2e", status: "incomplete", customer: "cus_e2e", metadata: { app: "loom", login } } } });
   assert.equal((await (await as("GET", "/api/billing")).json()).plan, "pro");
   await webhook({ type: "customer.subscription.deleted", created: created + 10, data: { object: { id: "sub_e2e", status: "canceled", customer: "cus_e2e", metadata: { app: "loom", login } } } });
   assert.equal((await (await as("GET", "/api/billing")).json()).plan, "free");
-  assert.equal((await (await as("GET", `/api/projects/${first}/overview`)).json()).project.limits.checkMinutes, 30);
+  assert.equal((await (await as("GET", `/api/projects/${first}/overview`)).json()).project.limits.checkMinutesMonth, 200);
 
   // An admin clears a leftover plan row, customer and all.
   await webhook({ type: "checkout.session.completed", created: created + 20, data: { object: { mode: "subscription", client_reference_id: login, metadata: { app: "loom", login }, customer: "cus_old", subscription: "sub_old" } } });
@@ -1056,7 +1056,7 @@ test("the free plan has three projects, one of them private, and unlimited agent
   const after = await (await as("GET", "/api/billing")).json();
   assert.equal(after.plan, "free");
   assert.equal(after.manage, false, "the old customer is forgotten");
-  assert.equal((await (await as("GET", `/api/projects/${first}/overview`)).json()).project.limits.checkMinutes, 30);
+  assert.equal((await (await as("GET", `/api/projects/${first}/overview`)).json()).project.limits.checkMinutesMonth, 200);
 });
 
 test("an organization: people invited once are members of all its projects, its owners own them, and it has its own plan", { skip: !url, timeout: 90_000 }, async () => {
@@ -1133,7 +1133,7 @@ test("an organization: people invited once are members of all its projects, its 
   await fetch(`${url}/api/stripe/webhook`, { method: "POST", headers: { "stripe-signature": `t=${t},v1=${await signStripe("whsec_local", t, body)}` }, body });
   assert.equal((await (await A("GET", `/api/billing?org=${slug}`)).json()).plan, "pro");
   assert.equal((await (await A("GET", "/api/billing")).json()).plan, "free", "alice's own plan is untouched");
-  assert.equal((await (await A("GET", `/api/projects/${shared}/overview`)).json()).project.limits.checkMinutes, 300);
+  assert.equal((await (await A("GET", `/api/projects/${shared}/overview`)).json()).project.limits.checkMinutesMonth, 2000);
   assert.equal((await A("POST", "/api/projects", { name: project("e2e-org3"), org: slug })).status, 200);
 
   // Where Mergery emails a person lives on their account.
@@ -2386,4 +2386,44 @@ test("an owner mirrors main to another git host: each landing is pushed, a copy 
   assert.equal((await admin.req("GET", "/settings/mirror")).mirror.url, copy.remote, "the saved mirror is unchanged");
   await admin.req("DELETE", "/settings/mirror");
   assert.equal((await admin.req("GET", "/settings/mirror")).mirror, null);
+});
+
+test("a paying account's projects share monthly pools: checks and landed changes count toward the account, shown on its plan", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery, sleep } = await import("../demo/client.mjs");
+  const login = `pool${Date.now().toString(36).slice(-5)}`;
+  const cookie = ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const as = (method: string, path: string, body?: unknown) => fetch(`${url}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  await fetch(`${url}/api/admin/creators`, { method: "POST", headers: { authorization: `Bearer ${env.LOOM_ADMIN_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ login }) });
+  const name = project("e2e-pool");
+  assert.equal((await as("POST", "/api/projects", { name, description: "pools", requiredApprovals: 0, checks: { command: "sleep 2" } })).status, 200);
+  const before = await (await as("GET", "/api/billing")).json();
+  assert.equal(before.plan, "free");
+  assert.deepEqual(before.usage.used, { checks: 0, reviews: 0, changes: 0 });
+  assert.equal(before.plans.pro.checkMinutesMonth, 2000);
+  assert.equal(before.forSale.pro, true);
+  assert.equal(before.forSale.swarm, true, "any plan is for sale on a test key");
+
+  // The owner picks the larger check machine and back; the command stays.
+  let s = await (await as("POST", `/api/projects/${name}/settings`, { checks: { size: "standard" } })).json();
+  assert.deepEqual([s.checks.command, s.checks.size], ["sleep 2", "standard"]);
+  s = await (await as("POST", `/api/projects/${name}/settings`, { checks: { size: "basic" } })).json();
+  assert.equal(s.checks.size, "basic");
+  assert.equal((await as("POST", `/api/projects/${name}/settings`, { checks: { size: "huge" } })).status, 400);
+
+  const key = await (await as("POST", `/api/projects/${name}/agents`, { name: "ada", role: "builder" })).json();
+  const ada = new Mergery(url, name, key.key);
+  const t = await ada.createTask("Add a file", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "a.txt": "a\n" }, "a");
+  const ch = await ada.submit(t.id, t.title, "a", {});
+  for (let i = 0; i < 60 && (await ada.change(ch.id)).status !== "merged"; i++) await sleep(500);
+  assert.equal((await ada.change(ch.id)).status, "merged");
+  const after = await (await as("GET", "/api/billing")).json();
+  assert.equal(after.usage.used.changes, 1);
+  assert.ok(after.usage.used.checks > 0, "the merge queue's check counted toward the month's minutes");
+  assert.match(after.usage.month, /^\d{4}-\d{2}$/);
+
+  // Switching plans needs a subscription first.
+  assert.equal((await as("POST", "/api/billing/switch", { plan: "swarm" })).status, 409);
+  assert.equal((await as("POST", "/api/billing/checkout", { plan: "nope" })).status, 400);
 });

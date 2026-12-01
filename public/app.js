@@ -1660,41 +1660,72 @@ const keyBox = (k, proj) => `<div class="card"><b>Key for ${esc(k.name)}</b> <sp
   <button class="ghost mini" data-copy="${esc(k.key)}">Copy key</button></div>`;
 function wireCopy(root) { for (const b of root.querySelectorAll("[data-copy]")) b.onclick = () => navigator.clipboard?.writeText(b.dataset.copy).then(() => toast("Copied")); }
 
+const n0 = (x) => Number(x).toLocaleString("en-US");
 /** What a plan gives, in a phrase. 0 is no limit. */
-const planLimits = (x) => `${x.projects} project${x.projects === 1 ? "" : "s"} (${x.privateProjects ? `${x.privateProjects} private` : "any of them private"}), ${x.agents ? `${x.agents} agents` : "as many agents as you like"} and ${x.checkMinutes} minutes of checks a day per project`;
+const planLimits = (x) => `${x.projects} project${x.projects === 1 ? "" : "s"} (${x.privateProjects ? `${x.privateProjects} private` : "any of them private"}), ${x.agents ? `${x.agents} agents` : "as many agents as you like"}, and each month ${n0(x.checkMinutesMonth)} check minutes, ${n0(x.reviewsMonth)} reviews by Mergery's review agent and ${n0(x.changesMonth)} landed changes, shared by all its projects`;
+
+/** This month's use of each pool against the plan's caps, as meters. */
+function usageHtml(b, p) {
+  if (!b.usage || !p) return "";
+  const rows = [["checks", "Check minutes", p.checkMinutesMonth], ["reviews", "Reviews by Mergery's review agent", p.reviewsMonth], ["changes", "Landed changes", p.changesMonth]];
+  const resets = new Date(b.usage.resets).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  return `<div class="usage">${rows.map(([k, label, cap]) => {
+    const used = b.usage.used?.[k] ?? 0, pct = cap ? Math.min(100, (used / cap) * 100) : 0;
+    const tone = pct >= 100 ? "var(--bad)" : pct >= 80 ? "var(--warn)" : "var(--ok)";
+    return `<div class="meta"><span class="grow">${label}</span> <b>${used > 0 && used < 10 ? used.toFixed(1) : n0(Math.round(used))}</b> of ${n0(cap)}${pct >= 100 ? " · used up" : pct >= 80 ? " · almost used up" : ""}</div><div class="meter" role="meter" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="${cap}" aria-valuenow="${Math.round(used)}"><span style="width:${pct}%;background:${tone}"></span></div>`;
+  }).join("")}<p class="meta">This month so far, across all projects on the plan. Refills ${esc(resets)} (UTC). A project's own Anthropic key doesn't count toward reviews; a minute on the larger check machine counts as 3.</p></div>`;
+}
+
+/** The button to the next plan up, or a line saying it isn't on sale yet. */
+function nextPlanHtml(b, from, o = "") {
+  const next = from === "free" ? "pro" : from === "pro" ? "swarm" : null;
+  if (!next) return "";
+  const q = b.plans[next];
+  const launch = q.launch ? " launch price, locked for 12 months" : "";
+  if (from === "pro") {
+    if (b.canSwitch) return `<button data-billing="switch" data-plan="swarm"${o}>Switch to ${esc(q.name)} (${esc(q.price)}, prorated)</button>`;
+    return `<span class="meta">${esc(q.name)} (${esc(q.price)}) for heavy swarms is coming: write to the site's owners to get on it.</span>`;
+  }
+  if (!b.forSale?.[next]) return "";
+  const swarm = b.plans.swarm && b.forSale?.swarm ? `<button class="ghost" data-billing="checkout" data-plan="swarm"${o}>Or ${esc(b.plans.swarm.name)} (${esc(b.plans.swarm.price)}) for heavy swarms</button>` : "";
+  return `<button data-billing="checkout" data-plan="${next}"${o}>Upgrade to ${esc(q.name)} (${esc(q.price)}${launch})</button>${swarm}`;
+}
 
 /** The signed-in person's plan, and the buttons to change it. Empty when the server takes no payments. */
 async function planHtml(org = null) {
   const b = await fetch(`/api/billing${org ? `?org=${encodeURIComponent(org)}` : ""}`, { cache: "no-store" }).then((r) => r.json()).catch(() => ({ enabled: false }));
   if (!b.enabled || !b.plan) return "";
   const o = org ? ` data-org="${esc(org)}"` : "";
+  const pro = b.plans.pro;
+  const renews = b.renews && b.paid !== "free" ? ` Renews ${new Date(b.renews).toLocaleDateString()}.` : "";
+  const launch = (p) => (p?.launch && b.paid === b.plan ? ` Your ${esc(p.price)} is a launch price, locked for 12 months from when you subscribed.` : "");
   if (org) {
     // An org's plan: its owners change it; its members see it.
-    const p = b.plan === "unlimited" ? null : b.plans[b.plan], pro = b.plans.pro;
-    const lim = planLimits;
-    const what = !p ? `${esc(org)} is run by this server's owners, so no limits apply.` : `${esc(org)} is on <b>${esc(p.name)}</b>: ${lim(p)}.${b.renews && b.paid === "pro" ? ` Renews ${new Date(b.renews).toLocaleDateString()}.` : ""}`;
+    const p = b.plan === "unlimited" ? null : b.plans[b.plan];
+    const what = !p ? `${esc(org)} is run by this server's owners, so no limits apply.` : `${esc(org)} is on <b>${esc(p.name)}</b>: ${planLimits(p)}.${renews}${launch(p)}`;
     const owner = b.role === "owner";
-    const buy = owner && b.paid !== "pro" && (p || b.test) ? `<button data-billing="checkout"${o}>${p ? `Upgrade ${esc(org)} to ${esc(pro.name)} (${esc(pro.price)})` : `Try ${esc(pro.name)} checkout (test mode)`}</button>` : "";
+    const buy = owner ? (p ? nextPlanHtml(b, b.paid, o) : b.test && b.paid === "free" ? `<button data-billing="checkout" data-plan="pro"${o}>Try ${esc(pro.name)} checkout (test mode)</button>` : "") : "";
     const manage = b.manage ? `<button class="ghost" data-billing="portal"${o}>Manage billing</button>` : "";
-    return `<p class="meta">${what}${b.test && owner ? " Stripe is in test mode: pay with card 4242 4242 4242 4242." : ""}${!owner ? ` Its owners manage the plan.` : ""}</p>${buy || manage ? `<div class="row">${buy}${manage}</div>` : ""}`;
+    return `<p class="meta">${what}${b.test && owner ? " Stripe is in test mode: pay with card 4242 4242 4242 4242." : ""}${!owner ? ` Its owners manage the plan.` : ""}</p>${usageHtml(b, p)}${buy || manage ? `<div class="row">${buy}${manage}</div>` : ""}`;
   }
-  const pro = b.plans.pro;
-  const limits = planLimits;
   if (b.plan === "unlimited") {
     // An owner of the server: no limits. With a test key they can still walk through Checkout.
-    const tryIt = b.test && b.paid !== "pro" ? `<div class="row"><button class="ghost" data-billing="checkout">Try ${esc(pro.name)} checkout (test mode)</button></div>` : "";
-    return `<p class="meta">You run this server, so no limits apply to you. Everyone else starts on the free plan and can upgrade to <b>${esc(pro.name)}</b> (${esc(pro.price)}).${b.test ? ` Stripe is in test mode: pay with card 4242 4242 4242 4242.` : ""}${b.paid === "pro" ? ` Your test subscription is active.` : ""}</p>${tryIt}${b.manage ? `<div class="row"><button class="ghost" data-billing="portal">Manage billing</button></div>` : ""}`;
+    const tryIt = b.test && b.paid === "free" ? `<div class="row"><button class="ghost" data-billing="checkout" data-plan="pro">Try ${esc(pro.name)} checkout (test mode)</button></div>` : "";
+    return `<p class="meta">You run this server, so no limits apply to you. Everyone else starts on the free plan and can upgrade to <b>${esc(pro.name)}</b> (${esc(pro.price)}).${b.test ? ` Stripe is in test mode: pay with card 4242 4242 4242 4242.` : ""}${b.paid !== "free" ? ` Your test subscription is active.` : ""}</p>${tryIt}${b.manage ? `<div class="row"><button class="ghost" data-billing="portal">Manage billing</button></div>` : ""}`;
   }
   const p = b.plans[b.plan];
-  return b.plan === "pro"
-    ? `<p class="meta">You're on <b>${esc(p.name)}</b>: ${limits(p)}.${b.status && b.status !== "active" ? ` Payment status: <b>${esc(b.status)}</b>.` : ""}${b.renews ? ` Renews ${new Date(b.renews).toLocaleDateString()}.` : ""}</p>${b.manage ? `<div class="row"><button class="ghost" data-billing="portal">Manage billing</button></div>` : ""}`
-    : `<p class="meta">You're on the <b>free plan</b>: ${limits(p)}. <b>${esc(pro.name)}</b> (${esc(pro.price)}) gives you ${limits(pro)}.</p><div class="row"><button data-billing="checkout">Upgrade to ${esc(pro.name)}</button>${b.manage ? `<button class="ghost" data-billing="portal">Billing history</button>` : ""}</div>`;
+  const next = nextPlanHtml(b, b.plan);
+  const manage = b.manage ? `<button class="ghost" data-billing="portal">${b.plan === "free" ? "Billing history" : "Manage billing"}</button>` : "";
+  const head = b.plan === "free"
+    ? `<p class="meta">You're on the <b>free plan</b>: ${planLimits(p)}. <b>${esc(pro.name)}</b> (${esc(pro.price)}) gives you ${planLimits(pro)}.</p>`
+    : `<p class="meta">You're on <b>${esc(p.name)}</b>: ${planLimits(p)}.${b.status && b.status !== "active" ? ` Payment status: <b>${esc(b.status)}</b>.` : ""}${renews}${launch(p)}</p>`;
+  return `${head}${usageHtml(b, p)}${next || manage ? `<div class="row">${next}${manage}</div>` : ""}`;
 }
 
 function wireBilling(root) {
   for (const btn of root.querySelectorAll("[data-billing]")) btn.onclick = async () => {
     btn.disabled = true;
-    const res = await fetch(`/api/billing/${btn.dataset.billing}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ back: `${location.pathname}${location.search}${location.hash}`, org: btn.dataset.org || undefined }) });
+    const res = await fetch(`/api/billing/${btn.dataset.billing}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ back: `${location.pathname}${location.search}${location.hash}`, org: btn.dataset.org || undefined, plan: btn.dataset.plan || undefined }) });
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.url) { btn.disabled = false; return toast(d.error ?? `HTTP ${res.status}`); }
     location.href = d.url;
@@ -2058,6 +2089,7 @@ async function showSettings(tab) {
     <h2 data-sec="checks">Checks</h2>
     <p class="meta">${state?.project?.checks ? `Before anything lands, the merge queue runs <span class="mono">${esc(state.project.checks.command)}</span> on main with the change in it, in a container. A change that fails goes back to its author with the output, like a conflict.` : "No checks yet. Set a command (for example <span class=\"mono\">npm ci && npm test</span>) and the merge queue runs it on main with each change before main moves."}</p>
     ${isOwner() ? `<div class="row"><input id="checks-cmd" class="mono grow" placeholder="npm ci && npm test" value="${esc(state?.project?.checks?.command ?? "")}"><button class="ghost" id="checks-save">Save</button></div>` : ""}
+    ${state?.project?.checks ? `<p class="meta">Checks run on a <b>${state.project.checks.size === "standard" ? "larger machine (4 GiB, 1/2 vCPU)" : "small machine (1 GiB, 1/4 vCPU)"}</b>.${state.project.checks.size === "standard" ? " Each minute on it counts as 3 against the plan's check minutes." : " Most test suites fit; a suite that runs out of memory needs the larger one, whose minutes count as 3."}</p>${isOwner() ? `<div class="row"><button class="ghost" id="checks-size" data-size="${state.project.checks.size === "standard" ? "basic" : "standard"}">${state.project.checks.size === "standard" ? "Use the small machine" : "Use the larger machine"}</button></div>` : ""}` : ""}
     ${state?.project?.checks ? `<p class="meta">${state.project.autoBisect === false ? "<b>Auto-bisect is off.</b>" : "<b>Auto-bisect is on.</b> When changes by different agents keep failing the checks, Mergery checks main itself and, if main fails, finds the change that broke it and opens its revert for a person to approve."}${state.project.lastBisect ? ` Last bisect: ${esc(state.project.lastBisect.verdict ?? state.project.lastBisect.status)}${state.project.lastBisect.culprit ? ` (<a href="#change/${state.project.lastBisect.culprit.id}">#${state.project.lastBisect.culprit.id} ${esc(state.project.lastBisect.culprit.title)}</a>, <a href="#incident/bisect/${state.project.lastBisect.id}">incident view</a>)` : ""}.` : ""}</p>${isOwner() ? `<div class="row"><button class="ghost" id="bisect-toggle">${state.project.autoBisect === false ? "Turn auto-bisect on" : "Turn auto-bisect off"}</button></div>` : ""}` : ""}
     ${cs ? `<details class="set-more"${cs.secrets.length ? " open" : ""}><summary>Secrets for checks${cs.secrets.length ? ` (${cs.secrets.length})` : ""}</summary><p class="meta"><b>Secrets</b> the check command gets as environment variables, such as a registry token. They're encrypted at rest, never shown again, and replaced with <span class="mono">[secret NAME]</span> wherever they show up in check output or traces. The merge queue's checks get them all; an agent's own <span class="mono">run_checks</span> gets only the ones you allow, because code an agent wrote can print or send what it's given.</p>
     ${cs.secrets.map((x) => `<div class="qrow"><span class="grow"><span class="mono">${esc(x.name)}</span> <span class="meta">${x.onDemand ? "merge queue and agents' run_checks" : "merge queue only"} · set by ${esc(x.setBy ?? "?")} ${ago(x.updatedAt)}${x.readable ? "" : " · can't be read: the Worker secret that sealed it is gone"}</span></span><button class="ghost mini" data-secret-demand="${esc(x.name)}" data-on="${x.onDemand ? "" : "1"}">${x.onDemand ? "Merge queue only" : "Allow in run_checks"}</button><button class="ghost mini" data-secret-remove="${esc(x.name)}">Remove</button></div>`).join("")}
@@ -2286,6 +2318,11 @@ async function showSettings(tab) {
   if ($("#checks-save")) $("#checks-save").onclick = async () => {
     try { const r = await act("POST", "/settings", { checks: { command: $("#checks-cmd").value } }); state.project.checks = r.checks; } catch { return; }
     toast(state.project.checks ? "Checks saved" : "Checks turned off");
+    showSettings();
+  };
+  if ($("#checks-size")) $("#checks-size").onclick = async () => {
+    try { const r = await act("POST", "/settings", { checks: { size: $("#checks-size").dataset.size } }); state.project.checks = r.checks; } catch { return; }
+    toast("Check machine changed");
     showSettings();
   };
   for (const [id, key] of [["#model-reviewers", "reviewers"], ["#model-intent", "intent"]]) {
@@ -2623,6 +2660,8 @@ function describe(e) {
     case "merge.failed": return ["conflict", `Merging #${e.change_id} failed ${d.attempts} times (${esc(d.error)}). Sent back to ${to}.`];
     case "merge.reconciled": return ["merged", `#${e.change_id} was already on main <span class="mono">${(d.commit ?? "").slice(0, 7)}</span>; its unfinished merge was completed${who && e.actor ? ` by ${who}` : ""} (v${d.version})`];
     case "change.withdrawn": return ["", `#${e.change_id} was withdrawn by ${esc(d.by ?? "Mergery")}${d.reason ? `: ${esc(d.reason)}` : ""}`];
+    case "checks.budget": return ["conflict", esc(d.advice ?? `The checks are out of minutes; the merge queue waits until ${new Date(d.until).toLocaleString()}`)];
+    case "plan.usage": return ["stale", esc(d.advice)];
     case "checks.started": return ["", `Running the checks on main with ${d.changes.map((x) => `#${x}`).join(", ")}: <span class="mono">${esc(d.command)}</span>`];
     case "checks.passed": return ["merged", `Checks passed with #${e.change_id} (${Math.round(d.ms / 100) / 10}s)`];
     case "checks.failed": return ["conflict", d.blame === "project" ? `The checks couldn't run on #${e.change_id}: ${esc(d.hint)}` : `#${e.change_id} fails the checks on main${d.alongside ? ` after ${esc(d.alongside.join(", "))}` : ""} (exit ${d.exitCode})${d.hint ? `: ${esc(d.hint)}` : ""}. Sent back to ${to}.`];

@@ -39,6 +39,8 @@ export interface Env {
   STRIPE_WEBHOOK_SECRET?: string;
   /** A Stripe price for Mergery Pro; without one, Checkout uses $10 a month. */
   STRIPE_PRICE_ID?: string;
+  /** A Stripe price for Mergery Swarm. Without one (and a live key), Swarm shows on /pricing but can't be bought yet. */
+  STRIPE_SWARM_PRICE_ID?: string;
   /** A customer portal configuration for Mergery, when the account's default isn't the one to show. */
   STRIPE_PORTAL_CONFIGURATION?: string;
   /** Tests point this at a stand-in. Defaults to https://api.stripe.com. */

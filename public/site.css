@@ -98,8 +98,9 @@ h2 { font-size: clamp(26px, 3.4vw, 36px); line-height: 1.15; letter-spacing: -.0
 .card code { background: var(--chip); padding: 1px 5px; border-radius: 4px; }
 
 /* Pricing */
-.plans { display: grid; grid-template-columns: repeat(2, minmax(0, 360px)); gap: 20px; }
-@media (max-width: 760px) { .plans { grid-template-columns: 1fr; } }
+.plans { display: grid; grid-template-columns: repeat(3, minmax(0, 340px)); gap: 20px; }
+@media (max-width: 960px) { .plans { grid-template-columns: 1fr; max-width: 420px; } }
+.plan .launch { margin: 0 0 8px; font-size: 14px; color: var(--muted); }
 .plan { display: flex; flex-direction: column; }
 .plan.pro { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .plan .price { font-size: 40px; font-weight: 700; letter-spacing: -.02em; margin: 4px 0 2px; }
