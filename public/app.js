@@ -2659,6 +2659,7 @@ function describe(e) {
     case "agent.joined": return ["", `${who} joined as ${d.role}${d.via ? ` under ${esc(name(d.via))}'s key` : ""}`];
     case "task.created": return ["", `${who} created${d.priority ? ` ${d.priority === "urgent" ? "urgent" : "high-priority"}` : ""} task #${e.task_id} “${esc(d.title)}”`];
     case "task.prioritized": return [d.priority === "urgent" ? "directive" : "", `${who} set task #${e.task_id} to ${esc(d.priority)} priority (was ${esc(d.was)})${d.note ? `: “${esc(d.note)}”` : ""}`];
+    case "task.dependencies": return ["", d.dependsOn?.length ? `${who} set task #${e.task_id} to wait on ${d.dependsOn.map((n) => `#${n}`).join(", ")}` : `${who} cleared what task #${e.task_id} waits on`];
     case "task.claimed": return ["", `${who} ${d.resumed ? "took over" : "claimed"} task #${e.task_id} in workspace <span class="mono">${esc(d.workspace)}</span>`];
     case "task.reassigned": return ["stale", `Task #${e.task_id} reassigned: ${esc(d.reason)}`];
     case "task.deleted": return ["stale", `${who} deleted task #${e.task_id} “${esc(d.title)}”${d.changes?.length ? ` and its ${d.changes.length === 1 ? "change" : "changes"}` : ""}`];

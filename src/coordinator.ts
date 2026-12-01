@@ -37,6 +37,7 @@ import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, sign
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
+import { TaskListError, parseIds, readIds } from "./tasklists";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -845,7 +846,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private task(id: number) {
     const t = this.sql.exec("SELECT * FROM tasks WHERE id = ?", id).toArray()[0];
     if (!t) throw new HttpError(404, `task ${id} not found`);
-    return { ...t, depends_on: JSON.parse(t.depends_on as string), related: JSON.parse((t.related as string) ?? "[]") } as any;
+    return { ...t, depends_on: readIds(t.depends_on), related: readIds(t.related) } as any;
   }
   private change(id: number) {
     const c = this.sql.exec("SELECT * FROM changes WHERE id = ?", id).toArray()[0];
@@ -1371,6 +1372,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "tasks" && b && c === "claim") return json(await this.claim(actor, Number(b)));
     if (a === "tasks" && b && c === "release") return json(this.releaseTask(actor, Number(b), body.reason));
     if (a === "tasks" && b && c === "priority" && m === "POST") return json(this.setPriority(actor, Number(b), body.priority, body.note));
+    if (a === "tasks" && b && c === "dependencies" && m === "POST") return json(this.setDependencies(actor, Number(b), body.dependsOn));
     if (a === "intents" && !b && m === "POST") return json(await this.declareIntent(actor, body));
     if (a === "intents" && b && m === "DELETE") return json(this.releaseIntent(actor, Number(b)));
     if (a === "workspaces" && b && c === "commit") return json(await this.commitToWorkspace(actor, b, body));
@@ -1653,9 +1655,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── tasks and workspaces ─────────────────────────────────────────────────
 
-  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: number[]; parent?: number; related?: number[]; attempts?: number; assignee?: string | null; priority?: string }) {
+  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string }) {
     if (!body.title) throw new HttpError(400, "title is required");
     const priority = this.checkPriority(actor, body.priority ?? "normal");
+    const dependsOn = this.taskIds("dependsOn", body.dependsOn);
+    const related = this.taskIds("related", body.related);
     if (body.parent) this.task(body.parent);
     const attempts = Math.floor(Number(body.attempts ?? 1));
     if (attempts > 5) throw new HttpError(400, "attempts is between 2 and 5");
@@ -1666,7 +1670,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const now = Date.now();
     const row = this.sql
       .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-        body.title, body.description ?? "", JSON.stringify(body.dependsOn ?? []), body.parent ?? null, JSON.stringify(body.related ?? []), actor.id, now, now,
+        body.title, body.description ?? "", JSON.stringify(dependsOn), body.parent ?? null, JSON.stringify(related), actor.id, now, now,
         attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open", priority)
       .one();
     const id = row.id as number;
@@ -1676,11 +1680,54 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const child = this.sql.exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempt, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING id",
         `${body.title} (attempt ${k} of ${attempts})`,
         `${body.description ?? ""}\n\nThis is one of ${attempts} independent attempts at task #${id}. Solve it your own way; don't copy or wait for the other attempts. The agents vote on which attempt lands, weighted by their track records, and the rest are closed with their context kept.`.trim(),
-        JSON.stringify(body.dependsOn ?? []), id, JSON.stringify(body.related ?? []), actor.id, now, now, priority).one();
+        JSON.stringify(dependsOn), id, JSON.stringify(related), actor.id, now, now, priority).one();
       this.emit("task.created", { actor: actor.id, task: child.id as number, data: { title: `${body.title} (attempt ${k} of ${attempts})`, parent: id, attempt: true } });
     }
     if (assignee) this.assign(actor, id, assignee);
     return { ...this.task(id), attemptTasks: attempts > 1 ? this.contestAttempts(id).map((t) => t.id) : undefined };
+  }
+
+  /** Task ids from a request field: a list of ids of tasks on this board, or a 400 saying what's wrong. */
+  private taskIds(field: string, value: unknown, self?: number): number[] {
+    let ids: number[];
+    try {
+      ids = parseIds(field, value);
+    } catch (e) {
+      if (e instanceof TaskListError) throw new HttpError(400, e.message);
+      throw e;
+    }
+    if (self && ids.includes(self)) throw new HttpError(400, `task ${self} can't be in its own ${field}`);
+    const missing = ids.filter((id) => !this.sql.exec("SELECT 1 FROM tasks WHERE id = ?", id).toArray().length);
+    if (missing.length) throw new HttpError(400, `${field}: no task ${missing.map((id) => `#${id}`).join(", ")} on this board`);
+    return ids;
+  }
+
+  /**
+   * Replace the tasks a task waits on. An empty list clears them. Refuses a
+   * list that would make the task wait on itself, directly or through others,
+   * and tasks that already landed or were closed. A contest's attempts follow
+   * the contest.
+   */
+  private setDependencies(actor: Agent, taskId: number, value: unknown) {
+    const task = this.task(taskId);
+    if (task.status === "merged" || task.status === "closed") throw new HttpError(409, `task ${taskId} is ${task.status}; its dependencies no longer matter`);
+    const id = task.attempt && task.parent ? task.parent : taskId;
+    const deps = this.taskIds("dependsOn", value, id);
+    // A cycle: some dependency already waits, through others, on this task.
+    const seen = new Set<number>();
+    const stack = [...deps];
+    while (stack.length) {
+      const d = stack.pop()!;
+      if (d === id) throw new HttpError(400, `that would make task ${id} wait on itself through its dependencies`);
+      if (seen.has(d)) continue;
+      seen.add(d);
+      const row = this.sql.exec("SELECT depends_on FROM tasks WHERE id = ?", d).toArray()[0];
+      if (row) stack.push(...readIds(row.depends_on));
+    }
+    const was = readIds(this.sql.exec("SELECT depends_on FROM tasks WHERE id = ?", id).one().depends_on);
+    this.sql.exec("UPDATE tasks SET depends_on = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", JSON.stringify(deps), Date.now(), id, id);
+    this.emit("task.dependencies", { actor: actor.id, task: id, to: null, data: { dependsOn: deps, was } });
+    return this.task(taskId);
   }
 
   /** A valid priority this actor may set: people (and their stand-ins) any, agents normal or high. */
@@ -3296,7 +3343,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     });
     const unblocked = new Set<number>();
     for (const r of this.sql.exec("SELECT id FROM tasks WHERE waits_for = ? AND status NOT IN ('merged','closed')", ch.task_id).toArray()) unblocked.add(r.id as number);
-    for (const r of this.sql.exec("SELECT t.id FROM tasks t, json_each(t.depends_on) d WHERE d.value = ? AND t.status = 'open'", ch.task_id).toArray()) unblocked.add(r.id as number);
+    for (const r of this.sql.exec("SELECT id, depends_on FROM tasks WHERE status = 'open' AND depends_on != '[]'").toArray()) if (readIds(r.depends_on).includes(ch.task_id as number)) unblocked.add(r.id as number);
     for (const id of unblocked) this.emit("task.unblocked", { task: id, data: { after: ch.task_id } });
   }
 
@@ -4518,7 +4565,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec(`UPDATE workspaces SET status = 'closed', done_at = 0 WHERE ${inIds("task_id")} AND status = 'active'`, ...ids);
     // Tasks that waited on this one no longer do.
     for (const r of this.sql.exec("SELECT id, depends_on FROM tasks WHERE depends_on != '[]'").toArray()) {
-      const deps = JSON.parse(r.depends_on as string) as number[];
+      const deps = readIds(r.depends_on);
       if (deps.some((d) => ids.includes(d))) this.sql.exec("UPDATE tasks SET depends_on = ? WHERE id = ?", JSON.stringify(deps.filter((d) => !ids.includes(d))), r.id);
     }
     this.sql.exec(`UPDATE tasks SET waits_for = NULL WHERE ${inIds("waits_for")}`, ...ids);
@@ -4803,10 +4850,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Hand a task to a specific agent (or to nobody). The workspace and context go with it. */
-  private assign(actor: Agent, taskId: number, agentId: string | null, note?: string, related?: number[]) {
+  private assign(actor: Agent, taskId: number, agentId: string | null, note?: string, relatedIn?: unknown) {
     const task = this.task(taskId);
     if (agentId) agentId = this.memberOrAgent(agentId);
-    if (related?.length) this.sql.exec("UPDATE tasks SET related = ? WHERE id = ?", JSON.stringify([...new Set([...task.related, ...related])]), taskId);
+    const related = this.taskIds("related", relatedIn, taskId);
+    if (related.length) this.sql.exec("UPDATE tasks SET related = ? WHERE id = ?", JSON.stringify([...new Set([...task.related, ...related])]), taskId);
     this.sql.exec("UPDATE tasks SET assignee = ?, status = CASE WHEN ? IS NULL AND status = 'claimed' THEN 'open' ELSE status END, updated_at = ? WHERE id = ?", agentId, agentId, Date.now(), taskId);
     if (task.workspace) this.sql.exec("UPDATE workspaces SET agent_id = ? WHERE name = ?", agentId, task.workspace);
     this.sql.exec("UPDATE intents SET agent_id = ? WHERE task_id = ? AND released_at IS NULL", agentId, taskId);
@@ -5545,7 +5593,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Open tasks, most pressing first; urgent ones lead the whole list.
     const urgent: typeof items = [];
     for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
-      if ((JSON.parse(t.depends_on as string) as number[]).some((d) => !merged.has(d))) continue;
+      if (readIds(t.depends_on).some((d) => !merged.has(d))) continue;
       const priority = (t.priority as Priority) ?? "normal";
       const item = { key: `task:${t.id}`, kind: "task", task: t.id as number, priority, text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) };
       (priority === "urgent" ? urgent : items).push(item);
@@ -7338,7 +7386,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const intent = this.sql.exec("SELECT paths, description, released_at FROM intents WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       const change = this.sql.exec("SELECT id, title, status FROM changes WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       return {
-        ...t, depends_on: JSON.parse(t.depends_on as string), assigneeName: this.agentName(t.assignee as string),
+        ...t, depends_on: readIds(t.depends_on), assigneeName: this.agentName(t.assignee as string),
         intent: intent ? { paths: JSON.parse(intent.paths as string), description: intent.description, live: intent.released_at === null } : null,
         change: change ?? null,
       };
@@ -7771,7 +7819,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private state() {
     const agents = this.sql.exec("SELECT id, name, role, paused, created_at, last_seen FROM agents ORDER BY created_at").toArray();
-    const tasks = this.sql.exec("SELECT * FROM tasks ORDER BY id").toArray().map((t) => ({ ...t, depends_on: JSON.parse(t.depends_on as string) }));
+    const tasks = this.sql.exec("SELECT * FROM tasks ORDER BY id").toArray().map((t) => ({ ...t, depends_on: readIds(t.depends_on), related: readIds(t.related) }));
     const changes = this.sql.exec("SELECT * FROM changes ORDER BY id").toArray().map((c) => ({ ...c, files: JSON.parse(c.files as string), undeclared: JSON.parse(c.undeclared as string), conflicts: c.conflicts ? JSON.parse(c.conflicts as string) : null }));
     const reviews = this.sql.exec("SELECT id, change_id, reviewer, verdict, body, created_at FROM reviews ORDER BY id").toArray();
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events ORDER BY seq DESC LIMIT 150").toArray()).reverse();
