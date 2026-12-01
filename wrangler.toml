@@ -77,8 +77,8 @@ queue = "loom-artifacts-events"
 max_batch_size = 20
 max_batch_timeout = 1
 
-# Projects a first-time visitor sees first; the first one opens by default.
-# Leave empty to open the newest public project.
+# Projects a first-time visitor sees after the sample project (ratekeeper,
+# src/sample.ts), which always comes first and opens by default.
 # Workers AI: Clef judges for the deputy when a project brings no key of its own.
 [ai]
 binding = "AI"
@@ -89,9 +89,12 @@ binding = "AI"
 # name = "EMAIL"
 
 [vars]
-LOOM_SHOWCASE = "todo-swarm,contest-and-votes,checks-in-the-queue,code-review"
+# The October demo projects (todo-swarm and others) still open by name, but
+# their agents are long gone, so they aren't shown to visitors any more.
+LOOM_SHOWCASE = ""
 # The change the landing page links to, "<project>/<change id>": a showcase
-# change whose traces are published, so visitors open its Intent view.
+# change whose traces are published, so visitors open its Intent view. Empty
+# means the sample project's featured change.
 LOOM_FEATURED = ""
 # Google Analytics 4 for the hosted site's visitor counts: a measurement ID like
 # "G-ABC123XYZ", or a Tag Manager container "GTM-ABC123" that holds the GA4 tag

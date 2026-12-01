@@ -15,7 +15,8 @@
     "demo:claude": "node demo/claude-swarm.mjs",
     "setup": "node scripts/setup.mjs",
     "doctor": "node scripts/doctor.mjs",
-    "phone-check": "node scripts/phone-check.mjs"
+    "phone-check": "node scripts/phone-check.mjs",
+    "record-sample": "node --import tsx scripts/record-sample.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.131.0",

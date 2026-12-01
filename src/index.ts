@@ -13,6 +13,7 @@ import { ORG_SLUG, orgAccount, type OrgPeople, type OrgRole } from "./orgs";
 import { HELP_LIMITS, HELP_WORKERS_AI_MODEL, askHelp, parseHelpInput, projectDigest, type HelpModel } from "./helpdesk";
 import { MERGERY_SKILL } from "./askskill";
 import { adminReport, pool, type ProjectUsage, type RegistryDump } from "./admin";
+import { READ_ONLY, SAMPLE_PROJECT, handleSample, sampleListing } from "./sample";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
 
@@ -193,6 +194,7 @@ async function createProject(env: Env, user: User | null, body: any): Promise<Re
     plan = may.plan;
   }
   if (!PROJECT_NAME.test(body.name ?? "")) return Response.json({ error: "name must be lowercase letters, digits and dashes" }, { status: 400 });
+  if (body.name === SAMPLE_PROJECT) return Response.json({ error: `${SAMPLE_PROJECT} is the sample project's name; pick another` }, { status: 409 });
   const jurisdiction = parseJurisdiction(env, body.jurisdiction);
   if (jurisdiction && typeof jurisdiction === "object") return Response.json({ error: jurisdiction.error }, { status: jurisdiction.status });
   const placement = parsePlacement(body.placement);
@@ -339,7 +341,10 @@ export default {
       const shown = all.filter((_, i) => seen[i]);
       // ?mine=1: mark the projects the signed-in person belongs to, so the app opens one of theirs, not a stranger's.
       const mine = user && url.searchParams.get("mine") ? await Promise.all(shown.map((p) => coordinator(env, p.name).then((c) => c.fetch("https://do/member", { headers })).then((r) => r.json<{ member: boolean }>()).then((r) => r.member).catch(() => false))) : null;
-      return Response.json(shown.map((p, i) => ({ ...p, jurisdiction: p.jurisdiction ?? null, ...(mine ? { mine: mine[i] } : {}) })));
+      const out: Record<string, unknown>[] = shown.map((p, i) => ({ ...p, jurisdiction: p.jurisdiction ?? null, ...(mine ? { mine: mine[i] } : {}) }));
+      // The sample project (src/sample.ts) has no coordinator, so the registry doesn't know it.
+      if (!shown.some((p) => p.name === SAMPLE_PROJECT)) out.unshift(sampleListing());
+      return Response.json(out);
     }
 
     // Billing: a person's plan, Checkout to upgrade, Stripe's portal to manage it, and Stripe's webhook.
@@ -517,6 +522,10 @@ export default {
       await syncProjects(env, slug, o.members, o.projects);
       return Response.json(o);
     }
+
+    // The sample project: recorded, served read-only, never stale (src/sample.ts).
+    const sm = path.match(/^\/api\/projects\/([a-z0-9-]+)(?:\/(.*))?$/);
+    if (sm && sm[1] === SAMPLE_PROJECT) return sm[2] === undefined ? Response.json({ error: READ_ONLY }, { status: 403 }) : handleSample(req, sm[2]);
 
     // Moving a project into an org, or out of one to be its mover's own. Its people and plan follow.
     const mv = req.method === "POST" && path.match(/^\/api\/projects\/([a-z0-9-]+)\/org$/);

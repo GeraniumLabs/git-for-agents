@@ -8,6 +8,7 @@ import type { Env } from "./env";
 import { regions } from "./residency";
 import { seal, unseal } from "./secrets";
 import { githubRepo, repoVisible, sourceUrl, type GitHubRepo } from "./importer";
+import { SAMPLE_PROJECT, sampleFeatured } from "./sample";
 
 export interface User {
   /** Stable identity: "github:<lowercase login>". */
@@ -212,8 +213,14 @@ export function analytics(env: Env, req: Request): { id: string; consent: boolea
   return { id, consent: cf?.isEUCountry === "1" };
 }
 
+/** The projects a signed-out visitor is shown: the sample first, then LOOM_SHOWCASE. */
+export function showcase(env: Env): string[] {
+  return [SAMPLE_PROJECT, ...(env.LOOM_SHOWCASE ?? "").split(",").map((s) => s.trim()).filter((s) => s && s !== SAMPLE_PROJECT)];
+}
+
 export function featuredLink(env: Env): string | null {
-  const m = /^([a-z0-9][a-z0-9-]{1,40})\/(\d+)$/.exec((env.LOOM_FEATURED ?? "").trim());
+  // Unset, the landing page links to the sample project's featured change (src/sample.ts).
+  const m = /^([a-z0-9][a-z0-9-]{1,40})\/(\d+)$/.exec((env.LOOM_FEATURED ?? "").trim() || sampleFeatured());
   return m ? `/?project=${m[1]}#change/${m[2]}/intent` : null;
 }
 
@@ -226,7 +233,7 @@ export async function handleAuth(env: Env, req: Request, registry: Registry): Pr
   if (path === "/auth/me") {
     const app = await githubApp(env, registry);
     const me = await sessionUser(env, req);
-    return Response.json({ user: me, github: !!app, githubInstall: installUrl(env, app), repoAccess: !!(me && (await githubGrant(env, req, me))), dev: devLogin(env), showcase: (env.LOOM_SHOWCASE ?? "").split(",").map((s) => s.trim()).filter(Boolean), featured: featuredLink(env), regions: regions(env), analytics: analytics(env, req) }, { headers: { "cache-control": "no-store" } });
+    return Response.json({ user: me, github: !!app, githubInstall: installUrl(env, app), repoAccess: !!(me && (await githubGrant(env, req, me))), dev: devLogin(env), showcase: showcase(env), sample: SAMPLE_PROJECT, featured: featuredLink(env), regions: regions(env), analytics: analytics(env, req) }, { headers: { "cache-control": "no-store" } });
   }
 
   if (path === "/auth/logout" && req.method === "POST") {
