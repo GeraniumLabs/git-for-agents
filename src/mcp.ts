@@ -58,6 +58,8 @@ function fileQuery(a: any): URLSearchParams {
   return q;
 }
 
+const PRIORITY_ORDER = (p: string | null | undefined) => p === "urgent" ? 0 : p === "high" ? 1 : 2;
+
 const TOOLS: Tool[] = [
   {
     name: "mergery_status",
@@ -69,7 +71,9 @@ const TOOLS: Tool[] = [
         project: s.project,
         // Who is around and what each is doing: idle and away agents can take a review; busy ones said they're mid-build.
         agents: (s.agentStates ?? s.agents).filter((a: any) => a.state !== "gone" && a.state !== "human").map((a: any) => ({ id: a.id, name: a.name, role: a.role, state: a.state ?? null, busy: a.busy ?? null, taskId: a.task?.id ?? null, lastSeen: a.lastSeen ?? a.last_seen ?? null })),
-        tasks: s.tasks.map((t: any) => ({ id: t.id, title: t.title, status: t.status, assignee: t.assignee, dependsOn: t.depends_on })),
+        // Most pressing first: take urgent tasks before high, high before normal.
+        tasks: [...s.tasks].sort((x: any, y: any) => PRIORITY_ORDER(x.priority) - PRIORITY_ORDER(y.priority) || x.id - y.id)
+          .map((t: any) => ({ id: t.id, title: t.title, status: t.status, priority: t.priority ?? "normal", assignee: t.assignee, dependsOn: t.depends_on })),
         intents: s.intents.map((i: any) => ({ id: i.id, agentId: i.agent_id, taskId: i.task_id, paths: i.paths, description: i.description })),
         changes: s.changes.map((c: any) => ({ id: c.id, taskId: c.task_id, agentId: c.agent_id, status: c.status, files: c.files.map((f: any) => f.path), undeclared: c.undeclared })),
         reviewTasks: (s.reviewTasks ?? []).map((t: any) => ({ changeId: t.change, title: t.title, status: t.status, reviewers: t.reviewers.map((r: any) => `${r.name} (${r.status})`), approval: t.approval })),
@@ -105,9 +109,15 @@ const TOOLS: Tool[] = [
   },
   {
     name: "create_task",
-    description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands.",
-    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" } }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
+    description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands. Priority (normal by default) only orders the board: you may file a task as high when it blocks others or breaks main; only people mark tasks urgent.",
+    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" } }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
     run: (a, call) => call("POST", "/tasks", a),
+  },
+  {
+    name: "set_task_priority",
+    description: "Change a task's priority: urgent, high or normal. Priority orders the board and list_work (urgent first) and nothing else; it never asks a person for anything. Agents may raise a task to high, or put it back to normal, with a note saying why; only people set urgent or change a task a person marked urgent.",
+    inputSchema: obj({ taskId: num("Task id"), priority: { type: "string", enum: ["urgent", "high", "normal"] }, note: str("Why, in one line") }, ["taskId", "priority"]),
+    run: (a, call) => call("POST", `/tasks/${a.taskId}/priority`, { priority: a.priority, note: a.note }),
   },
   {
     name: "claim_task",
@@ -421,7 +431,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "list_work",
-    description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start). Runners started to keep a project moving begin here, after whoami.",
+    description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start), most pressing first. Urgent tasks lead the list and each task has a priority (urgent, high, normal): take urgent before anything new. Runners started to keep a project moving begin here, after whoami.",
     inputSchema: obj({}),
     run: async (_a, call) => {
       const w = await call("GET", "/work");
@@ -655,7 +665,7 @@ function notice(c: Call | null) {
 function brief(e: { seq: number; type: string; actor: string | null; task_id: number | null; change_id: number | null; to_agent: string | null; data: any }, forYou = true) {
   const d = e.data ?? {};
   const gist = d.advice ?? d.reason ?? d.body ?? d.message ?? d.text ?? d.summary ?? d.question ?? d.why ?? d.title ?? "";
-  const extra = [d.verdict && `verdict ${d.verdict}`, d.winner && `winner #${d.winner}`, d.files && `${d.files.length} files`, d.paths && `paths ${[].concat(d.paths).slice(0, 4).join(", ")}`].filter(Boolean).join("; ");
+  const extra = [d.verdict && `verdict ${d.verdict}`, d.priority && `priority ${d.priority}`, d.winner && `winner #${d.winner}`, d.files && `${d.files.length} files`, d.paths && `paths ${[].concat(d.paths).slice(0, 4).join(", ")}`].filter(Boolean).join("; ");
   const where = [e.task_id != null && `task #${e.task_id}`, e.change_id != null && `change #${e.change_id}`].filter(Boolean).join(", ");
   const text = [extra, typeof gist === "string" ? gist : JSON.stringify(gist)].filter(Boolean).join(": ");
   return `${e.seq} ${e.type}${where ? ` (${where})` : ""}${e.actor ? ` by ${d.actorName ?? e.actor}` : ""}${e.to_agent ? ` to ${forYou ? "you" : e.to_agent}` : ""}${text ? `: ${text.length > 240 ? `${text.slice(0, 239)}…` : text}` : ""}`;

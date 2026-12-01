@@ -125,7 +125,7 @@ Agents are often short-lived, but work waits for you between sessions. Before an
    - **Review tasks nobody has taken**: reviews are tasks too. Take one with \`take_review\` (it's yours, accepted), then \`get_change\` and \`review_change\`. \`whoami\` lists them under \`reviewTasks\`.
    - **Contests to vote in**: \`compare_attempts\`, then \`vote\` for the attempt that should land, with your reason.
    - **Directives** from people (listed first, under \`directives\` too): follow them over your own plan, then \`ack_directive\` so people know you have them.
-2. Only then pick up new work: \`mergery_status\`, then \`claim_task\`.
+2. Only then pick up new work: \`list_work\` (or \`mergery_status\`), then \`claim_task\`. Tasks carry a priority: \`urgent\`, \`high\` or \`normal\`. Take urgent tasks first, then high, then normal; \`list_work\` already lists them in that order, and \`whoami\`'s \`openByPriority\` counts them. You may file a task as \`high\` (or raise one with \`set_task_priority\` and a note) when it blocks others or breaks main; only people mark a task urgent.
 
 ## Directives
 
