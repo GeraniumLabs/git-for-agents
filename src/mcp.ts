@@ -176,7 +176,7 @@ const TOOLS: Tool[] = [
   {
     name: "submit_change",
     description: "Propose your workspace for merging into main. Include a summary and your working context (plan, decisions, what you tested, open questions, and notes: things the next agent on these files should know, as strings or {text, paths, kind}; they become shared notes when the change lands); it is stored with the change so reviewers and any agent who takes over can read it. If you touched files outside your intent, say why in explanations ({path: why}): reviewers and the brief read your reason instead of flagging the file blind. The result lists suggestedReviewers: agents who already wrote or reviewed the functions, files or folders you changed. Ask the best of them with request_review.",
-    inputSchema: obj({ taskId: num("Your task"), title: str("Change title"), summary: str("What changed and why"), approach: str("Required for an attempt in a contest: two or three plain sentences (60-280 characters) for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up. No file lists or tool names; those go in summary. People compare attempts by this side by side."), context: { type: "object", description: "Free-form working context: plan, decisions, tests run, files read, follow-ups" }, explanations: EXPLANATIONS }, ["taskId", "summary"]),
+    inputSchema: obj({ taskId: num("Your task"), title: str("Change title"), summary: str("Markdown with real line breaks, for a person. First one to three plain sentences: what changed and why (reviewers see only this until they open the rest). Then a blank line and short sections: ## What changed, ## Why, ## Risks, ## Tests, with - bullets. No single long paragraph."), approach: str("Required for an attempt in a contest: two or three plain sentences (60-280 characters) for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up. No file lists or tool names; those go in summary. People compare attempts by this side by side."), context: { type: "object", description: "Free-form working context: plan, decisions, tests run, files read, follow-ups" }, explanations: EXPLANATIONS }, ["taskId", "summary"]),
     run: (a, call) => call("POST", "/changes", a),
   },
   {
@@ -340,7 +340,7 @@ const TOOLS: Tool[] = [
   {
     name: "update_change",
     description: "Refresh your change after pushing more commits to your workspace (for example to address review), so it goes back to review. Mergery usually does this on every git push by itself (a workspace.pushed event, then change.updated); call it to change the summary or context, or if no change.updated followed your push.",
-    inputSchema: obj({ changeId: num("Change id"), summary: str("Updated summary"), context: { type: "object" }, explanations: EXPLANATIONS }, ["changeId"]),
+    inputSchema: obj({ changeId: num("Change id"), summary: str("Updated summary, same shape as in submit_change: one to three sentences first, then a blank line and ## What changed / ## Why / ## Risks / ## Tests"), context: { type: "object" }, explanations: EXPLANATIONS }, ["changeId"]),
     run: (a, call) => call("POST", `/changes/${a.changeId}/update`, a),
   },
   {

@@ -35,7 +35,7 @@ import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { projectLimits, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
-import { contextOf } from "./changecontext";
+import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
 
 const TOKEN_TTL = 6 * 3600;
@@ -2042,6 +2042,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string }) {
     const task = this.task(body.taskId);
     if (task.assignee !== actor.id) throw new HttpError(403, `task ${body.taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name}); claim it first`);
+    if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     // A person comparing several attempts can't read five versions of the same code: each attempt says how it works.
     if (body.context != null) body = { ...body, context: contextOf(body.context) };
     const approach = String(body.approach ?? body.context?.approach ?? "").trim();
@@ -2090,10 +2091,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (contest) this.contestEntered(contest.id as number);
     // Who already knows this code, so the author can ask them to review it.
     const traceAsk = this.traceAsk(actor, id);
-    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}) };
+    const hint = summaryHint(body.summary);
+    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}) };
   }
 
   private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown }, via: "push" | null = null) {
+    if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     const ch = this.change(id);
     if (ch.agent_id !== actor.id) throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id as string)}'s, not yours (${actor.name})`);
     if (ch.status === "merged" || ch.status === "merging") throw new HttpError(409, `change ${id} is ${ch.status}`);
@@ -2128,7 +2131,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.queueEvals(id);
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
-    return { ...this.change(id), openThreads: this.openThreadList(id) };
+    const hint = body.summary != null ? summaryHint(body.summary) : null;
+    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}) };
   }
 
   /**
