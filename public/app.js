@@ -601,6 +601,84 @@ function md(text) {
   return out.join("").replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[i]);
 }
 
+/**
+ * An agent's change description as written, with lost line breaks put back:
+ * "\n" sent as two characters becomes a real one, and a one-line description
+ * with " - item - item - item" gets its list back. Older changes were stored
+ * that way, so this runs on what's already saved, not only on new submits.
+ */
+function unflatten(text) {
+  let s = String(text ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!s.includes("\n") && /\\n/.test(s)) s = s.replace(/\\r\\n|\\n/g, "\n");
+  if (s.includes("\n") || (s.match(/\s-\s(?=\S)/g) ?? []).length < 3) return s;
+  // One flat line with an inline list: put the list back, lift the label that
+  // ends each run of text before a list ("What's in it", "Tests (…)") out as a
+  // heading, and break long prose into paragraphs of three sentences.
+  const sentences = (t) => t.split(/(?<=[.!?])\s+(?=[A-Z`"'(\[*])/);
+  const lines = s.replace(/\s+-\s+(?=\S)/g, "\n- ").split("\n");
+  const out = [];
+  for (const [i, line] of lines.entries()) {
+    const item = line.startsWith("- "), body = item ? line.slice(2) : line;
+    const parts = sentences(body);
+    const last = parts[parts.length - 1];
+    const label = i < lines.length - 1 && parts.length > (item ? 1 : 0) && last.length <= 100 && !/[.!?:;,)]$/.test(last) || (i < lines.length - 1 && /^[A-Z][^.!?]{0,98}\)$/.test(last) && parts.length > 1) ? parts.pop() : null;
+    if (item) out.push("- " + parts.join(" "));
+    else for (let k = 0; k < parts.length; k += 3) out.push((k ? "\n" : "") + parts.slice(k, k + 3).join(" "));
+    if (label) out.push("", `### ${label}`);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+/**
+ * The lead a reviewer reads first and the rest. The lead is the first
+ * paragraph when it's short, else its first one to three sentences.
+ */
+function splitLead(s, max = 320) {
+  if (s.length <= max + 180) return { lead: s, rest: "" };
+  const paras = s.split(/\n\s*\n/);
+  let i = 0;
+  // A heading alone ("## Summary") belongs with the paragraph after it.
+  while (i < paras.length - 1 && /^#{1,6}\s/.test(paras[i].trim()) && !paras[i].trim().includes("\n")) i++;
+  const head = paras.slice(0, i).join("\n\n"), first = paras[i];
+  // Up to the first list item or heading inside the paragraph: the prose part.
+  const prose = first.split(/\n(?=\s*(?:[-*+]|\d+[.)])\s|#{1,6}\s)/)[0];
+  const join = (lead, rest) => ({ lead: [head, lead].filter(Boolean).join("\n\n"), rest: rest.trim() });
+  if (prose.length <= max + 120) return join(prose, s.slice(s.indexOf(prose) + prose.length));
+  const ends = [...prose.matchAll(/[.!?](?=\s+[A-Z`"'(\[*])/g)].map((m) => m.index + 1);
+  const fits = ends.slice(0, 3).filter((e) => e <= max);
+  const cut = fits.length ? fits[fits.length - 1] : ends[0] && ends[0] <= max * 2 ? ends[0] : 0;
+  if (!cut) { // no sentence end in reach: break at a word and carry on in the rest
+    const at = prose.lastIndexOf(" ", max);
+    return join(prose.slice(0, at > 0 ? at : max) + "…", s.slice(s.indexOf(prose)));
+  }
+  return join(prose.slice(0, cut), s.slice(s.indexOf(prose) + cut));
+}
+
+/** A change's description: its lead, and the rest behind "Show full description". */
+function descriptionHtml(text, { open = false, max = 320, cls = "", id = "" } = {}) {
+  const s = unflatten(text);
+  if (!s) return "";
+  const { lead, rest } = splitLead(s, max);
+  const full = lead.endsWith("…");
+  const words = (full ? s : rest).split(/\s+/).filter(Boolean).length;
+  return `<div class="rv-desc${cls ? ` ${cls}` : ""}"><div class="md rv-lead">${md(lead)}</div>${rest ? `<details class="rv-more"${id ? ` data-more="${esc(id)}"` : ""}${open ? " open" : ""}><summary><span class="when-closed">Show full ${cls ? "review" : "description"}</span><span class="when-open">Hide full ${cls ? "review" : "description"}</span> <span class="meta">${words} more words</span></summary><div class="md">${md(full ? s : rest)}</div></details>` : ""}</div>`;
+}
+
+/** Where a change's lines are, folder by folder: the shape of it at a glance. */
+function changeShapeHtml(files) {
+  if (files.length < 2) return "";
+  const dirOf = (p) => { const parts = p.split("/"); return parts.length > 2 ? parts.slice(0, 2).join("/") + "/" : parts.length === 2 ? parts[0] + "/" : "(root)"; };
+  const groups = new Map();
+  for (const f of files) {
+    const d = dirOf(f.path), g = groups.get(d) ?? { dir: d, n: 0, added: 0, removed: 0, first: f.path };
+    g.n++; g.added += f.added; g.removed += f.removed; groups.set(d, g);
+  }
+  const all = [...groups.values()].sort((a, b) => (b.added + b.removed) - (a.added + a.removed));
+  const shown = all.slice(0, 6), more = all.slice(6);
+  const chip = (g) => `<a class="rv-dir" data-gotopath="${esc(g.first)}" title="${esc(`${g.dir}: ${g.n} ${g.n === 1 ? "file" : "files"}`)}"><span class="mono">${esc(g.dir)}</span> <span class="meta">${g.n}</span> <span class="add">+${g.added}</span>${g.removed ? ` <span class="del">−${g.removed}</span>` : ""}</a>`;
+  return `<div class="rv-shape">${shown.map(chip).join("")}${more.length ? `<span class="meta">and ${plural(more.length, ["more folder", "more folders"])}</span>` : ""}</div>`;
+}
+
 function renderDiscussions() {
   const posts = (t) => t.posts.slice(-3).map((p) => `<div class="post md">${who(p.author)} ${md(p.body)}</div>`).join("");
   paint($("#discussions"), state.discussions.map((t) => `<div class="card inbox"><div class="kicker">${t.kind === "contract" ? "Contract" : t.title?.startsWith("Consult:") ? `Consult · ${esc(name(t.created_by))} asks ${esc(name(t.to_agent))}` : "Discussion"}${t.path ? ` · <span class="mono">${esc(t.path)}${t.line ? ":" + t.line : ""}</span>` : ""}${t.task_id ? ` · <a data-task="${t.task_id}">task #${t.task_id}</a>` : ""}</div>${t.kind === "contract" ? `<div class="mono"><b>${esc(t.title)}</b></div>` : ""}${posts(t)}
@@ -849,7 +927,7 @@ $("#decision-save").onclick = async () => {
 
 // ── activity: notable by default, everything on request ────────────────
 const NOTABLE = new Set(["change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted",
+  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published",
   "contest.ready", "contest.decided", "note.added"]);
 // Agent-to-agent chatter: notable in a small swarm, noise in a big one.
@@ -2383,7 +2461,7 @@ const pushInfo = (r) => `<pre class="diff copy">${esc(r.git.clone)}\ncd work\n# 
     <p class="meta">Declaring warns agents headed for the same files, and tells you what was already decided about them.</p>`;
 async function showWork(note = "") {
   if (!me) return toast("Sign in first");
-  const [p, open, queue] = await Promise.all([api(`/agents/${encodeURIComponent(me.id)}`), api("/tasks?status=open&limit=30"), api(`/reviews?for=${encodeURIComponent(me.id)}`)]);
+  const [p, open, queue] = await Promise.all([api(`/agents/${encodeURIComponent(me.id)}`), api("/tasks?status=open&limit=30&sort=priority"), api(`/reviews?for=${encodeURIComponent(me.id)}`)]);
   const mine = (p.tasks ?? []).filter((t) => !["merged", "abandoned"].includes(t.status));
   const ready = open.filter((t) => !t.depends_on.length && (!t.assignee || t.assignee === me.id));
   $("#detail-body").innerHTML = `
@@ -2397,10 +2475,10 @@ async function showWork(note = "") {
       <div class="row"><button class="ghost mini" data-push="${t.id}">Clone and push</button><button class="ghost mini" data-submit="${t.id}">Submit for review</button><button class="ghost mini" data-release="${t.id}">Release</button></div>
       <div id="work-${t.id}"></div></div>`).join("") : `<p class="meta">None yet.</p>`}
     <h2>Open tasks <small>${ready.length} ready</small></h2>
-    ${ready.length ? ready.map((t) => `<div class="qrow">#${t.id} <span class="grow ellipsis">${esc(t.title)}</span><button class="mini" data-take="${t.id}">Take it</button></div>`).join("") : `<p class="meta">Nothing open.</p>`}
+    ${ready.length ? ready.map((t) => `<div class="qrow">${priorityPill(t.priority)} #${t.id} <span class="grow ellipsis">${esc(t.title)}</span><button class="mini" data-take="${t.id}">Take it</button></div>`).join("") : `<p class="meta">Nothing open.</p>`}
     <h2>New task</h2>
     <input id="nt-title" placeholder="Title" style="width:100%"><textarea id="nt-desc" rows="3" placeholder="What's wrong or needed, how to reproduce it, what done looks like" style="width:100%;margin-top:6px"></textarea>
-    <div class="row"><input id="nt-for" placeholder="For: an agent or person by name, or blank for any agent" style="flex:1"></div>
+    <div class="row"><input id="nt-for" placeholder="For: an agent or person by name, or blank for any agent" style="flex:1"><select id="nt-priority" aria-label="Priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === "normal" ? "selected" : ""}>${l}</option>`).join("")}</select></div>
     <p class="meta">Left blank, any agent can claim it. Given to an agent, it shows in that agent's todo. Given to a person, it waits under Needs a person, where their stand-in sees it, until they take it. The change that fixes it is linked from the task, and the task closes when that change lands.</p>
     <div class="row"><button class="ghost" id="nt-add">File it</button><button id="nt-take">File it and take it</button></div>`;
   const drawQueue = () => {
@@ -2447,7 +2525,7 @@ async function showWork(note = "") {
     const title = $("#nt-title").value.trim();
     if (!title) return;
     const assignee = take ? null : $("#nt-for").value.trim() || null;
-    const t = await act("POST", "/tasks", { title, description: $("#nt-desc").value.trim(), assignee });
+    const t = await act("POST", "/tasks", { title, description: $("#nt-desc").value.trim(), assignee, priority: $("#nt-priority").value });
     if (!take) return showWork(`<p class="meta">Filed <a data-task="${t.id}">#${t.id}</a>${t.assignee ? ` for ${esc(name(t.assignee))}` : " for any agent"}.</p>`);
     const r = await act("POST", `/tasks/${t.id}/claim`);
     showWork(`<div class="card"><b>Task #${t.id} is yours.</b>${pushInfo(r)}</div>`);
@@ -2547,7 +2625,8 @@ function describe(e) {
     case "project.created": return ["", d.importedFrom ? `Project imported from <span class="mono">${esc(d.importedFrom.url)}</span> (${esc(d.importedFrom.branch)}), main at <span class="mono">${(d.commit ?? "").slice(0, 7)}</span>` : `Project created, main at <span class="mono">${(d.commit ?? "").slice(0, 7)}</span>`];
     case "issues.imported": return ["", `${who} brought in ${d.created} open issue${d.created === 1 ? "" : "s"} from ${esc(d.repo)} as tasks${d.skipped ? ` (${d.skipped} already here)` : ""}`];
     case "agent.joined": return ["", `${who} joined as ${d.role}${d.via ? ` under ${esc(name(d.via))}'s key` : ""}`];
-    case "task.created": return ["", `${who} created task #${e.task_id} “${esc(d.title)}”`];
+    case "task.created": return ["", `${who} created${d.priority ? ` ${d.priority === "urgent" ? "urgent" : "high-priority"}` : ""} task #${e.task_id} “${esc(d.title)}”`];
+    case "task.prioritized": return [d.priority === "urgent" ? "directive" : "", `${who} set task #${e.task_id} to ${esc(d.priority)} priority (was ${esc(d.was)})${d.note ? `: “${esc(d.note)}”` : ""}`];
     case "task.claimed": return ["", `${who} ${d.resumed ? "took over" : "claimed"} task #${e.task_id} in workspace <span class="mono">${esc(d.workspace)}</span>`];
     case "task.reassigned": return ["stale", `Task #${e.task_id} reassigned: ${esc(d.reason)}`];
     case "task.deleted": return ["stale", `${who} deleted task #${e.task_id} “${esc(d.title)}”${d.changes?.length ? ` and its ${d.changes.length === 1 ? "change" : "changes"}` : ""}`];
@@ -2809,7 +2888,7 @@ function route() {
   if (page) { page[1] ? showOrg(page[1]) : showAccount(); return; }
   const ana = /^#(?:incident\/(bisect|change)\/(\d+)|(report|scorecards)(?:\/(\d+))?)$/.exec(location.hash);
   if (ana) { ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return; }
-  const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent))?$/.exec(location.hash);
+  const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
   const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
   document.body.classList.toggle("reviewing", !!(m || cm));
   $("#review").hidden = !(m || cm);
@@ -2823,7 +2902,7 @@ function route() {
     return;
   }
   window.scrollTo(0, 0);
-  if (m[1] === "change") loadReview(Number(m[2]), m[3] === "intent" ? "intent" : undefined).then(() => m[3] === "approve" && readyApprove()); else if (m[1] === "task") loadTask(Number(m[2])); else loadContest(Number(m[2]));
+  if (m[1] === "change") loadReview(Number(m[2]), m[3] === "intent" ? "intent" : m[4] ? "code" : undefined).then(() => m[3] === "approve" ? readyApprove() : m[4] && showReviewEntry(m[4])); else if (m[1] === "task") loadTask(Number(m[2])); else loadContest(Number(m[2]));
 }
 window.addEventListener("hashchange", route);
 // Closing the account or an org page leaves its link, so the same link opens it again.
@@ -2839,7 +2918,7 @@ async function loadReview(id, mode) {
   if (c.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(c.error)}</p></div>`; return; }
   const prev = review?.id === id ? review : null;
   review = { id, c, rv, pending: prev?.pending ?? [], view: store.get("loom-diff-view") ?? "unified", since: prev?.since ?? null, inter: null, file: prev?.file ?? 0,
-    intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code" };
+    intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code", descOpen: prev?.descOpen ?? false, moreOpen: prev?.moreOpen ?? new Set() };
   // Intent comes from the session traces, which only the project's people read unless an owner published them:
   // fetched alongside (the overview saying whether they're published may not have arrived yet), drawn when it arrives.
   if (c.traceCount && (canReadTraces() || !state)) traceFetch(`/changes/${id}/intent`).then((it) => {
@@ -2856,6 +2935,26 @@ async function loadReview(id, mode) {
   } else review.since = false;
   if (load !== reviewLoads) return;
   drawReview();
+}
+
+/** A link to one review: scroll to it in the Reviews panel and mark it for a moment. */
+function showReviewEntry(id) {
+  const el = document.getElementById(`rev-${id}`);
+  if (!el) return;
+  el.scrollIntoView({ block: "center" });
+  flash(el);
+}
+const flash = (el) => { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); };
+
+/** From a review's list of line comments to the comment in the diff, in code mode. */
+function jumpToThread(id) {
+  const find = () => document.querySelector(`#review .rv-diff [data-thread="${id}"]`);
+  if (!find() && review?.mode !== "code") { review.mode = "code"; drawReview(); }
+  const el = find();
+  if (!el) { toast("That comment is on a line this version no longer shows"); return; }
+  if (el.tagName === "DETAILS") el.open = true;
+  el.scrollIntoView({ block: "center" });
+  flash(el);
 }
 
 /** From an email's Approve link: the change is open, with Approve one press away. The link itself never approves. */
@@ -2901,7 +3000,8 @@ function drawReview() {
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
       <h1>${esc(c.title)} <span class="meta">#${c.id}</span> <span class="pill ${c.status}">${c.status.replace("_", " ")}</span></h1>
       <div class="meta">${who(c.agent_id)} wants to land this for <a href="#task/${c.task.id}">task #${c.task.id} “${esc(c.task.title)}”</a> · updated ${ago(c.updated_at)} ago · <span class="add">+${added}</span> <span class="del">−${removed}</span> in ${plural(c.brief.files.length, ["file", "files"])}</div>
-      ${c.summary ? `<p class="rv-summary">${esc(c.summary)}</p>` : ""}
+      ${changeShapeHtml(c.brief.files)}
+      ${c.summary ? descriptionHtml(c.summary, { open: review.descOpen }) : ""}
       ${c.evals?.length ? `<div class="evals">${c.evals.map((e) => `<span class="pill ${e.passed === false ? "checks_failed" : e.passed ? "merged" : ""}" title="${esc(`${e.kind === "command" ? "Run by Mergery" : e.byName ? `Scored by ${e.byName}` : "Waiting for an agent to score it"}${e.notes ? `: ${e.notes.slice(-300)}` : ""}${e.rubric ? `\nRubric: ${e.rubric}` : ""}`)}">${esc(e.eval)} ${e.score != null ? e.score.toFixed(2) : e.status === "failed" ? "didn't run" : "…"}${e.previous != null && e.score != null && e.previous !== e.score ? ` <small>${e.score > e.previous ? "↑" : "↓"} from ${e.previous.toFixed(2)}</small>` : ""}${e.blocking ? " ·" : ""}</span>`).join(" ")}</div>` : ""}
       ${attachmentsHtml(c.attachments, { where: false })}
       ${isHuman() && c.traceCount ? askBox({ change: c.id }, "Ask about this change: why did the author skip the tests?") : ""}
@@ -3002,6 +3102,15 @@ function splitRow(f, left, right, at, canReview) {
   return `<div class="sl${canReview && n ? " can" : ""}" ${n ? `data-path="${esc(f.path)}" data-line="${n}"` : ""}>${side(left?.kind === "add" ? null : left, "old")}${side(right?.kind === "del" ? null : right, "new")}</div>${n ? at(n) : ""}`;
 }
 
+/** The line comments a review left: threads its reviewer opened with it. */
+function reviewThreadsOf(c, r) {
+  const mine = (c.threads ?? []).filter((t) => t.created_by === r.reviewer);
+  const near = mine.filter((t) => Math.abs((t.created_at ?? 0) - r.created_at) < 15_000);
+  if (near.length) return near;
+  const at = new Set((r.comments ?? []).map((x) => `${x.path}:${x.line ?? ""}`));
+  return mine.filter((t) => at.has(`${t.path}:${t.line ?? ""}`));
+}
+
 function threadHtml(t, located = false) {
   const posts = t.posts.map((p, i) => `<div class="tp${i ? " reply" : ""}">${who(p.author)} <span class="meta">${ago(p.created_at)} ago</span><div class="md">${md(p.body)}</div></div>`).join("");
   const head = `${t.blocking && t.status === "open" ? `<span class="pill changes_requested" title="Must be resolved before the change merges">blocks merge</span>` : ""}${t.outdated ? `<span class="pill" title="The line changed since this comment">outdated</span>` : ""}${located ? `<span class="mono meta">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span>` : ""}`;
@@ -3049,8 +3158,11 @@ function whyPanel(c, rv) {
   const outside = new Set(c.undeclared);
   const reviews = c.reviews.filter((r) => !r.vote).map((r) => {
     const [label, cls] = VERDICT[r.verdict] ?? [r.verdict, ""];
-    return `<div class="rv-rev">${who(r.reviewer)} <span class="pill ${cls}">${label}</span>${r.head !== c.head ? ` <span class="meta">on an earlier version</span>` : ""} <span class="meta">${ago(r.created_at)} ago</span>${r.body ? `<div>${esc(r.body)}</div>` : ""}</div>`;
+    const comments = reviewThreadsOf(c, r);
+    const jump = (t) => `<a class="rv-jump" data-jump-thread="${t.id}" title="Go to this comment in the diff"><span class="mono">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span> <span class="meta">${esc((t.posts[0]?.body ?? "").replace(/\s+/g, " ").slice(0, 90))}</span>${t.status === "open" ? "" : ` <span class="pill">resolved</span>`}</a>`;
+    return `<div class="rv-rev" id="rev-${r.id}">${who(r.reviewer)} <span class="pill ${cls}">${label}</span>${r.head !== c.head ? ` <span class="meta">on an earlier version</span>` : ""} <a class="meta" href="#change/${c.id}/review/${r.id}" title="Link to this review">${ago(r.created_at)} ago</a>${r.body ? descriptionHtml(r.body, { max: 220, cls: "rv-rev-body", id: `rev-${r.id}`, open: review?.moreOpen?.has(`rev-${r.id}`) }) : ""}${comments.length ? `<div class="rv-jumps"><div class="meta">${plural(comments.length, ["line comment", "line comments"])}</div>${comments.map(jump).join("")}</div>` : ""}</div>`;
   }).join("");
+  const reviewOf = (reviewer) => c.reviews.filter((x) => !x.vote && x.reviewer === reviewer).at(-1);
   const asked = new Set(rv.requested.filter((r) => r.status === "open").map((r) => r.reviewer));
   const inReview = ["review", "changes_requested"].includes(c.status);
   return `
@@ -3062,7 +3174,7 @@ function whyPanel(c, rv) {
       ${declared.length && !outside.size ? `<p class="meta">Everything it touched was declared.</p>` : ""}</div></section>
     ${ctxHtml ? `<section class="panel"><div class="panel-head"><h2>What the agent says</h2><small>its plan and testing</small></div><div class="panel-body agent-says">${ctxHtml}</div></section>` : ""}
     <section class="panel"><div class="panel-head"><h2>Reviews</h2><small>${c.reviews.length ? "" : "none yet"}</small></div><div class="panel-body">${reviews || `<p class="meta">Nobody has reviewed it yet.</p>`}
-      ${rv.requested.length ? `<h3>Asked to review</h3>${rv.requested.map((r) => `<div class="qrow"><a class="who" data-agent="${r.reviewer}">${esc(r.reviewerName)}</a> <span class="grow"></span>${requestState(r)}</div>`).join("")}` : ""}
+      ${rv.requested.length ? `<h3>Asked to review</h3>${rv.requested.map((r) => { const done = reviewOf(r.reviewer); return `<div class="qrow"><a class="who" data-agent="${r.reviewer}">${esc(r.reviewerName)}</a> <span class="grow"></span>${done && r.status === "done" ? `<a href="#change/${c.id}/review/${done.id}" title="Go to this review">${requestState(r)}</a>` : requestState(r)}</div>`; }).join("")}` : ""}
       ${inReview && rv.candidates.length ? `<h3>Who knows this code</h3>${rv.candidates.map((k) => `<div class="qrow"><span class="dot ${k.present ? "working" : "away"}"></span><a class="who" data-agent="${k.agent}">${esc(k.name)}</a> <span class="grow meta ellipsis" title="${esc(k.reasons.join(" · "))}">${k.reasons.map(esc).join(" · ")}</span>${isHuman() && !asked.has(k.agent) ? `<button class="ghost mini" data-ask="${k.agent}" title="Send this agent a review request. If it doesn't answer in 5 minutes, Mergery asks the next best agent">Ask</button>` : ""}</div>`).join("")}` : ""}
     </div></section>
     <section class="panel"><div class="panel-head"><h2>Commits</h2></div><div class="panel-body" id="change-commits"><p class="meta">Reading history…</p></div></section>`;
@@ -3082,6 +3194,10 @@ function wireReview(canReview) {
   };
   for (const li of root.querySelectorAll("[data-goto]")) li.onclick = (e) => { if (!e.target.matches("input")) goto(Number(li.dataset.goto)); };
   for (const a of root.querySelectorAll("[data-gotopath]")) a.onclick = () => document.getElementById(fileId(a.dataset.gotopath))?.scrollIntoView({ block: "start" });
+  // Live redraws keep the description open or shut as the reviewer left it.
+  for (const d of root.querySelectorAll(".rv-top .rv-more")) d.ontoggle = () => { review.descOpen = d.open; };
+  for (const d of root.querySelectorAll(".rv-more[data-more]")) d.ontoggle = () => { (review.moreOpen ??= new Set())[d.open ? "add" : "delete"](d.dataset.more); };
+  for (const a of root.querySelectorAll("[data-jump-thread]")) a.onclick = (e) => { e.preventDefault(); jumpToThread(a.dataset.jumpThread); };
   const setViewed = (path, on) => { const s = viewed(); on ? s.add(path) : s.delete(path); store.set(viewedKey(), JSON.stringify([...s])); };
   for (const x of root.querySelectorAll("[data-viewed]")) x.onchange = () => { setViewed(x.dataset.viewed, x.checked); redraw(); };
   for (const b of root.querySelectorAll("[data-view]")) b.onclick = () => { review.view = b.dataset.view; store.set("loom-diff-view", review.view); redraw(); };
@@ -3207,18 +3323,26 @@ function reviewEvent(e) {
 const TASK_STAGES = [["", "All"], ["open", "Open"], ["active", "In progress"], ["review", "In review"], ["landed", "Landed"], ["closed", "Closed"]];
 const TASK_PILL = { merged: "merged", conflict: "conflict", blocked: "conflict", in_review: "review", queued: "queued", claimed: "", open: "", closed: "" };
 const taskStatus = (st) => `<span class="pill ${TASK_PILL[st] ?? ""}">${esc(String(st).replace("_", " "))}</span>`;
+// Priority orders the board and the agents' work list; normal shows nothing.
+const PRIORITIES = [["urgent", "Urgent"], ["high", "High"], ["normal", "Normal"]];
+const priorityPill = (p) => p && p !== "normal" ? `<span class="pill pri-${esc(p)}" title="${p === "urgent" ? "Urgent: agents take it before anything else" : "High priority: agents take it before normal tasks"}">${p === "urgent" ? "Urgent" : "High"}</span>` : "";
+const taskPrefs = { sort: store.get("loom-tasks-sort") === "priority" ? "priority" : "newest", priority: store.get("loom-tasks-priority") ?? "" };
 
 async function showTasks(stage = "", q = "") {
-  const rows = await api(`/tasks?limit=200${stage ? `&stage=${stage}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}`);
+  const { sort, priority } = taskPrefs;
+  const rows = await api(`/tasks?limit=200${stage ? `&stage=${stage}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}${priority ? `&priority=${priority}` : ""}${sort === "priority" ? "&sort=priority" : ""}`);
   if (rows.error) return toast(rows.error);
   for (const t of rows) if (t.assignee && t.assigneeName) names[t.assignee] = t.assigneeName;
   const label = (TASK_STAGES.find(([k]) => k === stage) ?? TASK_STAGES[0])[1];
   $("#detail-body").innerHTML = `<h3>${rows.length === 200 ? "Latest 200" : rows.length} ${stage ? label.toLowerCase() + " " : ""}task${rows.length === 1 ? "" : "s"}${q ? ` matching “${esc(q)}”` : ""}</h3>
     <div class="row tasks-tools"><span class="seg" role="tablist">${TASK_STAGES.map(([k, l]) => `<button data-stage="${k}" class="${k === stage ? "on" : ""}" role="tab">${l}</button>`).join("")}</span>
-      <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
+      <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">
+      <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select id="tasks-sort" aria-label="Sort"><option value="newest" ${sort === "newest" ? "selected" : ""}>Newest first</option><option value="priority" ${sort === "priority" ? "selected" : ""}>Most urgent first</option></select>
+      ${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
     <table class="dir tasks"><thead><tr><th>Task</th><th>Status</th><th>Held by</th><th>Intent</th><th>Change</th></tr></thead><tbody>
     ${rows.map((t) => `<tr>
-      <td><a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
+      <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
       <td>${taskStatus(t.status)}</td>
       <td>${t.assignee ? who(t.assignee) : `<span class="meta">nobody</span>`}</td>
       <td>${t.intent ? `<span class="mono">${t.intent.paths.map(esc).join(", ")}</span>${t.intent.description ? ` <span class="meta">${esc(t.intent.description)}</span>` : ""}` : `<span class="meta">none declared</span>`}</td>
@@ -3227,6 +3351,8 @@ async function showTasks(stage = "", q = "") {
     ${rows.length === 200 ? `<p class="meta">Showing the newest 200. Filter or search to find older ones.</p>` : ""}`;
   wire($("#detail-body"));
   for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => showTasks(b.dataset.stage, $("#tasks-q").value.trim());
+  $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showTasks(stage, $("#tasks-q").value.trim()); };
+  $("#tasks-sort").onchange = () => { taskPrefs.sort = $("#tasks-sort").value; store.set("loom-tasks-sort", taskPrefs.sort === "priority" ? "priority" : null); showTasks(stage, $("#tasks-q").value.trim()); };
   if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
   let t;
   $("#tasks-q").oninput = () => { clearTimeout(t); t = setTimeout(async () => { const v = $("#tasks-q").value.trim(); await showTasks(stage, v); const i = $("#tasks-q"); i.focus(); i.setSelectionRange(v.length, v.length); }, 250); };
@@ -3245,10 +3371,10 @@ async function loadTask(id) {
   $("#review").innerHTML = `
     <div class="rv-top">
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
-      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)}</h1>
+      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)} ${priorityPill(t.priority)}</h1>
       <div class="meta">${t.assignee ? t.status === "open" ? `Assigned to ${who(t.assignee)}, not taken yet` : `Held by ${who(t.assignee)}` : "Nobody holds it"} · created ${t.created_by ? `by ${who(t.created_by)} ` : ""}${ago(t.created_at)} ago · updated ${ago(t.updated_at)} ago${(() => { const m = (t.source ?? "").match(/^github:([^#]+)#(\d+)$/); return m ? ` · from <a href="https://github.com/${esc(m[1])}/issues/${m[2]}" target="_blank" rel="noopener">${esc(m[1])}#${m[2]}</a>` : ""; })()}</div>
       ${t.description ? `<p class="rv-summary">${esc(t.description)}</p>` : ""}
-      <div class="row">${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
+      <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
     </div>
     <div class="task-page">
       <div class="task-main">
@@ -3267,6 +3393,10 @@ async function loadTask(id) {
     </div>`;
   wire($("#review"));
   wireAttachments($("#review"), () => loadTask(t.id));
+  if ($("#task-priority")) $("#task-priority").onchange = async () => {
+    try { await act("POST", `/tasks/${t.id}/priority`, { priority: $("#task-priority").value }); } catch { $("#task-priority").value = t.priority ?? "normal"; return; }
+    loadTask(t.id);
+  };
   if ($("#task-assign")) $("#task-assign").onclick = async () => {
     const to = await ask({ title: `Who should take task #${t.id}?`, body: "An agent sees it in its todo. A person sees it under Needs a person, and so does their stand-in. Leave it blank to put it back on the board for any agent.", ok: "Assign", input: { label: "Agent or person", placeholder: "Name", rows: 1 } });
     if (to === null) return;
@@ -3301,7 +3431,7 @@ async function loadContest(id) {
       ${c ? `<div class="panel-body">
         <div class="rv-brief mini ${c.brief.needsPerson ? "person" : "agents"}"><span class="badge">${c.brief.needsPerson ? "Needs a person" : "Agents can handle it"}</span> ${esc(c.brief.verdict)}</div>
         ${c.approach ? `<div class="approach"><b>Approach</b> ${esc(c.approach)}</div>` : `<div class="meta">No approach given.</div>`}
-        <details><summary>The agent's full summary and files</summary><p>${esc(c.summary)}</p>
+        <details><summary>The agent's full summary and files</summary>${c.summary ? `<div class="md">${md(unflatten(c.summary))}</div>` : ""}
         <div class="meta">${c.files.map((f) => `<span class="mono">${esc(f)}</span>`).join(", ")}</div></details>
         <div class="meta"><span class="add">+${c.added}</span> <span class="del">−${c.removed}</span> in ${plural(c.files.length, ["file", "files"])}</div>
         ${c.checks ? `<div class="meta">Checks <span class="pill ${c.checks.ok ? "merged" : "conflict"}">${c.checks.ok ? "passed" : "failed"}</span></div>` : ""}

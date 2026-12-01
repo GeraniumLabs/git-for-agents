@@ -9,7 +9,7 @@ export const SCOPES = {
   answer: "Answer agents' questions and post in threads",
   review: "Approve or request changes on reviews, and take review requests",
   decide: "Rule disputes, pick contest winners, record and retire decisions",
-  steer: "Send directives, pause and resume agents, assign and create tasks",
+  steer: "Send directives, pause and resume agents, assign, create and prioritize tasks",
   freeze: "Freeze and unfreeze main",
 } as const;
 export type Scope = keyof typeof SCOPES;
@@ -33,6 +33,7 @@ export function scopeFor(method: string, [a, b, c, d]: (string | undefined)[]): 
   if (a === "directives") return "steer";
   if (a === "agents" && b && (c === "pause" || c === "resume")) return "steer";
   if (a === "tasks" && b && c === "assign") return "steer";
+  if (a === "tasks" && b && c === "priority") return "steer";
   if (a === "tasks" && !b && method === "POST") return "steer";
   if (a === "freeze" || a === "unfreeze") return "freeze";
   return null;

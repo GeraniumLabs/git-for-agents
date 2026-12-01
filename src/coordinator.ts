@@ -35,7 +35,7 @@ import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
-import { contextOf } from "./changecontext";
+import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
 
 const TOKEN_TTL = 6 * 3600;
@@ -123,13 +123,22 @@ const MERGE_IDENTITY = { name: "Mergery merge queue", email: "merge-queue@merger
 const STEERING = new Set(["directive", "main.frozen", "main.unfrozen", "paths.protected", "delegate.configured"]);
 /** Events a person might care about, shown on the overview instead of the full stream. */
 const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted",
+  "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published", "standin.acted", "review.agent_failed"];
 /** Events that can put something in front of a person; stand-in webhooks are checked after them. */
 const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "checks.misconfigured", "proposal.made", "task.assigned"]);
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
 const CHATTER_LIMIT = 20;
+/**
+ * Task priority: which open task to take first. It orders the board and the
+ * work list, and nothing else: it never puts a task in front of a person.
+ * Agents may file or raise a task to high; only people set urgent.
+ */
+export const PRIORITIES = ["urgent", "high", "normal"] as const;
+export type Priority = (typeof PRIORITIES)[number];
+/** SQL rank for ORDER BY: urgent first, then high, then normal. */
+const PRIORITY_RANK = (col = "priority") => `CASE ${col} WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END`;
 const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))}m` : ms < 86400_000 ? `${Math.round(ms / 3600_000)}h` : `${Math.round(ms / 86400_000)}d`);
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
@@ -326,6 +335,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE changes ADD COLUMN checks TEXT",
       "ALTER TABLE agents ADD COLUMN joined_via INTEGER",
       "ALTER TABLE tasks ADD COLUMN source TEXT",
+      // Priority orders the board and the work list; tasks from before it are normal.
+      "ALTER TABLE tasks ADD COLUMN priority TEXT DEFAULT 'normal'",
+      "UPDATE tasks SET priority = 'normal' WHERE priority IS NULL OR priority NOT IN ('urgent','high','normal')",
       "ALTER TABLE agents ADD COLUMN via TEXT",
       "ALTER TABLE threads ADD COLUMN head TEXT",
       "ALTER TABLE threads ADD COLUMN line_text TEXT",
@@ -1358,6 +1370,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "tasks" && !b && m === "POST") return json(this.createTask(actor, body));
     if (a === "tasks" && b && c === "claim") return json(await this.claim(actor, Number(b)));
     if (a === "tasks" && b && c === "release") return json(this.releaseTask(actor, Number(b), body.reason));
+    if (a === "tasks" && b && c === "priority" && m === "POST") return json(this.setPriority(actor, Number(b), body.priority, body.note));
     if (a === "intents" && !b && m === "POST") return json(await this.declareIntent(actor, body));
     if (a === "intents" && b && m === "DELETE") return json(this.releaseIntent(actor, Number(b)));
     if (a === "workspaces" && b && c === "commit") return json(await this.commitToWorkspace(actor, b, body));
@@ -1640,8 +1653,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── tasks and workspaces ─────────────────────────────────────────────────
 
-  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: number[]; parent?: number; related?: number[]; attempts?: number; assignee?: string | null }) {
+  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: number[]; parent?: number; related?: number[]; attempts?: number; assignee?: string | null; priority?: string }) {
     if (!body.title) throw new HttpError(400, "title is required");
+    const priority = this.checkPriority(actor, body.priority ?? "normal");
     if (body.parent) this.task(body.parent);
     const attempts = Math.floor(Number(body.attempts ?? 1));
     if (attempts > 5) throw new HttpError(400, "attempts is between 2 and 5");
@@ -1651,22 +1665,47 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (assignee && attempts > 1) throw new HttpError(400, "a contest is open to several agents; it can't be assigned to one");
     const now = Date.now();
     const row = this.sql
-      .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         body.title, body.description ?? "", JSON.stringify(body.dependsOn ?? []), body.parent ?? null, JSON.stringify(body.related ?? []), actor.id, now, now,
-        attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open")
+        attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open", priority)
       .one();
     const id = row.id as number;
-    this.emit("task.created", { actor: actor.id, task: id, data: { title: body.title, parent: body.parent ?? null, attempts: attempts > 1 ? attempts : null } });
+    this.emit("task.created", { actor: actor.id, task: id, data: { title: body.title, parent: body.parent ?? null, attempts: attempts > 1 ? attempts : null, ...(priority !== "normal" ? { priority } : {}) } });
     // A contest: the same task, attempted independently by several agents. Each attempt is a task of its own.
     for (let k = 1; attempts > 1 && k <= attempts; k++) {
-      const child = this.sql.exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING id",
+      const child = this.sql.exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempt, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING id",
         `${body.title} (attempt ${k} of ${attempts})`,
         `${body.description ?? ""}\n\nThis is one of ${attempts} independent attempts at task #${id}. Solve it your own way; don't copy or wait for the other attempts. The agents vote on which attempt lands, weighted by their track records, and the rest are closed with their context kept.`.trim(),
-        JSON.stringify(body.dependsOn ?? []), id, JSON.stringify(body.related ?? []), actor.id, now, now).one();
+        JSON.stringify(body.dependsOn ?? []), id, JSON.stringify(body.related ?? []), actor.id, now, now, priority).one();
       this.emit("task.created", { actor: actor.id, task: child.id as number, data: { title: `${body.title} (attempt ${k} of ${attempts})`, parent: id, attempt: true } });
     }
     if (assignee) this.assign(actor, id, assignee);
     return { ...this.task(id), attemptTasks: attempts > 1 ? this.contestAttempts(id).map((t) => t.id) : undefined };
+  }
+
+  /** A valid priority this actor may set: people (and their stand-ins) any, agents normal or high. */
+  private checkPriority(actor: Agent, value: unknown): Priority {
+    const p = String(value ?? "").trim().toLowerCase();
+    if (!(PRIORITIES as readonly string[]).includes(p)) throw new HttpError(400, `priority is one of ${PRIORITIES.join(", ")}`);
+    if (p === "urgent" && actor.role !== "human") throw new HttpError(403, "only people mark a task urgent; file it as high and say why in the description, or ask_humans");
+    return p as Priority;
+  }
+
+  /**
+   * Change a task's priority. It only reorders the board and the work list.
+   * Agents can raise a task to high (or back to normal), but can't touch one
+   * a person marked urgent. A contest's attempts follow the contest.
+   */
+  private setPriority(actor: Agent, taskId: number, value: unknown, note?: string) {
+    const task = this.task(taskId);
+    const priority = this.checkPriority(actor, value);
+    const was = (task.priority as Priority) ?? "normal";
+    if (was === "urgent" && actor.role !== "human") throw new HttpError(403, `task ${taskId} was marked urgent by a person; only people change that`);
+    if (was === priority) return { ...this.task(taskId), unchanged: true };
+    const id = task.attempt && task.parent ? task.parent : taskId;
+    this.sql.exec("UPDATE tasks SET priority = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", priority, Date.now(), id, id);
+    this.emit("task.prioritized", { actor: actor.id, task: id, to: null, data: { priority, was, ...(note ? { note: String(note).slice(0, 280) } : {}) } });
+    return this.task(taskId);
   }
 
   /** An agent's or person's id from an id or name; 400 if there is nobody by that name. */
@@ -2100,6 +2139,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string }) {
     const task = this.task(body.taskId);
     if (task.assignee !== actor.id) throw new HttpError(403, `task ${body.taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name}); claim it first`);
+    if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     // A person comparing several attempts can't read five versions of the same code: each attempt says how it works.
     if (body.context != null) body = { ...body, context: contextOf(body.context) };
     const approach = String(body.approach ?? body.context?.approach ?? "").trim();
@@ -2151,10 +2191,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (contest) this.contestEntered(contest.id as number);
     // Who already knows this code, so the author can ask them to review it.
     const traceAsk = this.traceAsk(actor, id);
-    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}) };
+    const hint = summaryHint(body.summary);
+    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}) };
   }
 
   private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown }, via: "push" | null = null) {
+    if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     const ch = this.change(id);
     if (ch.agent_id !== actor.id) throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id as string)}'s, not yours (${actor.name})`);
     if (ch.status === "merged" || ch.status === "merging") throw new HttpError(409, `change ${id} is ${ch.status}`);
@@ -2189,7 +2231,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.queueEvals(id);
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
-    return { ...this.change(id), openThreads: this.openThreadList(id) };
+    const hint = body.summary != null ? summaryHint(body.summary) : null;
+    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}) };
   }
 
   /**
@@ -5499,11 +5542,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
       items.push({ key: `eval:${r.id}`, kind: "eval", change: r.change_id, text: `Score change #${r.change_id} "${r.title}" on the ${r.eval} eval: ${r.rubric}`, since: r.created_at, url: link(`#change/${r.change_id}`) });
     }
     const merged = new Set(this.sql.exec("SELECT id FROM tasks WHERE status = 'merged'").toArray().map((r) => r.id as number));
-    for (const t of this.sql.exec("SELECT id, title, depends_on, contest_status, updated_at FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY id LIMIT 100").toArray()) {
+    // Open tasks, most pressing first; urgent ones lead the whole list.
+    const urgent: typeof items = [];
+    for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
       if ((JSON.parse(t.depends_on as string) as number[]).some((d) => !merged.has(d))) continue;
-      items.push({ key: `task:${t.id}`, kind: "task", task: t.id as number, text: `Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
+      const priority = (t.priority as Priority) ?? "normal";
+      const item = { key: `task:${t.id}`, kind: "task", task: t.id as number, priority, text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) };
+      (priority === "urgent" ? urgent : items).push(item);
     }
-    return { items, agentsPresent: present.size };
+    return { items: [...urgent, ...items], agentsPresent: present.size };
   }
 
   /** The work list for runners. known is the last answer's known; with wait (up to 25s), holds until there's something new. */
@@ -7170,8 +7217,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
                                           WHERE r.reviewer = ? AND r.status IN ('open','accepted') ORDER BY r.created_at`, actor.id).toArray();
     const now = Date.now();
     for (const r of reviewRequests) this.sql.exec("UPDATE review_requests SET seen_at = COALESCE(seen_at, ?) WHERE change_id = ? AND reviewer = ?", now, r.change_id, actor.id);
-    const tasks = this.sql.exec("SELECT id, title, status FROM tasks WHERE assignee = ? AND status NOT IN ('merged','abandoned')", actor.id).toArray();
+    const tasks = this.sql.exec(`SELECT id, title, status, priority FROM tasks WHERE assignee = ? AND status NOT IN ('merged','abandoned') ORDER BY ${PRIORITY_RANK()}, id`, actor.id).toArray();
     const changes = this.sql.exec("SELECT id, task_id, title, status FROM changes WHERE agent_id = ? AND status NOT IN ('merged','abandoned') ORDER BY id DESC LIMIT 20", actor.id).toArray();
+    const pri = (t: any) => t.priority && t.priority !== "normal" ? `${t.priority === "urgent" ? "Urgent" : "High priority"}: ` : "";
     const submitted = new Set(changes.map((c) => c.task_id));
     const directives = this.pendingDirectives(actor.id);
     const todo = [
@@ -7182,8 +7230,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // A change waiting on a review nobody holds: say so, rather than let the author wait on silence.
       ...this.reviewTasks().filter((t) => t.author === actor.id && t.status === "open").map((t) => `Your change #${t.change} has no reviewer: request_review an agent who is around (suggest_reviewers shows who), or wait for one to take_review it`),
       ...changes.map((c) => ({ c, n: this.openBlockingThreads(c.id as number) })).filter((x) => x.n).map(({ c, n }) => `Your change #${c.id} has ${n} open review thread${n === 1 ? "" : "s"}: fix each and resolve_thread it, or reply_thread if you disagree (get_change lists them)`),
-      ...tasks.filter((t) => t.status === "open").map((t) => `Task #${t.id} "${t.title}" was assigned to you: claim_task it to get its workspace, then work on it`),
-      ...tasks.filter((t) => t.status !== "open" && !submitted.has(t.id)).map((t) => `Your task #${t.id} has no change yet: finish it and submit_change`),
+      ...tasks.filter((t) => t.status === "open").map((t) => `${pri(t)}Task #${t.id} "${t.title}" was assigned to you: claim_task it to get its workspace, then work on it`),
+      ...tasks.filter((t) => t.status !== "open" && !submitted.has(t.id)).map((t) => `${pri(t)}Your task #${t.id} has no change yet: finish it and submit_change`),
       ...this.contestsToVote(actor).map((c) => `Contest #${c.id} "${c.title}" has ${c.ready} attempts in: compare_attempts, then vote`),
       ...changes.map((c) => this.traceAsk(actor, c.id as number)).filter((t): t is string => !!t).slice(0, 1),
     ];
@@ -7196,6 +7244,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       agent: actor, mainFrozen: this.meta("frozen"), todo, directives, reviewRequests, reviewTasks, tasks, changes,
       ...(actor.role !== "human" && actor.id !== "admin" ? { limits: this.limitsView(actor.id) } : {}),
       openTasks: this.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL").one().n,
+      // Open tasks nobody holds, by priority: take urgent ones before anything new.
+      openByPriority: Object.fromEntries(PRIORITIES.map((p) => [p, this.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 AND COALESCE(priority, 'normal') = ?", p).one().n])),
       // How many questions for people this agent has open, against the project's limit.
       questions: { open: this.sql.exec("SELECT COUNT(*) AS n FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND created_by = ?", actor.id).one().n, ...this.questionRules },
       inbox: this.inbox(actor.id),
@@ -7257,6 +7307,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return (e) => {
       if (e.to_agent) return e.to_agent === agent;
       if (STEERING.has(e.type)) return true;
+      // An urgent task is everyone's business: agents hear it whatever they're on.
+      if ((e.type === "task.created" || e.type === "task.prioritized") && e.data?.priority === "urgent") return true;
       if (role === "reviewer" && (e.type === "review.requested" || e.type === "change.updated" || e.type === "contest.ready" || e.type === "contest.decided")) return true;
       return (e.task_id !== null && tasks.has(e.task_id)) || (e.change_id !== null && changes.has(e.change_id));
     };
@@ -7271,12 +7323,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const STAGES: Record<string, string[]> = { open: ["open"], active: ["claimed", "blocked", "conflict"], review: ["in_review", "queued"], landed: ["merged"], closed: ["closed", "abandoned"] };
     const statuses = q.get("stage") ? STAGES[q.get("stage")!] ?? [] : q.get("status") ? [q.get("status")!] : null;
     const text = (q.get("q") ?? "").trim().toLowerCase();
+    const priorities = (q.get("priority") ?? "").split(",").map((p) => p.trim().toLowerCase()).filter((p) => (PRIORITIES as readonly string[]).includes(p));
     const where = [
       statuses ? `t.status IN (${statuses.map(() => "?").join(",") || "NULL"})` : "1",
       text ? "(lower(t.title) LIKE ? OR t.id = ?)" : "1",
+      priorities.length ? `COALESCE(t.priority, 'normal') IN (${priorities.map(() => "?").join(",")})` : "1",
     ].join(" AND ");
-    const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [`%${text}%`, Number(text.replace(/^#/, "")) || -1] : [])];
-    const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source FROM tasks t WHERE ${where} ORDER BY t.id DESC LIMIT ?`,
+    const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [`%${text}%`, Number(text.replace(/^#/, "")) || -1] : []), ...priorities];
+    // sort=priority: urgent first, then high, newest first within each.
+    const order = q.get("sort") === "priority" ? `${PRIORITY_RANK("t.priority")}, t.id DESC` : "t.id DESC";
+    const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
       ...args, Math.min(200, Number(q.get("limit") ?? 50))).toArray();
     return rows.map((t) => {
       const intent = this.sql.exec("SELECT paths, description, released_at FROM intents WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];

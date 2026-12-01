@@ -423,6 +423,46 @@ test("filing a task for someone: people assign, agents file open tasks, a person
   await ada.req("POST", `/tasks/${forJo.id}/claim`);
 });
 
+test("task priority: people set any level, agents only high, urgent leads the work list and never needs a person", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-priority");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "priority", requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada")).key);
+
+  // New tasks are normal; agents may file high but not urgent.
+  const plain = await ada.req("POST", "/tasks", { title: "Tidy the README" });
+  assert.equal(plain.priority, "normal");
+  const high = await ada.req("POST", "/tasks", { title: "Main is flaky", priority: "high" });
+  assert.equal(high.priority, "high");
+  await assert.rejects(ada.req("POST", "/tasks", { title: "Fire", priority: "urgent" }), /only people mark a task urgent/);
+  await assert.rejects(admin.req("POST", "/tasks", { title: "x", priority: "critical" }), /priority is one of/);
+  const before = (await admin.req("GET", "/attention")).items.length;
+  const urgent = await admin.req("POST", "/tasks", { title: "Login is down", priority: "urgent" });
+  assert.equal(urgent.priority, "urgent");
+
+  // Urgent leads the work list, then high, then normal.
+  const work = await ada.req("GET", "/work");
+  const order = work.items.filter((i: any) => i.kind === "task").map((i: any) => i.task);
+  assert.deepEqual(order, [urgent.id, high.id, plain.id]);
+  assert.match(work.items[0].text, /^\[urgent\] Task/);
+  assert.equal((await ada.req("GET", "/me")).openByPriority.urgent, 1);
+
+  // The board filters and sorts by it.
+  const board = await admin.req("GET", "/tasks?sort=priority");
+  assert.deepEqual(board.map((t: any) => t.id), [urgent.id, high.id, plain.id]);
+  assert.deepEqual((await admin.req("GET", "/tasks?priority=urgent,high")).map((t: any) => t.id).sort(), [urgent.id, high.id].sort());
+
+  // Agents can raise to high, not to urgent, and can't lower a person's urgent.
+  assert.equal((await ada.req("POST", `/tasks/${plain.id}/priority`, { priority: "high", note: "blocks docs" })).priority, "high");
+  await assert.rejects(ada.req("POST", `/tasks/${plain.id}/priority`, { priority: "urgent" }), /only people/);
+  await assert.rejects(ada.req("POST", `/tasks/${urgent.id}/priority`, { priority: "normal" }), /marked urgent by a person/);
+  assert.equal((await admin.req("POST", `/tasks/${urgent.id}/priority`, { priority: "normal" })).priority, "normal");
+
+  // Priority only orders work: nothing new reached Needs a person.
+  assert.equal((await admin.req("GET", "/attention")).items.length, before);
+});
+
 test("a plain git push to a workspace updates its change, through Artifacts push events", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery, sleep } = await import("../demo/client.mjs");
   const name = project("e2e-push");
