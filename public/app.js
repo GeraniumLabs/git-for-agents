@@ -26,6 +26,11 @@ const ago = (ts) => {
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`;
 };
+/** A feed's time: the clock time today, with the day for anything older. */
+const when = (ts) => {
+  const d = new Date(ts);
+  return Date.now() - ts < 20 * 3600_000 ? d.toLocaleTimeString() : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+};
 const dur = (ms) => (ms < 1000 ? "now" : ago(Date.now() - ms));
 const keyQuery = () => { const k = store.get(keyName()); return k ? `&key=${encodeURIComponent(k)}` : ""; };
 const keyHeader = () => { const k = store.get(keyName()); return k ? { authorization: `Bearer ${k}` } : {}; };
@@ -134,6 +139,10 @@ async function signIn(key) {
   if (location.hash) route();
 }
 const isHuman = () => me?.role === "human";
+/** The sample project: a recorded story, served read-only (src/sample.ts). */
+const isSample = () => !!project && project === auth.sample;
+/** The sample's featured change, from the landing page's link. */
+const sampleChange = () => { const m = /[?&]project=([a-z0-9-]+)#change\/(\d+)/.exec(auth.featured ?? ""); return m && m[1] === auth.sample ? Number(m[2]) : null; };
 /** Traces are for the project's people, unless an owner published a public project's traces for anyone. */
 const canReadTraces = () => isHuman() || !!state?.project?.traces?.public;
 const isOwner = () => !!me?.owner;
@@ -144,7 +153,7 @@ function renderMe() {
   $("#me").innerHTML = me
     ? `${user ? `<a class="who-me" href="#account" title="Your account, plan and organizations">` : `<span class="who-me">`}${face}${esc(me.name)} <span class="role">${me.owner ? "owner" : me.role === "human" ? "member" : me.role}</span>${user ? "</a>" : "</span>"}<button id="signout" class="ghost">Sign out</button>`
     : user
-      ? `<a class="who-me" href="#account" title="Your account, plan and organizations">${face}${esc(user.login)}${project ? ` <span class="role">not a member</span>` : ""}</a><button id="signout" class="ghost">Sign out</button>`
+      ? `<a class="who-me" href="#account" title="Your account, plan and organizations">${face}${esc(user.login)}${project ? ` <span class="role">${isSample() ? "sample" : "not a member"}</span>` : ""}</a><button id="signout" class="ghost">Sign out</button>`
       : `<button id="signin">Sign in</button>`;
   if ($("#signout")) $("#signout").onclick = async () => {
     // Sign out everywhere on this site: the GitHub session and any key pasted for any project.
@@ -165,7 +174,7 @@ const GITHUB_MARK = `<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden
  */
 async function showSignIn(why = "") {
   const logo = document.querySelector("header .logo svg")?.outerHTML ?? "";
-  const owners = user && notMember ? (await api("/members").catch(() => [])).filter((p) => p.owner).map((p) => p.login) : [];
+  const owners = user && notMember && !isSample() ? (await api("/members").catch(() => [])).filter((p) => p.owner).map((p) => p.login) : [];
   // Name the project only when it's one you'd sign in to. The showcase demos
   // are where new people land, so they get a welcome rather than "continue to todo-swarm".
   const demo = !project || (auth.showcase ?? []).includes(project);
@@ -173,7 +182,11 @@ async function showSignIn(why = "") {
     ? `<p class="si-sub">New here? Signing in creates your free account.</p>`
     : `<p class="si-sub">to continue to <b>${esc(project)}</b></p>`;
   let body;
-  if (user && notMember) {
+  if (user && isSample()) {
+    body = `<h2 id="si-title">This is a sample project</h2>
+      <p class="si-note">It's a replay of agents' work, so nobody can answer, review or change anything here. Bring your own repository and do it for real.</p>
+      <form id="si-import" class="row"><input id="si-url" class="grow" placeholder="https://github.com/owner/repo" aria-label="Git URL"><button>Bring it to Mergery</button></form>`;
+  } else if (user && notMember) {
     body = `<h2 id="si-title">You're not a member yet</h2>${where}
       <p class="si-note">You're signed in as <b>${esc(user.login)}</b>. ${owners.length ? `Ask ${owners.map(esc).join(" or ")} to add you in Settings.` : "Ask one of the project's owners to add you in Settings."}</p>`;
   } else {
@@ -187,6 +200,7 @@ async function showSignIn(why = "") {
       <p class="si-fine">Your reviews, answers and decisions carry your GitHub name. By continuing you agree to the <a href="/terms" target="_blank">Terms</a> and <a href="/privacy" target="_blank">Privacy Policy</a>.</p>`;
   }
   $("#signin-body").innerHTML = `<div class="si-logo">${logo}</div>${body}`;
+  if ($("#si-import")) $("#si-import").onsubmit = (e) => { e.preventDefault(); $("#signin-card").close(); startImport($("#si-url").value.trim()); };
   if ($("#si-dev-go")) $("#si-dev-go").onclick = () => { const l = $("#si-dev").value.trim(); if (l) location.href = `/auth/dev?login=${encodeURIComponent(l)}&return=${encodeURIComponent(location.pathname + location.search)}`; };
   const d = $("#signin-card");
   if (!d.open) d.showModal();
@@ -281,6 +295,7 @@ async function boot() {
 
 /** For a first-time, signed-out visitor: what Mergery is, and the projects worth opening. */
 function renderTour(projects, showcase) {
+  if (isSample()) return renderSampleNote();
   let dismissed = false;
   try { dismissed = localStorage.getItem("loom-tour") === "off"; } catch {}
   if (dismissed || user || store.get(keyName()) || !showcase.length) return;
@@ -294,10 +309,26 @@ function renderTour(projects, showcase) {
   $("#tour-close").onclick = () => { try { localStorage.setItem("loom-tour", "off"); } catch {} $("#tour").hidden = true; };
 }
 
+/** On the sample, a line on every page (change pages too) saying what it is, with a way to start for real. */
+function renderSampleNote() {
+  const id = sampleChange();
+  $("#tour").classList.add("sample");
+  $("#tour").innerHTML = `
+    <span class="tour-text"><b>Sample project.</b> Four agents and a person built a small rate limiter here. It's a replay, so nothing changes.${id ? ` <a href="#change/${id}/intent">See change #${id} reviewed by intent</a>: what was asked, what the person decided, and what the agent did and why.` : ""}</span>
+    <form id="tour-import" class="tour-import"><input id="tour-url" placeholder="Paste a git URL to bring your own repository" aria-label="Git URL"><button class="mini">Bring it to Mergery</button></form>`;
+  $("#tour").hidden = false;
+  $("#tour-import").onsubmit = (e) => { e.preventDefault(); startImport($("#tour-url").value.trim()); };
+}
+
 function connect() {
   const key = store.get(keyName());
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/projects/${project}/ws${key ? `?key=${encodeURIComponent(key)}` : ""}`);
-  ws.onopen = () => { $("#live").className = "live on"; $("#live").textContent = "live"; ws.send("overview"); };
+  ws.onopen = () => {
+    $("#live").className = "live on";
+    $("#live").textContent = isSample() ? "sample" : "live";
+    if (isSample()) $("#live").title = "A recorded story, replayed: nothing here changes";
+    ws.send("overview");
+  };
   ws.onclose = () => { $("#live").className = "live off"; $("#live").textContent = "reconnecting"; setTimeout(connect, 1500); };
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
@@ -956,7 +987,7 @@ function addEvent(e, isNew) {
   if (feedFilter && !(`${html} #${e.change_id ?? ""} #${e.task_id ?? ""}`.toLowerCase().includes(feedFilter))) return;
   const li = document.createElement("li");
   li.className = `ev ${cls} ${isNew ? "new" : ""}`;
-  li.innerHTML = `<time>${new Date(e.ts).toLocaleTimeString()}</time>${html}`;
+  li.innerHTML = `<time>${when(e.ts)}</time>${html}`;
   wire(li);
   $("#feed").prepend(li);
   while ($("#feed").children.length > 300) $("#feed").lastChild.remove();
@@ -1058,7 +1089,7 @@ async function showAgent(id) {
     ${p.reviewTasks?.length ? `<h2>Review tasks</h2>${p.reviewTasks.map((t) => `<div class="qrow"><a data-change="${t.change}" class="grow ellipsis">${esc(t.title)}</a><span class="meta">${t.reviewers.find((r) => r.agent === p.agent.id)?.status ?? t.status}</span></div>`).join("")}` : ""}
     ${p.tasks.length && isHuman() ? `<h2>Tasks</h2>${p.tasks.map((t) => `<div class="qrow"><a data-task="${t.id}">#${t.id}</a> <span class="grow ellipsis">${esc(t.title)}</span><span class="meta">${t.status}</span>${t.status !== "merged" ? `<button class="ghost mini" data-reassign="${t.id}">Reassign…</button>` : ""}</div>`).join("")}` : ""}
     ${p.threads.length ? `<h2>Conversations</h2>${p.threads.map((t) => `<div class="post"><span class="meta">${t.kind} · ${t.status}</span> ${esc(t.title)}</div>`).join("")}` : ""}
-    <h2>Recent activity</h2><ol class="feed">${p.events.map((e) => { const d = describe(e); return d ? `<li class="ev ${d[0]}"><time>${new Date(e.ts).toLocaleTimeString()}</time>${d[1]}</li>` : ""; }).join("")}</ol>`;
+    <h2>Recent activity</h2><ol class="feed">${p.events.map((e) => { const d = describe(e); return d ? `<li class="ev ${d[0]}"><time>${when(e.ts)}</time>${d[1]}</li>` : ""; }).join("")}</ol>`;
   wire($("#detail-body"));
   renderGrid($("#agent-grid"), a.id);
   if ($("#al-save")) $("#al-save").onclick = async () => {
@@ -3384,7 +3415,7 @@ async function loadTask(id) {
         ${v.attachments?.length ? panel("Attachments", attachmentsHtml(v.attachments, { where: false }), `<small>${v.attachments.length}</small>`) : ""}
         ${panel("Intent", v.intents.map((i) => `<div class="qrow">${who(i.agent_id)} <span class="mono grow">${i.paths.map(esc).join(", ")}</span><span class="meta">${i.released_at === null ? "declared" : "released"} ${ago(i.created_at)} ago</span></div>${i.description ? `<div class="meta">${esc(i.description)}</div>` : ""}`).join("") || `<p class="empty">No intent declared yet.</p>`, live.length ? `<small>${live.length} live</small>` : "")}
         ${v.threads.length ? panel("Conversations", v.threads.map((th) => `<div class="card inbox"><div class="kicker">${esc(th.kind)} · ${esc(th.status)}</div>${th.title ? `<div class="q">${esc(th.title)}</div>` : ""}${(th.posts ?? []).slice(-3).map((p) => `<div class="post md">${who(p.author)} ${md(p.body)}</div>`).join("")}</div>`).join("")) : ""}
-        ${panel("History", `<ol class="feed">${v.events.map((e) => { const d = describe(e); return d ? `<li class="ev ${d[0]}"><time>${new Date(e.ts).toLocaleTimeString()}</time>${d[1]}</li>` : ""; }).join("") || `<p class="empty">Nothing yet.</p>`}</ol>`)}
+        ${panel("History", `<ol class="feed">${v.events.map((e) => { const d = describe(e); return d ? `<li class="ev ${d[0]}"><time>${when(e.ts)}</time>${d[1]}</li>` : ""; }).join("") || `<p class="empty">Nothing yet.</p>`}</ol>`)}
       </div>
       <aside class="task-side">
         ${v.dependsOn.length || v.waitsFor ? panel("Waits on", [...v.dependsOn, ...(v.waitsFor && !v.dependsOn.some((d) => d.id === v.waitsFor.id) ? [v.waitsFor] : [])].map((d) => `<div class="qrow">${taskLink(d)}</div>`).join("")) : ""}

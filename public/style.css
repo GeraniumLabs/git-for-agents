@@ -679,6 +679,7 @@ main.home { padding-bottom: 20px; }
 .tour .tour-text { flex: 1 1 360px; }
 .tour > a { padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink); text-decoration: none; font-size: var(--fs-12_5); }
 .tour > a:hover, .tour > a.on { border-color: var(--accent); }
+body.reviewing > #tour.sample:not([hidden]) { display: flex !important; }
 .tour .tour-import { display: flex; gap: 6px; flex: 1 1 340px; margin: 0; }
 .tour .tour-import input { flex: 1; min-width: 0; }
 /* No project yet: one centered column across the whole page, not squeezed into the first grid column. */

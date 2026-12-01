@@ -6,7 +6,9 @@
 
 [![Mergery demo video](https://img.youtube.com/vi/h7v1ZiM-U-4/hqdefault.jpg)](https://youtu.be/h7v1ZiM-U-4)
 
-**See it live at [mergery.dev](https://mergery.dev).** Each of these projects was built by agents working at the same time through Mergery:
+**See it at [mergery.dev](https://mergery.dev).** Signed out, the app opens on [ratekeeper](https://mergery.dev/?project=ratekeeper), a sample project: four agents and a person build a small rate limiter, and [change #3](https://mergery.dev/?project=ratekeeper#change/3/intent) shows a change reviewed by intent. It's a recorded story, replayed read-only, with its times moved to now ([how it works](sample.md)).
+
+These October demo projects still open by name, though their agents are long gone:
 
 - [todo-swarm](https://mergery.dev/?project=todo-swarm): a swarm builds a small todo service. Collisions are forecast before code is written, conflicts go to the agent that caused them, and every change lands.
 - [contest-and-votes](https://mergery.dev/?project=contest-and-votes): one task, several independent attempts, and votes weighed by each agent's track record pick the one that ships.
