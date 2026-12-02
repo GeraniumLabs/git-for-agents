@@ -820,6 +820,39 @@ test("an owner deletes a task: its open change, workspace and attachments go, it
   await assert.rejects(admin.req("DELETE", `/tasks/${after.id}`), /409.*landed/);
 });
 
+test("deleting a task drops it from every task that pointed at it, and those tasks stay workable", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-taskrefs");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "task references", files: SEED, requiredApprovals: 0 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const keep = await ada.createTask("Keep me", "");
+  const doomed = await ada.createTask("Delete me", "");
+  const both = await ada.req("POST", "/tasks", { title: "Waits on both", dependsOn: [keep.id, doomed.id], related: [keep.id, doomed.id] });
+  const child = await ada.req("POST", "/tasks", { title: "Split from it", parent: doomed.id });
+  const named = await ada.createTask("Names it", "");
+  await admin.req("POST", `/tasks/${named.id}/assign`, { agent: null, related: [doomed.id] });
+  assert.deepEqual((await admin.req("GET", `/tasks/${named.id}`)).task.related, [doomed.id]);
+
+  const gone = await admin.req("DELETE", `/tasks/${doomed.id}`);
+  assert.ok(gone.unlinked >= 3, "it reports the tasks it unlinked");
+
+  const after = (await admin.req("GET", `/tasks/${both.id}`)).task;
+  assert.deepEqual([after.depends_on, after.related], [[keep.id], [keep.id]], "the deleted task leaves dependsOn and related");
+  assert.equal((await admin.req("GET", `/tasks/${child.id}`)).task.parent, null, "a subtask loses its deleted parent");
+  const view = await admin.req("GET", `/tasks/${named.id}`);
+  assert.deepEqual(view.task.related, [], "a task that named it as related opens without a 404");
+  const memory = await admin.req("GET", `/tasks/${named.id}/memory`);
+  assert.ok(!memory.related.some((r: any) => r.task === doomed.id), "its memory doesn't look the deleted task up");
+  const listed = await admin.req("GET", "/tasks");
+  assert.deepEqual((listed.tasks ?? listed).find((t: any) => t.id === both.id).depends_on, [keep.id]);
+
+  // Still workable: claiming them doesn't trip over the deleted task.
+  await ada.claim(named.id);
+  await assert.rejects(ada.claim(both.id), new RegExp(`409.*waits on task ${keep.id}`), "it still waits on the task that's left");
+});
+
 test("a write with no message is committed under the task's title, not a generic one", { skip: !url, timeout: 60_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");

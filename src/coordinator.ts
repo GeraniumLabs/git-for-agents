@@ -37,7 +37,7 @@ import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, sign
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
-import { TaskListError, parseIds, readIds } from "./tasklists";
+import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -361,6 +361,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     ]) {
       try { this.sql.exec(ddl); } catch {}
     }
+    // Repair tasks left pointing at tasks that were deleted before deletes cleaned up after themselves.
+    try { this.pruneTaskRefs(); } catch {}
   }
 
   private migrateTables() {
@@ -846,7 +848,47 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private task(id: number) {
     const t = this.sql.exec("SELECT * FROM tasks WHERE id = ?", id).toArray()[0];
     if (!t) throw new HttpError(404, `task ${id} not found`);
-    return { ...t, depends_on: readIds(t.depends_on), related: readIds(t.related) } as any;
+    return { ...t, depends_on: this.liveIds(t.depends_on), related: this.liveIds(t.related) } as any;
+  }
+  /** Every task id on the board. */
+  private taskIdSet(): Set<number> {
+    return new Set(this.sql.exec("SELECT id FROM tasks").toArray().map((r) => r.id as number));
+  }
+  /**
+   * A stored id list with ids of tasks that no longer exist left out. A
+   * reference to a deleted task must never 404 the task that holds it.
+   */
+  private liveIds(raw: unknown, live?: Set<number>): number[] {
+    const ids = readIds(raw);
+    if (!ids.length) return ids;
+    if (live) return keepIds(ids, live);
+    const found = new Set(this.sql.exec(`SELECT id FROM tasks WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids).toArray().map((r) => r.id as number));
+    return keepIds(ids, found);
+  }
+  /**
+   * Drop every reference to a task that no longer exists: from other tasks'
+   * dependencies and related lists, and their waits_for and parent. Deleting a
+   * task runs it; so does every start, which repairs boards left with stale
+   * references by older deletes. Returns how many tasks it changed.
+   */
+  private pruneTaskRefs(): number {
+    const live = this.taskIdSet();
+    const fixed = new Set<number>();
+    for (const r of this.sql.exec("SELECT id, depends_on, related FROM tasks WHERE (depends_on IS NOT NULL AND depends_on != '[]') OR (related IS NOT NULL AND related != '[]')").toArray()) {
+      for (const col of ["depends_on", "related"] as const) {
+        const ids = readIds(r[col]);
+        const kept = keepIds(ids, live);
+        if (kept.length === ids.length) continue;
+        this.sql.exec(`UPDATE tasks SET ${col} = ? WHERE id = ?`, JSON.stringify(kept), r.id);
+        fixed.add(r.id as number);
+      }
+    }
+    for (const r of this.sql.exec("SELECT id FROM tasks WHERE waits_for IS NOT NULL AND waits_for NOT IN (SELECT id FROM tasks)").toArray()) fixed.add(r.id as number);
+    this.sql.exec("UPDATE tasks SET waits_for = NULL WHERE waits_for IS NOT NULL AND waits_for NOT IN (SELECT id FROM tasks)");
+    const orphans = "parent IS NOT NULL AND COALESCE(attempt, 0) = 0 AND parent NOT IN (SELECT id FROM tasks)";
+    for (const r of this.sql.exec(`SELECT id FROM tasks WHERE ${orphans}`).toArray()) fixed.add(r.id as number);
+    this.sql.exec(`UPDATE tasks SET parent = NULL WHERE ${orphans}`);
+    return fixed.size;
   }
   private change(id: number) {
     const c = this.sql.exec("SELECT * FROM changes WHERE id = ?", id).toArray()[0];
@@ -4563,20 +4605,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     // Close the workspaces; the sweep deletes their repos on its next pass.
     this.sql.exec(`UPDATE workspaces SET status = 'closed', done_at = 0 WHERE ${inIds("task_id")} AND status = 'active'`, ...ids);
-    // Tasks that waited on this one no longer do.
-    for (const r of this.sql.exec("SELECT id, depends_on FROM tasks WHERE depends_on != '[]'").toArray()) {
-      const deps = readIds(r.depends_on);
-      if (deps.some((d) => ids.includes(d))) this.sql.exec("UPDATE tasks SET depends_on = ? WHERE id = ?", JSON.stringify(deps.filter((d) => !ids.includes(d))), r.id);
-    }
-    this.sql.exec(`UPDATE tasks SET waits_for = NULL WHERE ${inIds("waits_for")}`, ...ids);
-    this.sql.exec(`UPDATE tasks SET parent = NULL WHERE ${inIds("parent")} AND COALESCE(attempt, 0) = 0`, ...ids);
     this.sql.exec(`DELETE FROM tasks WHERE ${inIds("id")}`, ...ids);
+    // No other task may point at it any more: tasks that waited on it stop
+    // waiting, and it leaves their related lists, waits_for and parent.
+    const unlinked = this.pruneTaskRefs();
 
     const holders = [...new Set(tasks.map((t) => t.assignee as string | null).filter((a): a is string => !!a && a !== actor.id))];
     for (const to of holders) this.emit("task.deleted", { actor: actor.id, task: taskId, to, data: { title: task.title, changes: changeIds } });
     if (!holders.length) this.emit("task.deleted", { actor: actor.id, task: taskId, data: { title: task.title, changes: changeIds } });
     void this.armAlarm(now + 1000);
-    return { deleted: taskId, tasks: ids, changes: changeIds, threads: threads.length, attachments: files.length };
+    return { deleted: taskId, tasks: ids, changes: changeIds, threads: threads.length, attachments: files.length, unlinked };
   }
 
   /**
@@ -5590,10 +5628,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       items.push({ key: `eval:${r.id}`, kind: "eval", change: r.change_id, text: `Score change #${r.change_id} "${r.title}" on the ${r.eval} eval: ${r.rubric}`, since: r.created_at, url: link(`#change/${r.change_id}`) });
     }
     const merged = new Set(this.sql.exec("SELECT id FROM tasks WHERE status = 'merged'").toArray().map((r) => r.id as number));
+    const live = this.taskIdSet();
     // Open tasks, most pressing first; urgent ones lead the whole list.
     const urgent: typeof items = [];
     for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
-      if (readIds(t.depends_on).some((d) => !merged.has(d))) continue;
+      if (this.liveIds(t.depends_on, live).some((d) => !merged.has(d))) continue;
       const priority = (t.priority as Priority) ?? "normal";
       const item = { key: `task:${t.id}`, kind: "task", task: t.id as number, priority, text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) };
       (priority === "urgent" ? urgent : items).push(item);
@@ -7382,11 +7421,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const order = q.get("sort") === "priority" ? `${PRIORITY_RANK("t.priority")}, t.id DESC` : "t.id DESC";
     const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
       ...args, Math.min(200, Number(q.get("limit") ?? 50))).toArray();
+    const live = this.taskIdSet();
     return rows.map((t) => {
       const intent = this.sql.exec("SELECT paths, description, released_at FROM intents WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       const change = this.sql.exec("SELECT id, title, status FROM changes WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       return {
-        ...t, depends_on: readIds(t.depends_on), assigneeName: this.agentName(t.assignee as string),
+        ...t, depends_on: this.liveIds(t.depends_on, live), assigneeName: this.agentName(t.assignee as string),
         intent: intent ? { paths: JSON.parse(intent.paths as string), description: intent.description, live: intent.released_at === null } : null,
         change: change ?? null,
       };
@@ -7819,7 +7859,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private state() {
     const agents = this.sql.exec("SELECT id, name, role, paused, created_at, last_seen FROM agents ORDER BY created_at").toArray();
-    const tasks = this.sql.exec("SELECT * FROM tasks ORDER BY id").toArray().map((t) => ({ ...t, depends_on: readIds(t.depends_on), related: readIds(t.related) }));
+    const live = this.taskIdSet();
+    const tasks = this.sql.exec("SELECT * FROM tasks ORDER BY id").toArray().map((t) => ({ ...t, depends_on: this.liveIds(t.depends_on, live), related: this.liveIds(t.related, live) }));
     const changes = this.sql.exec("SELECT * FROM changes ORDER BY id").toArray().map((c) => ({ ...c, files: JSON.parse(c.files as string), undeclared: JSON.parse(c.undeclared as string), conflicts: c.conflicts ? JSON.parse(c.conflicts as string) : null }));
     const reviews = this.sql.exec("SELECT id, change_id, reviewer, verdict, body, created_at FROM reviews ORDER BY id").toArray();
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events ORDER BY seq DESC LIMIT 150").toArray()).reverse();

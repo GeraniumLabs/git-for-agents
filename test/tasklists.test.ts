@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TaskListError, parseIds, readIds } from "../src/tasklists.ts";
+import { TaskListError, keepIds, parseIds, readIds } from "../src/tasklists.ts";
 
 test("a stored dependency list that isn't a list reads as empty, so one bad row can't break the board", () => {
   assert.deepEqual(readIds('"high"'), []); // what task #19 on Platelet held
@@ -41,4 +41,11 @@ test("anything else that isn't a list of task ids is refused", () => {
     assert.throws(() => parseIds("dependsOn", bad), TaskListError, JSON.stringify(bad));
   }
   assert.throws(() => parseIds("related", 12), /Wrap a single task in a list: \[12\]/);
+});
+
+test("ids of tasks that no longer exist are dropped from a list, in order", () => {
+  const live = new Set([1, 2, 5]);
+  assert.deepEqual(keepIds([5, 3, 1, 19], live), [5, 1]);
+  assert.deepEqual(keepIds([19, 20], live), []);
+  assert.deepEqual(keepIds([], live), []);
 });
