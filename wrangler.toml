@@ -12,6 +12,7 @@ workers_dev = true
 
 [assets]
 directory = "public"
+not_found_handling = "404-page"
 binding = "ASSETS"
 run_worker_first = ["/", "/api/*", "/mcp", "/mcp/*", "/auth/*", "/oauth/*", "/.well-known/oauth-*", "/.well-known/openid-configuration"]
 
