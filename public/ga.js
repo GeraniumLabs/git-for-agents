@@ -1,7 +1,8 @@
 // Visitor counts for the hosted site, with Google Analytics 4, directly (G-…) or through a Tag
 // Manager container (GTM-…). Off unless the server sets LOOM_GA_ID (it arrives in /auth/me as
-// `analytics`). What goes to Google is deliberately small: a page path with no query string or hash ("/", "/pricing", "/app"), and a few named clicks
-// with no values. Never project names, import URLs, logins, keys or anything typed.
+// `analytics`). What goes to Google is deliberately small: a page path with no query string or hash ("/", "/pricing", "/app"), and named
+// steps (docs/analytics.md) whose params are only booleans or values from a fixed list. Never project
+// names, import URLs, logins, emails, keys or anything typed.
 //
 // Skipped entirely when the browser sends Global Privacy Control, or when the
 // visitor said no. Visitors in the EU/EEA are asked first, and nothing loads until they allow it.
@@ -67,7 +68,7 @@
     box.setAttribute("role", "region");
     box.setAttribute("aria-label", "Analytics choice");
     box.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;max-width:30rem;margin:0 auto;z-index:50;padding:14px 16px;border-radius:12px;background:var(--panel,#fff);color:var(--text,#111);border:1px solid var(--line,#ddd);box-shadow:0 6px 24px rgba(0,0,0,.18);font:14px/1.45 system-ui,sans-serif";
-    box.innerHTML = `<p style="margin:0 0 10px">Can Mergery count your visit with Google Analytics? It sees which pages you open, never your projects or anything you type. <a href="/privacy#analytics">Details</a></p>
+    box.innerHTML = `<p style="margin:0 0 10px">Can Mergery count your visit with Google Analytics? It sees which pages you open and which steps you take, never your projects or anything you type. <a href="/privacy#analytics">Details</a></p>
       <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" data-a="no">No thanks</button><button type="button" data-a="yes">Allow</button></div>`;
     box.querySelectorAll("button").forEach((b) => {
       b.style.cssText = "font:inherit;padding:6px 14px;border-radius:8px;cursor:pointer;border:1px solid var(--line,#ccc);background:transparent;color:inherit";

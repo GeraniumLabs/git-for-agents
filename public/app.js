@@ -158,6 +158,7 @@ function renderMe() {
   if ($("#signout")) $("#signout").onclick = async () => {
     // Sign out everywhere on this site: the GitHub session and any key pasted for any project.
     try { for (const k of Object.keys(localStorage)) if (k.startsWith("loom-key:")) localStorage.removeItem(k); } catch {}
+    track("sign_out");
     await fetch("/auth/logout", { method: "POST", cache: "no-store" }).catch(() => {});
     location.reload();
   };
@@ -235,6 +236,14 @@ function startImport(url) {
   }
   showNewProject(null, "", url);
 }
+
+/**
+ * One named step for visit counts (public/ga.js). Names are fixed, and params are only
+ * booleans or short values from a fixed list: never a project, login, email, URL or anything typed.
+ * Dropped when analytics is off; queued until the visitor's choice when it hasn't been made.
+ */
+function track(name, params = {}) { window.mergeryAnalytics?.event(name, params); }
+const slugParam = (v) => String(v ?? "").replace(/[^a-z0-9_-]/gi, "").slice(0, 24);
 
 function signingIn() {
   window.mergeryAnalytics?.event("sign_in_start");
@@ -729,14 +738,15 @@ function wire(root) {
     const input = root.querySelector(`[data-reply="${b.dataset.send}"]`);
     if (!input.value.trim()) return;
     await act("POST", `/threads/${b.dataset.send}/posts`, { body: input.value.trim() });
+    track("thread_reply", { where: "dashboard" });
     input.value = "";
   };
-  const answer = (ids, body) => act("POST", "/questions/answer", { threads: ids.split(",").map(Number), body });
-  for (const b of root.querySelectorAll("[data-answer]")) b.onclick = () => answer(b.dataset.answer, `Go with “${b.dataset.opt}”.`);
-  for (const b of root.querySelectorAll("[data-go-ahead]")) b.onclick = () => act("POST", "/questions/answer", { threads: b.dataset.goAhead.split(",").map(Number), goAhead: true });
+  const answer = (ids, body, how) => act("POST", "/questions/answer", { threads: ids.split(",").map(Number), body }).then((r) => { track("question_answer", { how }); return r; });
+  for (const b of root.querySelectorAll("[data-answer]")) b.onclick = () => answer(b.dataset.answer, `Go with “${b.dataset.opt}”.`, "option");
+  for (const b of root.querySelectorAll("[data-go-ahead]")) b.onclick = () => act("POST", "/questions/answer", { threads: b.dataset.goAhead.split(",").map(Number), goAhead: true }).then(() => track("question_answer", { how: "go_ahead" }));
   for (const b of root.querySelectorAll("[data-answer-send]")) b.onclick = async () => {
     const input = root.querySelector(`[data-answer-text="${b.dataset.answerSend}"]`);
-    if (input.value.trim()) await answer(b.dataset.answerSend, input.value.trim());
+    if (input.value.trim()) await answer(b.dataset.answerSend, input.value.trim(), "written");
   };
   // Enter sends an answer or a reply, like the Send button beside it.
   for (const x of root.querySelectorAll("[data-answer-text], [data-reply]")) x.onkeydown = (e) => {
@@ -952,6 +962,7 @@ $("#decision-save").onclick = async () => {
   const decision = $("#decision-text").value.trim();
   if (!decision) return;
   await act("POST", "/decisions", { decision, paths: $("#decision-paths").value.split(",").map((p) => p.trim()).filter(Boolean) });
+  track("decision_record");
   $("#decision-text").value = "";
   $("#decision-paths").value = "";
 };
@@ -1290,7 +1301,7 @@ async function showClone(box, target) {
       + block("plain", "Then clone with nothing extra", r.plainClone)
       + `</details>` : "")
     + `<p class="meta">${esc(r.note)}</p>`;
-  for (const b of box.querySelectorAll("[data-copy-cmd]")) b.onclick = () => navigator.clipboard?.writeText(cmds[b.dataset.copyCmd]).then(() => toast("Copied"));
+  for (const b of box.querySelectorAll("[data-copy-cmd]")) b.onclick = () => navigator.clipboard?.writeText(cmds[b.dataset.copyCmd]).then(() => { toast("Copied"); track("copy_clone", { what: slugParam(b.dataset.copyCmd) }); });
 }
 // The code page: #code for main, #code/change/<id> or #code/workspace/<name>
 // for someone's work, then /tree/<folder>, /file/<path> or /history.
@@ -1581,6 +1592,7 @@ async function showSkill(joinCode, fresh = false) {
     if (!n) return;
     try {
       const k = await act("POST", "/agents", { name: n, role: $("#mk-role").value });
+      track("agent_key_create", { role: slugParam($("#mk-role").value) });
       $("#mk-out").innerHTML = keyBox(k, project);
       // A key for one agent is the other way past step 1: the skill without a code is now useful.
       for (const id of ["#skill-copy", "#skill-copy-cmd"]) $(id).disabled = false;
@@ -1592,6 +1604,7 @@ async function showSkill(joinCode, fresh = false) {
   if ($("#jc-go")) $("#jc-go").onclick = async () => {
     try {
       const code = await act("POST", "/join-codes", { role: $("#jc-role").value, maxUses: Number($("#jc-max").value), expiresInHours: Number($("#jc-hours").value) });
+      track("join_code_create", { role: slugParam($("#jc-role").value) });
       await showSkill(code);
       $("#detail-body").scrollTop = 0;
       $("#detail-body").closest("dialog")?.scrollTo?.(0, 0);
@@ -1604,8 +1617,8 @@ async function showSkill(joinCode, fresh = false) {
     showSkill(joinCode);
   };
   const copied = (what) => { copiedPlainSkill = !joinCode; toast(joinCode ? `${what} copied, with ${joinCode.id ? `join code #${joinCode.id}` : "your join code"}` : `${what} copied${owner ? " (no join code in it)" : ""}`); };
-  $("#skill-copy").onclick = () => navigator.clipboard?.writeText(text).then(() => copied("Skill"));
-  $("#skill-copy-cmd").onclick = () => navigator.clipboard?.writeText(save).then(() => copied("Install command"));
+  $("#skill-copy").onclick = () => navigator.clipboard?.writeText(text).then(() => { copied("Skill"); track("copy_skill", { what: "skill", join_code: !!joinCode }); });
+  $("#skill-copy-cmd").onclick = () => navigator.clipboard?.writeText(save).then(() => { copied("Install command"); track("copy_skill", { what: "install_command", join_code: !!joinCode }); });
   if ($("#jc-use")) {
     const use = () => { const c = $("#jc-paste").value.trim(); if (c) showSkill({ code: c, pasted: true }); };
     $("#jc-use").onclick = use;
@@ -1655,6 +1668,7 @@ function wireTraceSection(redraw) {
     const on = !state?.project?.traces?.askAll;
     let r;
     try { r = await act("POST", "/settings", { traces: { askAll: on } }); } catch { return; }
+    track("traces_ask_all", { on });
     if (state?.project) state.project.traces = { ...state.project.traces, askAll: r.traces.askAll };
     toast(on ? "Every agent is now asked for its session trace when it submits" : "Agents are no longer all asked for their traces");
     redraw();
@@ -1665,10 +1679,12 @@ function wireTraceSection(redraw) {
     const kind = $("#tk-kind").value;
     if (kind === "other") {
       try { await act("POST", "/trace-keys", { kind }); } catch { return; }
+      track("traces_on", { agent: "other" });
       toast("Session traces on: your agents are asked to attach their traces when they submit");
       return redraw();
     }
     try { k = await act("POST", "/trace-keys", { agent: TRACE_AGENTS[kind], kind }); } catch { return; }
+    track("traces_on", { agent: slugParam(kind) });
     const cmd = traceInstall(k, kind);
     const hook = { "claude-code": `adds a <span class="mono">SessionEnd</span> hook to <span class="mono">.claude/settings.local.json</span>`, codex: `sets <span class="mono">notify</span> in <span class="mono">~/.codex/config.toml</span>, for sessions in this repository`, opencode: `adds a plugin in <span class="mono">~/.config/opencode/plugins</span>, for sessions in this repository` }[kind];
     $("#tk-out").innerHTML = `<div class="card fresh"><b>Run this in the root of your repository</b>
@@ -1771,6 +1787,9 @@ async function planHtml(org = null) {
 function wireBilling(root) {
   for (const btn of root.querySelectorAll("[data-billing]")) btn.onclick = async () => {
     btn.disabled = true;
+    // begin_checkout is GA4's own name, so it shows in the standard funnel reports.
+    const kind = btn.dataset.billing;
+    track(kind === "checkout" ? "begin_checkout" : kind === "portal" ? "billing_portal_open" : "plan_switch", { plan: slugParam(btn.dataset.plan), for_org: !!btn.dataset.org });
     const res = await fetch(`/api/billing/${btn.dataset.billing}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ back: `${location.pathname}${location.search}${location.hash}`, org: btn.dataset.org || undefined, plan: btn.dataset.plan || undefined }) });
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.url) { btn.disabled = false; return toast(d.error ?? `HTTP ${res.status}`); }
@@ -1911,6 +1930,7 @@ if (new URLSearchParams(location.search).get("new") === "1") {
 if (new URLSearchParams(location.search).get("billing") === "done") {
   const q = new URLSearchParams(location.search); q.delete("billing");
   history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`);
+  track("checkout_complete"); // queued until boot() starts analytics
   setTimeout(() => toast("Thanks: you're on Mergery Pro"), 500);
 }
 try { const t = sessionStorage.getItem("loom-toast"); if (t) { sessionStorage.removeItem("loom-toast"); setTimeout(() => toast(t), 500); } } catch {}
@@ -1951,6 +1971,7 @@ async function showAccount() {
     const slug = $("#org-slug").value.trim() || slugOf($("#org-name").value);
     if (!slug) return toast("Give it a name");
     try { await site("POST", "/orgs", { slug, name: $("#org-name").value.trim() || slug }); } catch { return; }
+    track("org_create");
     location.hash = `org/${slug}`;
   };
   $("#acct-email-save").onclick = async () => {
@@ -2002,9 +2023,11 @@ async function showOrg(slug) {
     let r;
     if (login) {
       try { r = await site("POST", `/orgs/${slug}/members`, { login, role, email: email || undefined }); } catch { return; }
+      track("invite_send", { to: "org", by: "login", emailed: !!r.mail?.sent });
       toast(`Added ${login}: they're in once they sign in with GitHub.${mailNote(r.mail)}`);
     } else {
       try { r = await site("POST", `/orgs/${slug}/invites`, { email, role }); } catch { return; }
+      track("invite_send", { to: "org", by: "email", emailed: !!r.mail?.sent });
       if (!r.mail.sent) await navigator.clipboard?.writeText(r.url).catch(() => {});
       toast(r.mail.sent ? `Invite emailed to ${email}` : `Invite made, but not emailed: ${r.mail.reason}. Link copied.`);
     }
@@ -2013,6 +2036,7 @@ async function showOrg(slug) {
   const invite = (role) => async () => {
     let i;
     try { i = await site("POST", `/orgs/${slug}/invites`, { role }); } catch { return; }
+    track("invite_send", { to: "org", by: "link", emailed: false });
     await navigator.clipboard?.writeText(i.url).catch(() => {});
     toast("Invite link copied");
     again();
@@ -2048,6 +2072,7 @@ async function showInvite(code) {
   if ($("#inv-join")) $("#inv-join").onclick = async () => {
     let r;
     try { r = await site("POST", `/invites/${encodeURIComponent(code)}/accept`, {}); } catch { return; }
+    track("invite_accept", { to: r.project ? "project" : "org", joined: !!r.joined });
     drop();
     toast(r.joined ? `You're in ${r.name}` : `You were already in ${r.name}`);
     if (r.project) { location.href = `/?project=${encodeURIComponent(r.project)}`; return; }
@@ -2252,6 +2277,7 @@ async function showSettings(tab) {
     if (typed !== project) return toast(`That isn't ${project}; nothing was deleted`);
     $("#proj-delete").disabled = true;
     try { await act("DELETE", `?confirm=${encodeURIComponent(typed)}`); } catch { $("#proj-delete").disabled = false; return; }
+    track("project_delete");
     try { sessionStorage.setItem("loom-toast", `Deleted ${project}`); } catch {}
     location.href = "/";
   };
@@ -2304,6 +2330,7 @@ async function showSettings(tab) {
     $("#imp-issues").disabled = true;
     try {
       const r = await act("POST", "/import/issues", { token: $("#imp-token").value.trim() || undefined });
+      track("import_issues", { any: r.created > 0 });
       toast(`${r.created} new task${r.created === 1 ? "" : "s"} from ${r.repo}${r.skipped ? `; ${r.skipped} already here` : ""}`);
     } catch {} finally { $("#imp-issues").disabled = false; }
   };
@@ -2448,11 +2475,13 @@ async function showSettings(tab) {
       const res = await fetch(`/api/projects/${project}/members`, { method: "POST", headers: { ...(store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {}), "content-type": "application/json" }, body: JSON.stringify({ login, owner, email: email || undefined }) });
       if (!res.ok) return toast((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`);
       const mail = res.headers.get("x-loom-mail");
+      track("invite_send", { to: "project", by: "login", emailed: !!(mail && JSON.parse(decodeURIComponent(mail))?.sent) });
       toast(`Added ${login}. They sign in with GitHub.${mailNote(mail ? JSON.parse(decodeURIComponent(mail)) : null)}`);
     } else {
       if (!user) return toast("Sign in with GitHub to invite by email");
       let r;
       try { r = await site("POST", `/projects/${project}/invites`, { email, owner }); } catch { return; }
+      track("invite_send", { to: "project", by: "email", emailed: !!r.mail?.sent });
       if (!r.mail.sent) await navigator.clipboard?.writeText(r.url).catch(() => {});
       toast(r.mail.sent ? `Invite emailed to ${email}` : `Invite made, but not emailed: ${r.mail.reason}. Link copied.`);
     }
@@ -2610,6 +2639,7 @@ async function showWork(note = "") {
     if (!title) return;
     const assignee = take ? null : $("#nt-for").value.trim() || null;
     const t = await act("POST", "/tasks", { title, description: $("#nt-desc").value.trim(), assignee, priority: $("#nt-priority").value });
+    track("task_create", { assignee: take ? "me" : assignee ? "named" : "any" });
     if (!take) return showWork(`<p class="meta">Filed <a data-task="${t.id}">#${t.id}</a>${t.assignee ? ` for ${esc(name(t.assignee))}` : " for any agent"}.</p>`);
     const r = await act("POST", `/tasks/${t.id}/claim`);
     showWork(`<div class="card"><b>Task #${t.id} is yours.</b>${pushInfo(r)}</div>`);
@@ -2636,6 +2666,7 @@ $("#dir-send").onclick = async () => {
   if (!body) return;
   const to = $("#dir-to").value || undefined;
   const r = await act("POST", "/directives", { body, to });
+  track("directive_send", { to_one: !!to });
   $("#dir-body").value = "";
   toast(to ? `Sent to ${name(to)}. It sees it on its next call until it acknowledges; if it hasn't after 5 minutes it shows under Stuck.`
     : r.awaitingAck ? `Sent to ${r.awaitingAck} agent${r.awaitingAck === 1 ? "" : "s"}. Each sees it on its next call until it acknowledges; any that haven't after 5 minutes show under Stuck.` : "Sent. No agents are in the project yet; new ones get it as a decision.");
@@ -2945,6 +2976,7 @@ async function showIncident(kind, id) {
   if ($("#inc-revert")) $("#inc-revert").onclick = async () => {
     $("#inc-revert").disabled = true;
     let r; try { r = await act("POST", `/changes/${s.id}/revert`, { reason: inc.bisect ? `Bisect #${inc.bisect}: ${inc.verdict}` : "" }); } catch { $("#inc-revert").disabled = false; return; }
+    track("change_revert", { from: "incident" });
     toast(`Revert #${r.id} is in the merge queue`); location.hash = `#change/${r.id}`;
   };
   if (!$("#detail").open) $("#detail").showModal();
@@ -3364,11 +3396,13 @@ function wireReview(canReview) {
   if (rvBtn) rvBtn.onclick = async () => {
     rvBtn.disabled = true;
     let r; try { r = await act("POST", `/changes/${c.id}/revert`, {}); } catch { rvBtn.disabled = false; return; }
+    track("change_revert", { from: "review" });
     toast(`Revert #${r.id} is in the merge queue`);
     location.hash = `#change/${r.id}`;
   };
   for (const b of root.querySelectorAll("[data-verdict]")) b.onclick = async () => {
     const r = await act("POST", `/changes/${c.id}/reviews`, { verdict: b.dataset.verdict, body: $("#rv-body").value, comments: review.pending });
+    track("review_submit", { verdict: slugParam(b.dataset.verdict), line_comments: review.pending.length > 0 });
     review.pending = [];
     toast(r.next ?? "Review sent");
     loadReview(c.id);
@@ -3555,6 +3589,7 @@ async function loadContest(id) {
     const note = await ask({ title: `Pick change #${b.dataset.pick}?`, body: "This settles the contest. The agents will see your reason, and it goes on record.", ok: "Pick this one", input: { label: "Why this one? (optional)" } });
     if (note === null) return;
     await act("POST", `/contests/${id}/pick`, { changeId: Number(b.dataset.pick), note: note || undefined });
+    track("contest_pick");
     loadContest(id);
   };
 }
@@ -3797,6 +3832,7 @@ async function askSend(question) {
   $("#ask-send").disabled = true;
   askPaint(true);
   try {
+    track("help_ask", { in_project: !!project });
     const res = await fetch("/api/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question, history, project, view: location.hash || null }) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) askLog.push({ role: "assistant", error: true, text: data.error ?? `Something went wrong (HTTP ${res.status}).` });
