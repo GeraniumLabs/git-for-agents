@@ -1339,8 +1339,23 @@ test("one line connects an MCP client: it signs in as a person through OAuth, th
   assert.equal(asked.key, undefined, "no key: the agent uploads with its own sign-in");
   const todo = (await tool("whoami", { project: name })).todo as string[];
   assert.ok(todo.some((t) => t.includes("attach_trace") && t.includes(`change ${before.id}`)), "whoami asks for the trace");
-  await tool("attach_trace", { project: name, text: "made hello.txt", session: "s-1", change: before.id });
+  assert.ok(todo.some((t) => t.includes("no text") && t.includes("~/.claude/projects")), "and says how to send the log file, and where it is");
+  // Signed in over OAuth there's no key to POST a file with: attach_trace without text hands back a link to curl the log to.
+  const link = await tool("attach_trace", { project: name, session: "s-1", change: before.id });
+  assert.match(link.url, new RegExp(`/api/projects/${name}/traces/upload/mergeryup_`));
+  assert.match(link.command, /curl .*--data-binary @/);
+  const log = [
+    JSON.stringify({ type: "user", sessionId: "s-1", timestamp: new Date().toISOString(), message: { role: "user", content: "Write a hello file" } }),
+    JSON.stringify({ type: "assistant", sessionId: "s-1", timestamp: new Date().toISOString(), message: { id: "m1", role: "assistant", model: "claude-test", content: [{ type: "tool_use", id: "t1", name: "Write", input: { file_path: "hello.txt", content: "hello" } }] } }),
+  ].join("\n");
+  const up = await (await fetch(link.url, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: log })).json();
+  assert.equal(up.change, before.id, "filed on the change the link named");
+  assert.ok(up.steps >= 2, "read into steps, not kept as text");
+  const bad = await fetch(`${url}/api/projects/${name}/traces/upload/mergeryup_nope`, { method: "POST", body: "x" });
+  assert.equal(bad.status, 401, "an unknown link uploads nothing");
   assert.ok(!((await tool("whoami", { project: name })).todo as string[]).some((t) => t.includes("attach_trace")), "and stops once it's there");
+  // Short text still works in the call itself.
+  await tool("attach_trace", { project: name, text: "made hello.txt", session: "s-2", change: before.id });
   await person("DELETE", `/trace-keys/${asked.id}`);
   const other = project("e2e-mcp-other");
   const admin = new (await import("../demo/client.mjs")).Mergery(url, other, env.LOOM_ADMIN_TOKEN);
