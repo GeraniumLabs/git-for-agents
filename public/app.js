@@ -1691,6 +1691,21 @@ const keyBox = (k, proj) => `<div class="card"><b>Key for ${esc(k.name)}</b> <sp
   <button class="ghost mini" data-copy="${esc(k.key)}">Copy key</button></div>`;
 function wireCopy(root) { for (const b of root.querySelectorAll("[data-copy]")) b.onclick = () => navigator.clipboard?.writeText(b.dataset.copy).then(() => toast("Copied")); }
 
+/** What happened to an invite email, said after the person who invited. */
+function mailNote(mail) {
+  if (!mail) return "";
+  return mail.sent ? ` Emailed${mail.to ? ` ${mail.to}` : " them"}.` : ` Not emailed: ${mail.reason}.`;
+}
+/** Invites by email still waiting, each with its link and a way to take it back. */
+function emailInvitesHtml(list) {
+  if (!list?.length) return "";
+  return `<p class="meta">Emailed invites waiting to be taken:</p>${list.map((i) => `<div class="qrow"><span class="grow">${esc(i.email)}</span><span class="role">${esc(i.role)}</span><span class="meta">until ${new Date(i.expires_at).toLocaleDateString()}</span><button class="ghost mini" data-copy="${esc(`${location.origin}/?invite=${i.code}`)}">Copy link</button><button class="ghost mini" data-email-revoke="${esc(i.code)}">Withdraw</button></div>`).join("")}`;
+}
+/** A login, an email address, or both, from one add-a-person row. */
+function personFields(loginSel, emailSel) {
+  return { login: $(loginSel).value.trim().replace(/^@/, ""), email: $(emailSel).value.trim() };
+}
+
 const n0 = (x) => Number(x).toLocaleString("en-US");
 /** What a plan gives, in a phrase. 0 is no limit. */
 const planLimits = (x) => `${x.projects} project${x.projects === 1 ? "" : "s"} (${x.privateProjects ? `${x.privateProjects} private` : "any of them private"}), ${x.agents ? `${x.agents} agents` : "as many agents as you like"}, and each month ${n0(x.checkMinutesMonth)} check minutes, ${n0(x.reviewsMonth)} reviews by Mergery's review agent and ${n0(x.changesMonth)} landed changes, shared by all its projects`;
@@ -1960,7 +1975,9 @@ async function showOrg(slug) {
     <h2>People</h2>
     <p class="meta">Members are members of every project ${esc(o.name)} owns; owners own them all and manage people, invites and the plan.</p>
     ${o.members.map((m) => `<div class="qrow"><span class="grow">${esc(m.login)}${m.login === me_ ? " (you)" : ""}</span><span class="role">${esc(m.role)}</span>${owner && m.login !== me_ ? `<button class="ghost mini" data-org-role="${esc(m.login)}" data-to="${m.role === "owner" ? "member" : "owner"}">Make ${m.role === "owner" ? "member" : "owner"}</button><button class="ghost mini" data-org-remove="${esc(m.login)}">Remove</button>` : ""}</div>`).join("")}
-    ${owner ? `<div class="row"><input id="om-login" class="grow" placeholder="GitHub login, e.g. octocat"><label class="check"><input id="om-owner" type="checkbox"> Owner</label><button class="ghost" id="om-add">Add</button></div>` : ""}
+    ${owner ? `<div class="row"><input id="om-login" class="grow" placeholder="GitHub login, e.g. octocat"><input id="om-email" class="grow" type="email" autocomplete="off" placeholder="Email (optional)"><label class="check"><input id="om-owner" type="checkbox"> Owner</label><button class="ghost" id="om-add">Add</button></div>
+    <p class="meta">With a login they're in as soon as they sign in, and an email tells them. With only an email, they get a link for them alone; whoever signs in with GitHub through it joins.</p>
+    ${emailInvitesHtml(o.emailInvites)}` : ""}
     ${owner ? `<h2>Invite links</h2>
     <p class="meta">Anyone who opens a link and signs in with GitHub joins ${esc(o.name)}. Links last 14 days; withdraw one to stop it.</p>
     ${o.invites.map((i) => `<div class="qrow"><span class="grow mono">…${esc(i.code.slice(-6))}</span><span class="role">${esc(i.role)}</span><span class="meta">${i.uses} joined · until ${new Date(i.expires_at).toLocaleDateString()}</span><button class="ghost mini" data-copy="${esc(`${location.origin}/?invite=${i.code}`)}">Copy link</button><button class="ghost mini" data-invite-revoke="${esc(i.code)}">Withdraw</button></div>`).join("")}
@@ -1977,11 +1994,20 @@ async function showOrg(slug) {
   for (const b of document.querySelectorAll("[data-org-role]")) b.onclick = async () => { try { await site("POST", `/orgs/${slug}/members`, { login: b.dataset.orgRole, role: b.dataset.to }); } catch { return; } again(); };
   for (const b of document.querySelectorAll("[data-org-remove]")) b.onclick = async () => { try { await site("DELETE", `/orgs/${slug}/members/${b.dataset.orgRemove}`, {}); } catch { return; } toast(`Removed ${b.dataset.orgRemove}`); again(); };
   for (const b of document.querySelectorAll("[data-invite-revoke]")) b.onclick = async () => { try { await site("DELETE", `/orgs/${slug}/invites/${b.dataset.inviteRevoke}`, {}); } catch { return; } toast("Link withdrawn"); again(); };
+  for (const b of document.querySelectorAll("[data-email-revoke]")) b.onclick = async () => { try { await site("DELETE", `/orgs/${slug}/invites/${b.dataset.emailRevoke}`, {}); } catch { return; } toast("Invite withdrawn"); again(); };
   if ($("#om-add")) $("#om-add").onclick = async () => {
-    const login = $("#om-login").value.trim().replace(/^@/, "");
-    if (!login) return;
-    try { await site("POST", `/orgs/${slug}/members`, { login, role: $("#om-owner").checked ? "owner" : "member" }); } catch { return; }
-    toast(`Added ${login}: they're in once they sign in with GitHub`);
+    const { login, email } = personFields("#om-login", "#om-email");
+    const role = $("#om-owner").checked ? "owner" : "member";
+    if (!login && !email) return;
+    let r;
+    if (login) {
+      try { r = await site("POST", `/orgs/${slug}/members`, { login, role, email: email || undefined }); } catch { return; }
+      toast(`Added ${login}: they're in once they sign in with GitHub.${mailNote(r.mail)}`);
+    } else {
+      try { r = await site("POST", `/orgs/${slug}/invites`, { email, role }); } catch { return; }
+      if (!r.mail.sent) await navigator.clipboard?.writeText(r.url).catch(() => {});
+      toast(r.mail.sent ? `Invite emailed to ${email}` : `Invite made, but not emailed: ${r.mail.reason}. Link copied.`);
+    }
     again();
   };
   const invite = (role) => async () => {
@@ -2011,15 +2037,20 @@ async function showInvite(code) {
   const i = await fetch(`/api/invites/${encodeURIComponent(code)}`).then((r) => r.json()).catch(() => ({ error: "couldn't read the invite" }));
   const drop = () => { const q = new URLSearchParams(location.search); q.delete("invite"); history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`); };
   if (i.error) { drop(); return openDetail(`<h3>Invite</h3><p>${esc(i.error)}</p>`); }
+  const who = i.by ? `${esc(i.by)} invited you` : "You're invited";
   openDetail(`
     <h3>Join ${esc(i.name)}</h3>
-    <p>You're invited to the organization <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}. You'll be a member of every project it owns${i.role === "owner" ? ", and an owner of each" : ""}.</p>
+    ${i.project
+      ? `<p>${who} to the project <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}.</p>`
+      : `<p>${who} to the organization <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}. You'll be a member of every project it owns${i.role === "owner" ? ", and an owner of each" : ""}.</p>`}
+    ${i.email ? `<p class="meta">This invite is for one person: whoever joins with it uses it up.</p>` : ""}
     <div class="row">${user ? `<button id="inv-join">Join as ${esc(user.login)}</button>` : auth.github ? `<a class="button" href="${githubUrl()}">Sign in with GitHub to join</a>` : `<p class="meta">GitHub sign-in isn't set up on this server.</p>`}</div>`);
   if ($("#inv-join")) $("#inv-join").onclick = async () => {
     let r;
     try { r = await site("POST", `/invites/${encodeURIComponent(code)}/accept`, {}); } catch { return; }
     drop();
     toast(r.joined ? `You're in ${r.name}` : `You were already in ${r.name}`);
+    if (r.project) { location.href = `/?project=${encodeURIComponent(r.project)}`; return; }
     if (project) signIn(); // they may now be a member of the project on screen
     location.hash = `org/${r.org}`;
   };
@@ -2096,6 +2127,7 @@ async function showSettings(tab) {
   let mail = null, account = null, hooks = [], cs = null, ev = null;
   try { [s, people, si, mail, account, hooks] = await Promise.all([act("GET", "/settings/keys"), act("GET", "/members"), act("GET", "/standins").catch(() => ({ scopes: {}, standins: [] })), me?.id && me.id !== "admin" && !me.standin ? act("GET", "/me/email").catch(() => null) : null, user ? site("GET", "/account").catch(() => null) : null, isOwner() ? api("/hooks").then((h) => (Array.isArray(h) ? h : [])).catch(() => []) : [], isOwner() ? act("GET", "/check-secrets").catch(() => null) : null, act("GET", "/evals").catch(() => null)]).then((r) => { ev = r.pop(); cs = r.pop(); return r; }); } catch { return; }
   const mir = await act("GET", "/settings/mirror").catch(() => null);
+  const emailInvites = isOwner() && user ? await site("GET", `/projects/${project}/invites`).catch(() => []) : [];
   const org = state?.project?.org ?? null;
   const moveTo = (account?.orgs ?? []).filter((o) => o.role === "owner" && o.slug !== org);
   const vis = state?.project?.visibility ?? "public";
@@ -2182,7 +2214,9 @@ async function showSettings(tab) {
     <h2 data-sec="people">People</h2>
     <p class="meta">People sign in with GitHub. Members can answer agents, review, steer and manage keys; owners can also add people and create agent keys.</p>
     ${people.map((p) => `<div class="qrow"><span class="grow">${esc(p.login)}</span><span class="role">${p.owner ? "owner" : "member"}</span><span class="meta">${p.lastSeen ? `seen ${ago(p.lastSeen)}` : "hasn't signed in yet"}</span>${isOwner() && p.id !== me.id ? `<button class="ghost mini" data-member-remove="${p.id}">Remove</button>` : ""}</div>`).join("")}
-    ${isOwner() ? `<div class="row"><input id="mem-login" placeholder="GitHub login, e.g. octocat"><label class="check"><input id="mem-owner" type="checkbox"> Owner</label><button class="ghost" id="mem-add">Add</button></div>` : ""}
+    ${isOwner() ? `<div class="row"><input id="mem-login" placeholder="GitHub login, e.g. octocat"><input id="mem-email" type="email" autocomplete="off" placeholder="Email (optional)"><label class="check"><input id="mem-owner" type="checkbox"> Owner</label><button class="ghost" id="mem-add">Add</button></div>
+    ${user ? `<p class="meta">With a login they're in as soon as they sign in, and an email tells them. With only an email, they get a link for them alone; whoever signs in with GitHub through it joins.</p>` : ""}
+    ${emailInvitesHtml(emailInvites)}` : ""}
     <h2 data-sec="organization">Organization</h2>
     <p class="meta">${org ? `${esc(project)} belongs to <a href="#org/${esc(org)}">${esc(org)}</a>: everyone in it is a member here, its owners own it, and it runs on ${esc(org)}'s plan.` : `${esc(project)} isn't in an organization: its people are the ones above${account ? `, and it runs on its creator's plan. Yours is on <a href="#account">your account page</a>` : ""}.`}</p>
     ${isOwner() && user && (moveTo.length || org) ? `<div class="row"><select id="org-move">${org ? `<option value="">Make it mine, outside ${esc(org)}</option>` : ""}${moveTo.map((o) => `<option value="${esc(o.slug)}">Move it into ${esc(o.name)}</option>`).join("")}</select><button class="ghost" id="org-move-go">Move</button></div>` : ""}
@@ -2406,10 +2440,28 @@ async function showSettings(tab) {
     showSettings();
   };
   if ($("#mem-add")) $("#mem-add").onclick = async () => {
-    const login = $("#mem-login").value.trim();
-    if (!login) return;
-    try { await act("POST", "/members", { login, owner: $("#mem-owner").checked }); } catch { return; }
-    toast(`Added ${login}. They sign in with GitHub.`);
+    const { login, email } = personFields("#mem-login", "#mem-email");
+    const owner = $("#mem-owner").checked;
+    if (!login && !email) return;
+    if (login) {
+      // The members list comes back as it always has; what happened to the email rides in a header.
+      const res = await fetch(`/api/projects/${project}/members`, { method: "POST", headers: { ...(store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {}), "content-type": "application/json" }, body: JSON.stringify({ login, owner, email: email || undefined }) });
+      if (!res.ok) return toast((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`);
+      const mail = res.headers.get("x-loom-mail");
+      toast(`Added ${login}. They sign in with GitHub.${mailNote(mail ? JSON.parse(decodeURIComponent(mail)) : null)}`);
+    } else {
+      if (!user) return toast("Sign in with GitHub to invite by email");
+      let r;
+      try { r = await site("POST", `/projects/${project}/invites`, { email, owner }); } catch { return; }
+      if (!r.mail.sent) await navigator.clipboard?.writeText(r.url).catch(() => {});
+      toast(r.mail.sent ? `Invite emailed to ${email}` : `Invite made, but not emailed: ${r.mail.reason}. Link copied.`);
+    }
+    showSettings();
+  };
+  wireCopy($("#detail-body"));
+  for (const b of $("#detail-body").querySelectorAll("[data-email-revoke]")) b.onclick = async () => {
+    try { await site("DELETE", `/projects/${project}/invites/${b.dataset.emailRevoke}`); } catch { return; }
+    toast("Invite withdrawn");
     showSettings();
   };
   for (const b of $("#detail-body").querySelectorAll("[data-member-remove]")) b.onclick = async () => {

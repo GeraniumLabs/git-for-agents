@@ -1042,7 +1042,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         return json({ count: p ? this.ownedBy(p.org ? `org:${p.org}` : String(p.owner ?? "")).filter((x) => x.private).length : 0 });
       }
       // Organizations, their people and invites, and people's own settings (src/orgs.ts).
-      if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person"].includes(b)) {
+      if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person", "email-invites", "invite-mail", "mail-optout"].includes(b)) {
         try { return json(orgRegistry(this.sql, m, b, url, body)); } catch (e) { if (e instanceof OrgError) throw new HttpError(e.status, e.message); throw e; }
       }
       // Plans (src/billing.ts), set from Stripe's webhooks: a person's under their login, an org's as org:<slug>.
@@ -1124,6 +1124,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     // From the Worker when the project's org or its people change; never routed from outside.
     if (a === "org-sync" && m === "POST" && url.hostname === "do") return json(await this.syncOrg(body));
+    // From the Worker when someone takes an emailed invite to this project; never routed from outside.
+    if (a === "invite-join" && m === "POST" && url.hostname === "do") return json(await this.joinByInvite(body));
     // Deleted (or never made): nothing here answers.
     if (!this.meta("project")) throw new HttpError(404, "no such project");
     // From the Worker for the site's admin page; never routed from outside.
@@ -1305,7 +1307,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "members") {
       ownerOnly("change who's in the project");
-      if (m === "POST") return json(await this.addMember(actor, body.login, !!body.owner));
+      if (m === "POST") {
+        // The Worker emails people who are new here (src/invites.ts); this header says who was.
+        const before = this.members().length;
+        const res = json(await this.addMember(actor, body.login, !!body.owner));
+        if (this.members().length > before) res.headers.set("x-loom-added", "1");
+        return res;
+      }
       if (m === "DELETE" && b) return json(this.removeMember(actor, b));
     }
     if (a === "settings" && b === "keys") {
@@ -1683,6 +1691,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (row) this.sql.exec("UPDATE agents SET owner = ? WHERE id = ?", owner ? 1 : 0, row.id);
     else await this.addPerson(l, identity, owner, actor.id);
     return this.members();
+  }
+
+  /** Someone took an emailed invite: a member (or owner) now, under their GitHub login. An invite never demotes. */
+  private async joinByInvite(body: { login: string; owner?: boolean; by?: string }) {
+    const login = String(body.login ?? "");
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/i.test(login)) throw new HttpError(400, "sign in with GitHub first");
+    if (!this.meta("project")) throw new HttpError(404, "this project is gone");
+    const identity = `github:${login.toLowerCase()}`;
+    const row = this.sql.exec("SELECT id, owner FROM agents WHERE identity = ?", identity).toArray()[0];
+    if (row) { if (body.owner && !row.owner) this.sql.exec("UPDATE agents SET owner = 1 WHERE id = ?", row.id); }
+    else await this.addPerson(login, identity, !!body.owner, null);
+    return { joined: !row, members: this.members() };
   }
 
   private removeMember(actor: Agent, id: string) {

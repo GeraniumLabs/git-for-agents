@@ -27,7 +27,15 @@ export const ORG_TABLES = `
   CREATE TABLE IF NOT EXISTS org_members (org TEXT, login TEXT, role TEXT, added_by TEXT, added_at INTEGER, PRIMARY KEY (org, login));
   CREATE TABLE IF NOT EXISTS org_invites (code TEXT PRIMARY KEY, org TEXT, role TEXT, created_by TEXT, created_at INTEGER, expires_at INTEGER, uses INTEGER DEFAULT 0, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS people (login TEXT PRIMARY KEY, email TEXT, updated_at INTEGER);
+  CREATE TABLE IF NOT EXISTS email_invites (code TEXT PRIMARY KEY, org TEXT, project TEXT, role TEXT, email TEXT, created_by TEXT, created_at INTEGER, expires_at INTEGER, used_by TEXT, used_at INTEGER, revoked_at INTEGER);
+  CREATE TABLE IF NOT EXISTS mail_optout (email TEXT PRIMARY KEY, at INTEGER);
+  CREATE TABLE IF NOT EXISTS invite_mail (at INTEGER, by TEXT, email TEXT);
 `;
+
+/** How many invite emails go out a day (UTC): per inviter, to one address from anyone, and from the whole server. */
+export const INVITE_MAIL_LIMITS = { perInviter: 25, perAddress: 3, perServer: 300 };
+export const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+const normEmail = (e: unknown) => String(e ?? "").trim().toLowerCase();
 
 const randomCode = () => [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -78,12 +86,13 @@ export function orgRegistry(sql: SqlStorage, method: string, what: string, url: 
       return {
         slug: o.slug, name: o.name, created_by: o.created_by, created_at: o.created_at, role, ...people(),
         invites: role === "owner" ? sql.exec("SELECT code, role, created_by, created_at, expires_at, uses FROM org_invites WHERE org = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC", slug, Date.now()).toArray() : [],
+        emailInvites: role === "owner" ? pendingEmailInvites(sql, "org", slug) : [],
       };
     }
     if (method === "DELETE") {
       mustOwn();
       if (people().projects.length) throw new HttpError(409, `${slug} still owns projects: move or delete them first`);
-      for (const t of ["org_members", "org_invites"]) sql.exec(`DELETE FROM ${t} WHERE org = ?`, slug);
+      for (const t of ["org_members", "org_invites", "email_invites"]) sql.exec(`DELETE FROM ${t} WHERE org = ?`, slug);
       sql.exec("DELETE FROM orgs WHERE slug = ?", slug);
       sql.exec("DELETE FROM plans WHERE login = ?", orgAccount(slug));
       return { deleted: slug };
@@ -96,16 +105,18 @@ export function orgRegistry(sql: SqlStorage, method: string, what: string, url: 
     }
   }
 
+  const o_name = () => org().name as string;
   if (what === "members") {
     org();
     if (!LOGIN.test(login)) throw new HttpError(400, "give a GitHub login, e.g. octocat");
     if (method === "POST") {
       mustOwn();
       const role: OrgRole = body.role === "owner" ? "owner" : "member";
-      if (roleOf(login) === "owner" && role !== "owner" && owners() <= 1) throw new HttpError(409, "an organization needs at least one owner");
+      const was = roleOf(login);
+      if (was === "owner" && role !== "owner" && owners() <= 1) throw new HttpError(409, "an organization needs at least one owner");
       sql.exec(`INSERT INTO org_members (org, login, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(org, login) DO UPDATE SET role = excluded.role`, slug, login, role, by, Date.now());
-      return people();
+      return { ...people(), added: !was, name: o_name(), email: personEmail(sql, login) };
     }
     if (method === "DELETE") {
       // Owners remove anyone; anyone can leave.
@@ -136,6 +147,8 @@ export function orgRegistry(sql: SqlStorage, method: string, what: string, url: 
   // An invite link: what it's for, and taking it.
   if (what === "invite") {
     const code = String(body.code ?? url.searchParams.get("code") ?? "");
+    const byMail = takeEmailInvite(sql, method, code, login);
+    if (byMail) return byMail;
     const inv = sql.exec("SELECT i.code, i.org, i.role, i.expires_at, i.revoked_at, o.name FROM org_invites i JOIN orgs o ON o.slug = i.org WHERE i.code = ?", code).toArray()[0];
     if (!inv || inv.revoked_at || (inv.expires_at as number) < Date.now()) throw new HttpError(404, "this invite link has expired or was withdrawn; ask for a new one");
     if (method === "GET") return { org: inv.org, name: inv.name, role: inv.role };
@@ -172,6 +185,55 @@ export function orgRegistry(sql: SqlStorage, method: string, what: string, url: 
     return { name, from: p.org ?? null, org: to, jurisdiction: p.jurisdiction ?? null };
   }
 
+  // Invites sent by email: one link for one person, to an org (its owners make them here) or a
+  // project (the Worker checks that whoever asks owns it, and says so with by_project_owner).
+  if (what === "email-invites") {
+    const project = String(body.project ?? url.searchParams.get("project") ?? "");
+    if (!project) org();
+    const where = project ? { kind: "project" as const, key: project } : { kind: "org" as const, key: slug };
+    if (where.kind === "org") mustOwn();
+    else if (!body.by_project_owner && url.searchParams.get("by_project_owner") !== "1") throw new HttpError(403, `only owners of ${project} can invite people`);
+    if (method === "GET") return pendingEmailInvites(sql, where.kind, where.key);
+    if (method === "POST") {
+      const email = normEmail(body.email);
+      if (email.length > 254 || !EMAIL.test(email)) throw new HttpError(400, "give an email address, e.g. you@example.com");
+      const role: OrgRole = body.role === "owner" ? "owner" : "member";
+      // Inviting the same address again replaces its waiting invite, so only the newest link works.
+      sql.exec(`UPDATE email_invites SET revoked_at = ? WHERE email = ? AND ${where.kind} = ? AND used_at IS NULL AND revoked_at IS NULL`, Date.now(), email, where.key);
+      const code = randomCode();
+      const now = Date.now();
+      sql.exec(`INSERT INTO email_invites (code, ${where.kind}, role, email, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, code, where.key, role, email, by, now, now + INVITE_DAYS * 86_400_000);
+      return { code, role, email, expires_at: now + INVITE_DAYS * 86_400_000, name: where.kind === "org" ? o_name() : project };
+    }
+    if (method === "DELETE") {
+      sql.exec(`UPDATE email_invites SET revoked_at = ? WHERE code = ? AND ${where.kind} = ? AND used_at IS NULL`, Date.now(), String(body.code ?? url.searchParams.get("code") ?? ""), where.key);
+      return { ok: true };
+    }
+  }
+
+  // Before an invite email goes: not to anyone who opted out, and within the day's limits. A yes counts as sent.
+  if (what === "invite-mail" && method === "POST") {
+    const email = normEmail(body.email);
+    if (!EMAIL.test(email)) return { ok: false, reason: "that isn't an email address" };
+    if (sql.exec("SELECT 1 FROM mail_optout WHERE email = ?", email).toArray().length) return { ok: false, optedOut: true, reason: "that address asked Mergery not to send it invites" };
+    const day = Date.now() - 86_400_000;
+    sql.exec("DELETE FROM invite_mail WHERE at < ?", day);
+    const n = (q: string, ...a: unknown[]) => sql.exec(`SELECT COUNT(*) AS n FROM invite_mail WHERE at >= ? ${q}`, day, ...a).one().n as number;
+    const L = INVITE_MAIL_LIMITS;
+    if (n("") >= L.perServer) return { ok: false, reason: "Mergery has sent all the invite emails it can today; copy the link and send it yourself" };
+    if (n("AND by = ?", by) >= L.perInviter) return { ok: false, reason: `you've sent ${L.perInviter} invite emails today, the most a day; copy the link and send it yourself` };
+    if (n("AND email = ?", email) >= L.perAddress) return { ok: false, reason: "that address has had enough invites today; try again tomorrow" };
+    sql.exec("INSERT INTO invite_mail (at, by, email) VALUES (?, ?, ?)", Date.now(), by, email);
+    return { ok: true };
+  }
+  if (what === "mail-optout" && method === "POST") {
+    const email = normEmail(body.email);
+    if (!EMAIL.test(email)) throw new HttpError(400, "that isn't an email address");
+    if (body.undo) sql.exec("DELETE FROM mail_optout WHERE email = ?", email);
+    else sql.exec("INSERT INTO mail_optout (email, at) VALUES (?, ?) ON CONFLICT(email) DO NOTHING", email, Date.now());
+    return { email, optedOut: !body.undo };
+  }
+
   // A person's own settings: for now, where Mergery emails them.
   if (what === "person") {
     if (method === "GET") return { login, email: (sql.exec("SELECT email FROM people WHERE login = ?", login).toArray()[0]?.email as string) ?? null };
@@ -182,4 +244,39 @@ export function orgRegistry(sql: SqlStorage, method: string, what: string, url: 
   }
 
   throw new HttpError(404, "not found");
+}
+
+/** The address a person saved on their Mergery account, if any. */
+function personEmail(sql: SqlStorage, login: string): string | null {
+  return (sql.exec("SELECT email FROM people WHERE login = ?", login).toArray()[0]?.email as string) ?? null;
+}
+
+function pendingEmailInvites(sql: SqlStorage, kind: "org" | "project", key: string) {
+  return sql.exec(`SELECT code, role, email, created_by, created_at, expires_at FROM email_invites WHERE ${kind} = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC`, key, Date.now()).toArray();
+}
+
+/**
+ * An emailed invite, if the code is one: what it's for (GET), or taking it (POST).
+ * Each is for one person: whoever signs in with it first uses it up.
+ */
+function takeEmailInvite(sql: SqlStorage, method: string, code: string, login: string) {
+  const inv = sql.exec("SELECT e.*, o.name AS org_name FROM email_invites e LEFT JOIN orgs o ON o.slug = e.org WHERE e.code = ?", code).toArray()[0];
+  if (!inv) return null;
+  if (inv.revoked_at || (inv.expires_at as number) < Date.now() || (inv.org && !inv.org_name)) throw new HttpError(404, "this invite has expired or was withdrawn; ask for a new one");
+  if (inv.used_by && inv.used_by !== login) throw new HttpError(410, "this invite was already used; ask whoever sent it for a new one");
+  const what = inv.org ? { org: inv.org as string, name: inv.org_name as string } : { project: inv.project as string, name: inv.project as string };
+  if (method === "GET") return { ...what, role: inv.role, by: inv.created_by, email: true };
+  if (method !== "POST") return null;
+  if (!LOGIN.test(login)) throw new HttpError(400, "sign in with GitHub first");
+  sql.exec("UPDATE email_invites SET used_by = ?, used_at = COALESCE(used_at, ?) WHERE code = ?", login, Date.now(), code);
+  if (!inv.org) return { ...what, role: inv.role, by: inv.created_by };
+  const was = sql.exec("SELECT role FROM org_members WHERE org = ? AND login = ?", inv.org, login).toArray()[0]?.role;
+  const role = was === "owner" ? "owner" : inv.role;
+  sql.exec(`INSERT INTO org_members (org, login, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(org, login) DO UPDATE SET role = excluded.role`, inv.org, login, role, inv.created_by, Date.now());
+  return {
+    ...what, role, joined: !was,
+    members: sql.exec("SELECT login, role FROM org_members WHERE org = ? ORDER BY role DESC, login", inv.org).toArray(),
+    projects: sql.exec("SELECT name, jurisdiction FROM projects WHERE org = ? ORDER BY name", inv.org).toArray(),
+  };
 }
