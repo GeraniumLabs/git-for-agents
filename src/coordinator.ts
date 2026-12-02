@@ -3240,7 +3240,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (typeof v === "object") {
       const { url, key } = v as { url?: string; key?: string };
       const at = parseSpaceUrl(url ?? "");
-      if (!at) throw new HttpError(400, "the space URL looks like https://<your Trust>/api/spaces/<id>; Trust's /new page gives you one");
+      if (!at) throw new HttpError(400, "the space URL looks like https://<your Trust>/api/spaces/<id> (or /v1/spaces/<id>); Trust's /new page gives you one");
       if (!at.base.startsWith("https://") && !this.env.LOOM_DEV_LOGIN) throw new HttpError(400, "the space URL must use https");
       if (!key?.trim()) throw new HttpError(400, "paste the space's admin key too");
       if (!sealer(this.env)) throw new HttpError(400, "set LOOM_SECRET_KEY on the Worker first, so the key can be kept encrypted");
