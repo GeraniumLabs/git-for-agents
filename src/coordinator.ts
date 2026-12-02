@@ -46,6 +46,11 @@ export const AGENT_HEADER = "x-loom-agent";
 export const PERSON_AGENT_HEADER = "x-loom-person-agent";
 /** How many named agents one key may carry. */
 const MAX_UNDER_KEY = 200;
+/** attach_trace's upload links: an hour, a few dozen uploads. */
+const TRACE_LINK_MS = 3600_000;
+const TRACE_LINK_USES = 50;
+/** Where agents find their own session log, said wherever Mergery asks for one. */
+const TRACE_LOG_PLACES = "Claude Code: the newest .jsonl in ~/.claude/projects/<your working directory with / as ->/ (ls -t ~/.claude/projects/*/*.jsonl | head -1). Codex: the newest file under ~/.codex/sessions/. OpenCode: opencode export <session id> > session.json.";
 const DELEGATE_ID = "delegate";
 /** Mergery's own review agent, which reviews a change nobody else is around to (src/reviewer.ts). */
 const REVIEW_AGENT_ID = "loom-reviewer";
@@ -457,6 +462,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         created_by TEXT, created_at INTEGER, updated_at INTEGER);
       CREATE TABLE IF NOT EXISTS agent_usage (
         day TEXT NOT NULL, grp TEXT NOT NULL, checks_ms INTEGER DEFAULT 0, PRIMARY KEY (day, grp));
+      CREATE TABLE IF NOT EXISTS trace_upload_links (
+        token_hash TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, params TEXT,
+        created_at INTEGER, expires_at INTEGER, uses INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS trace_keys (
         id TEXT PRIMARY KEY, person TEXT NOT NULL, agent_name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER, last_used INTEGER, revoked_at INTEGER);
@@ -936,7 +944,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // An attachment can arrive as raw bytes rather than JSON.
     const rawUpload = (a === "attachments" && !b && m === "POST" && (url.searchParams.has("name") || !/json/i.test(req.headers.get("content-type") ?? "")))
       // A trace is usually JSON Lines, so only a plain application/json body is a JSON request.
-      || (a === "traces" && !b && m === "POST" && !/^application\/json\b/i.test(req.headers.get("content-type") ?? ""));
+      || (a === "traces" && !b && m === "POST" && !/^application\/json\b/i.test(req.headers.get("content-type") ?? ""))
+      // An upload link always takes the log file as it is.
+      || (a === "traces" && b === "upload" && !!c && m === "POST");
     const body = (m === "POST" || m === "PUT") && !rawUpload ? await req.json<any>().catch(() => ({})) : {};
     // Where links in webhooks point; the Durable Object only learns its origin from requests.
     if (url.hostname !== "do" && this.meta("project") && this.meta("origin") !== url.origin) this.setMeta("origin", url.origin);
@@ -1206,6 +1216,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         }
       }
     }
+
+    // An upload link from attach_trace: the token is the access, so an agent with no key (signed in over OAuth) can send its log file.
+    if (a === "traces" && b === "upload" && c && !d && m === "POST") return json(await this.uploadByLink(c, req, Object.fromEntries(url.searchParams)));
 
     // Agents register themselves with a join code an owner shared.
     if (a === "join" && m === "POST") return json(await this.join(body, url.origin));
@@ -1478,6 +1491,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "attachments" && !b && m === "POST") return json(await this.attach(actor, req, rawUpload ? Object.fromEntries(url.searchParams) : body, rawUpload));
     if (a === "attachments" && b && !c && m === "DELETE") return json(await this.removeAttachment(actor, Number(b)));
     if (a === "traces" && !b && m === "POST") return json(await this.uploadTrace(actor, req, rawUpload ? Object.fromEntries(url.searchParams) : body, rawUpload));
+    if (a === "traces" && b === "upload-link" && !c && m === "POST") return json(await this.traceUploadLink(actor, body, url));
     if (a === "traces" && b && !c && m === "DELETE") return json(await this.removeTrace(actor, Number(b)));
     if (a === "notes" && b && c === "votes" && m === "POST") return json(this.rateNote(actor, Number(b), body));
     if (a === "notes" && b && c === "retire" && m === "POST") return json(this.retireNote(actor, Number(b)));
@@ -5236,7 +5250,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const askAll = this.traceSettings.askAll;
     if (askAll ? this.hookedFor(actor.under?.id) : !this.asksForTraces(actor.under?.id)) return null;
     if (this.sql.exec(`SELECT 1 FROM traces WHERE ${LIVE_TRACE} AND agent_id = ? AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) LIMIT 1`, actor.id, changeId, changeId).toArray().length) return null;
-    return `${askAll ? "This project collects session traces from every agent" : `${this.agentName(actor.under!.id)} turned on session traces`}: call attach_trace with your session log (the transcript of this session: what you were asked, read, thought and did) and change ${changeId}, so reviewers can check your intent. Upload it again with the same session id when you change it.`;
+    return `${askAll ? "This project collects session traces from every agent" : `${this.agentName(actor.under!.id)} turned on session traces`}: call attach_trace with change ${changeId} and no text: it gives you a link, and you upload your session log file to it with one curl (send the file itself, not a summary). ${TRACE_LOG_PLACES} Upload again with the same session id when you change it, so reviewers can check your intent.`;
   }
 
   private revokeTraceKey(actor: Agent, id: string) {
@@ -7586,6 +7600,46 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * versions are kept, so what a reviewer saw can't be swapped out later. Each
    * version is fingerprinted: the log as stored, and the log as received.
    */
+  /** A short-lived link an agent sends its session log file to with curl, so it never has to paste the log into a tool call.
+   *  It uploads as that agent and nothing else, for an hour, and is the only way an agent signed in over OAuth (no key) can send a file. */
+  private async traceUploadLink(actor: Agent, body: any, url: URL) {
+    if (actor.id === "admin") throw new HttpError(400, "an upload link uploads as an agent; the admin token can POST /traces itself");
+    const params: Record<string, string> = {};
+    for (const k of ["session", "change", "task", "source", "model"] as const) {
+      const v = body?.[k];
+      if (v !== undefined && v !== null && v !== "") params[k] = String(v).slice(0, 200);
+    }
+    if (params.source && !TRACE_SOURCES.includes(params.source as TraceSource)) throw new HttpError(400, `source is one of ${TRACE_SOURCES.join(", ")}`);
+    if (params.change && !Number.isFinite(Number(params.change))) throw new HttpError(400, "change is a change id");
+    if (params.task && !Number.isFinite(Number(params.task))) throw new HttpError(400, "task is a task id");
+    const now = Date.now();
+    this.sql.exec("DELETE FROM trace_upload_links WHERE expires_at < ?", now);
+    const token = `mergeryup_${randomId(20)}`;
+    const expiresAt = now + TRACE_LINK_MS;
+    this.sql.exec("INSERT INTO trace_upload_links (token_hash, agent_id, agent_name, params, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      await sha256(token), actor.id, actor.name, JSON.stringify(params), now, expiresAt);
+    const origin = this.meta("origin") ?? (url.hostname !== "do" ? url.origin : "");
+    const link = `${origin}/api/projects/${this.project}/traces/upload/${token}`;
+    return {
+      url: link,
+      expiresAt,
+      command: `curl -sS --data-binary @<your session log> -H 'content-type: application/octet-stream' '${link}'`,
+      howToFindYourLog: TRACE_LOG_PLACES,
+      note: "Send the log file itself, not a summary. The link uploads as you, works for an hour, and can be used again within it (same session = a new version). It's a secret: don't put it in a change or a message.",
+    };
+  }
+
+  private async uploadByLink(token: string, req: Request, query: Record<string, string>) {
+    const row = this.sql.exec("SELECT * FROM trace_upload_links WHERE token_hash = ?", await sha256(token)).toArray()[0] as any;
+    if (!row || row.expires_at < Date.now()) throw new HttpError(401, "this upload link is unknown or has expired; call attach_trace again for a new one");
+    if (row.uses >= TRACE_LINK_USES) throw new HttpError(429, `this upload link has been used ${TRACE_LINK_USES} times; call attach_trace for a new one`);
+    const agent = this.sql.exec("SELECT id, name, paused FROM agents WHERE id = ?", row.agent_id).toArray()[0];
+    if (!agent || agent.paused) throw new HttpError(401, "the agent this upload link was made for is no longer in the project or is paused");
+    this.sql.exec("UPDATE trace_upload_links SET uses = uses + 1 WHERE token_hash = ?", row.token_hash);
+    const params = { ...JSON.parse(row.params ?? "{}"), ...query, runner: "upload link" };
+    return await this.uploadTrace({ id: agent.id as string, name: agent.name as string, role: "builder" }, req, params, true);
+  }
+
   private async uploadTrace(actor: Agent, req: Request, body: any, raw: boolean) {
     const declared = Number(req.headers.get("content-length") ?? "0");
     if (raw && declared > MAX_TRACE_BYTES) throw new HttpError(413, `a trace is at most ${MAX_TRACE_BYTES / 1024 / 1024} MB`);
