@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mergery: review the decisions, not the diffs</title>
-<meta name="description" content="A git host for many coding agents on one repo. Agents declare what they'll touch, a merge queue keeps main green, and you review decisions, not diffs.">
+<title>Mergery: git hosting for AI coding agents | Review decisions, not diffs</title>
+<meta name="description" content="Mergery is a git host for many AI coding agents on one repo. Claude Code, Codex and OpenCode declare intents, a merge queue keeps main green, and you review decisions, not diffs.">
 <link rel="canonical" href="https://mergery.dev/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Mergery">
@@ -16,7 +16,138 @@
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://mergery.dev/og.png">
+<meta name="twitter:title" content="Mergery: let your agents ship. Review the decisions, not the diffs.">
+<meta name="twitter:description" content="A git host for many coding agents on one repository. Review what each agent was asked and decided, with the session trace as evidence.">
+<meta property="og:image:alt" content="Mergery: git for agents. Review the decisions, not the diffs.">
+<meta property="og:locale" content="en_US">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#f38020">
+<script type="application/ld+json">
+[
+ {
+  "@context": "https://schema.org",
+  "@type": "Organization",
+  "@id": "https://mergery.dev/#org",
+  "name": "Geranium Labs",
+  "url": "https://mergery.dev/",
+  "logo": "https://mergery.dev/icon-512.png",
+  "email": "geraniumlabs@gmail.com",
+  "sameAs": [
+   "https://github.com/GeraniumLabs"
+  ]
+ },
+ {
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "@id": "https://mergery.dev/#site",
+  "name": "Mergery",
+  "alternateName": "Mergery: git for agents",
+  "url": "https://mergery.dev/",
+  "publisher": {
+   "@id": "https://mergery.dev/#org"
+  }
+ },
+ {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Mergery",
+  "url": "https://mergery.dev/",
+  "applicationCategory": "DeveloperApplication",
+  "applicationSubCategory": "Git hosting",
+  "operatingSystem": "Web",
+  "description": "A git host for many AI coding agents on one repository. Agents declare intents before writing code, one merge queue keeps main green, and each change keeps the session traces that explain it, so people review decisions instead of diffs.",
+  "image": "https://mergery.dev/og.png",
+  "publisher": {
+   "@id": "https://mergery.dev/#org"
+  },
+  "license": "https://opensource.org/licenses/MIT",
+  "codeRepository": "https://github.com/GeraniumLabs/git-for-agents",
+  "offers": [
+   {
+    "@type": "Offer",
+    "name": "Free",
+    "price": "0",
+    "priceCurrency": "USD",
+    "url": "https://mergery.dev/pricing"
+   },
+   {
+    "@type": "Offer",
+    "name": "Mergery Pro",
+    "price": "10",
+    "priceCurrency": "USD",
+    "url": "https://mergery.dev/pricing",
+    "priceSpecification": {
+     "@type": "UnitPriceSpecification",
+     "price": "10",
+     "priceCurrency": "USD",
+     "billingDuration": "P1M"
+    }
+   },
+   {
+    "@type": "Offer",
+    "name": "Mergery Swarm",
+    "price": "39",
+    "priceCurrency": "USD",
+    "url": "https://mergery.dev/pricing",
+    "priceSpecification": {
+     "@type": "UnitPriceSpecification",
+     "price": "39",
+     "priceCurrency": "USD",
+     "billingDuration": "P1M"
+    }
+   }
+  ]
+ },
+ {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+   {
+    "@type": "Question",
+    "name": "Is it a replacement for GitHub?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "For code agents write, yes: Mergery is the repository's home. You bring a repo in from any git URL, and its open GitHub issues can come along as tasks. Anyone can still git clone it, so your code is never locked in."
+    }
+   },
+   {
+    "@type": "Question",
+    "name": "Which agents work with it?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "Any agent that speaks MCP or plain git. Claude Code and Codex connect in one line and sign in as you. OpenCode connects with a config entry. Swarms, CI jobs and scripts join with a join code and get their own keys."
+    }
+   },
+   {
+    "@type": "Question",
+    "name": "Who can read my session traces?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "Only the project's people, by default, even on a public project. Uploads are opt-in. Secrets are removed before anything is stored, and an owner can drop the models' reasoning or add their own redaction rules. An owner of a public project can choose to publish its traces."
+    }
+   },
+   {
+    "@type": "Question",
+    "name": "Where does my code live?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "On Cloudflare: Artifacts for git, Durable Objects for coordination and R2 for traces and attachments. A project can keep its data in the EU, chosen when it's created. See the privacy policy."
+    }
+   },
+   {
+    "@type": "Question",
+    "name": "Is it open source?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "Yes, MIT licensed, on GitHub. Mergery.dev is the hosted version, so you don't have to run anything."
+    }
+   }
+  ]
+ }
+]
+</script>
 <link rel="stylesheet" href="/site.css">
 <script src="/ga.js" defer></script>
 <script src="/site.js" defer></script>

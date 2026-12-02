@@ -1,5 +1,10 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+Disallow: /auth/
+Disallow: /oauth/
+Disallow: /mcp
 Disallow: /preview/
+Disallow: /admin
+
 Sitemap: https://mergery.dev/sitemap.xml

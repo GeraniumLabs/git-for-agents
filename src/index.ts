@@ -734,6 +734,8 @@ export default {
     if (path === "/" && (req.method === "GET" || req.method === "HEAD") && !url.search && !(await sessionUser(env, req))) {
       return env.ASSETS.fetch(new Request(new URL("/welcome", url), req));
     }
+    // Unknown API paths answer in JSON; everything else falls to the static files (and their 404 page).
+    if (path.startsWith("/api/")) return Response.json({ error: "not found" }, { status: 404 });
     return env.ASSETS.fetch(req);
   },
 
