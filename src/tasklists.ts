@@ -21,6 +21,11 @@ export function readIds(raw: unknown): number[] {
   return [...new Set(v.filter((x): x is number => Number.isInteger(x) && x > 0))];
 }
 
+/** The ids that are still in `live`, in order. A deleted task's id is dropped, never looked up. */
+export function keepIds(ids: number[], live: Set<number>): number[] {
+  return ids.filter((id) => live.has(id));
+}
+
 export class TaskListError extends Error {}
 
 const PRIORITY_WORDS = ["urgent", "high", "normal", "low"];
