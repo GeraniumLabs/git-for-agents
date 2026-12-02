@@ -84,10 +84,11 @@ max_batch_timeout = 1
 [ai]
 binding = "AI"
 
-# Email people when something needs them (Cloudflare Email Service). Needs a
-# domain onboarded to Email Service; uncomment and set LOOM_EMAIL_FROM on it.
-# [[send_email]]
-# name = "EMAIL"
+# Email people when something needs them, and send invites (Cloudflare Email
+# Service). mergery.dev is onboarded to Email Sending; LOOM_EMAIL_FROM below is
+# the sender. Self-hosting? Onboard your own domain and change that address.
+[[send_email]]
+name = "EMAIL"
 
 [vars]
 # The October demo projects (todo-swarm and others) still open by name, but
@@ -112,6 +113,9 @@ LOOM_CREATORS = "*"
 # Unified Billing credits (no Anthropic key); without credits it falls back to
 # Llama 4 Scout on Workers AI. Unset means Llama 4 Scout.
 LOOM_ASK_MODEL = "anthropic/claude-haiku-5.5"
+# Who invite and "needs you" emails come from: an address on a domain onboarded
+# to Cloudflare Email Sending (the [[send_email]] binding above). Empty sends no email.
+LOOM_EMAIL_FROM = "invites@mergery.dev"
 
 # Local development: no Artifacts binding. The Worker talks to the
 # Artifacts shim (shim/artifacts-shim.mjs), which serves real git over HTTP.
