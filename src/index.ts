@@ -9,7 +9,8 @@ import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
 import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
-import { ORG_SLUG, orgAccount, type OrgPeople, type OrgRole } from "./orgs";
+import { EMAIL, ORG_SLUG, orgAccount, type OrgPeople, type OrgRole } from "./orgs";
+import { optOutAddress, optOutPage, sendInvite, type InviteMail, type MailResult } from "./invites";
 import { HELP_LIMITS, HELP_WORKERS_AI_MODEL, askHelp, parseHelpInput, projectDigest, type HelpModel } from "./helpdesk";
 import { MERGERY_SKILL } from "./askskill";
 import { adminReport, pool, type ProjectUsage, type RegistryDump } from "./admin";
@@ -58,6 +59,28 @@ async function orgCall(env: Env, method: string, what: string, body: Record<stri
 
 function registry(env: Env) {
   return env.PROJECT.get(env.PROJECT.idFromName("__registry"));
+}
+
+/** Email an invite (src/invites.ts), within the registry's limits and opt-outs. */
+function mailInvite(env: Env, origin: string, to: string, m: InviteMail): Promise<MailResult> {
+  return sendInvite(env, (what, body) => orgCall(env, "POST", what, body), origin, to, m);
+}
+
+/** An address the inviter typed, if any: undefined when none, null when it isn't one. */
+function typedEmail(v: unknown): string | null | undefined {
+  const e = String(v ?? "").trim().toLowerCase();
+  if (!e) return undefined;
+  return e.length <= 254 && EMAIL.test(e) ? e : null;
+}
+
+/** The signed-in person, if they own the project; otherwise the response that says why not. */
+async function projectOwner(env: Env, req: Request, name: string): Promise<User | Response> {
+  const user = await sessionUser(env, req);
+  if (!user) return Response.json({ error: "sign in with GitHub first" }, { status: 401 });
+  if (!(await locate(env, name)).exists) return Response.json({ error: "no such project" }, { status: 404 });
+  const me = await (await coordinator(env, name)).fetch("https://do/me", { headers: { [USER_HEADER]: JSON.stringify(user) } }).then((r) => r.json<{ agent?: { owner?: boolean } }>()).catch(() => ({} as { agent?: { owner?: boolean } }));
+  if (!me.agent?.owner) return Response.json({ error: `only owners of ${name} can invite people` }, { status: 403 });
+  return user;
 }
 
 /**
@@ -472,6 +495,13 @@ export default {
 
     // A person's account, their orgs, and invites to join one.
     if (path === "/api/account" || path.startsWith("/api/account/") || path.startsWith("/api/orgs") || path.startsWith("/api/invites/")) {
+      // Opting an address out of invite emails: the link opens a page, and only its button opts out.
+      if (path === "/api/invites/unsubscribe") {
+        const token = req.method === "POST" ? String((await req.formData().catch(() => null))?.get("t") ?? url.searchParams.get("t") ?? "") : url.searchParams.get("t") ?? "";
+        const email = await optOutAddress(env, token);
+        if (req.method === "POST" && email) await orgCall(env, "POST", "mail-optout", { email });
+        return optOutPage(email, token, req.method === "POST");
+      }
       const user = await sessionUser(env, req);
       const body = req.method === "POST" || req.method === "PUT" || req.method === "DELETE" ? await req.json<any>().catch(() => ({})) : {};
       const inv = path.match(/^\/api\/invites\/([a-f0-9]{8,64})(\/accept)?$/);
@@ -482,7 +512,15 @@ export default {
       if (inv && inv[2] && req.method === "POST") {
         const res = await orgCall(env, "POST", "invite", { code: inv[1], login });
         if (!res.ok) return res;
-        const o = await res.json<OrgPeople & { name: string; role: OrgRole; joined: boolean }>();
+        const o = await res.json<OrgPeople & { name: string; role: OrgRole; joined: boolean; project?: string }>();
+        // An emailed invite to a project: the project adds them itself.
+        if (o.project) {
+          if (!(await locate(env, o.project)).exists) return Response.json({ error: "that project is gone" }, { status: 404 });
+          const r = await (await coordinator(env, o.project)).fetch("https://do/invite-join", { method: "POST", body: JSON.stringify({ login, owner: o.role === "owner" }) });
+          if (!r.ok) return r;
+          const j = await r.json<{ joined: boolean }>();
+          return Response.json({ project: o.project, name: o.name, role: o.role, joined: j.joined });
+        }
         await syncProjects(env, o.org, o.members, o.projects);
         return Response.json({ org: o.org, name: o.name, role: o.role, joined: o.joined });
       }
@@ -510,17 +548,36 @@ export default {
         return orgCall(env, req.method, "org", { slug, name: body.name, by: login });
       }
       if (sub === "invites") {
+        // An invite by email: a link for one person, emailed to them.
+        if (req.method === "POST" && body.email != null && String(body.email).trim()) {
+          const email = typedEmail(body.email);
+          if (!email) return Response.json({ error: "give an email address, e.g. you@example.com" }, { status: 400 });
+          const res = await orgCall(env, "POST", "email-invites", { slug, email, role: body.role, by: login });
+          if (!res.ok) return res;
+          const i = await res.json<{ code: string; role: OrgRole; email: string; expires_at: number; name: string }>();
+          const link = `${url.origin}/?invite=${i.code}`;
+          const mail = await mailInvite(env, url.origin, email, { by: user.login, kind: "org", name: i.name, role: i.role, link, added: false });
+          return Response.json({ code: i.code, role: i.role, email, expires_at: i.expires_at, url: link, mail });
+        }
+        // Withdrawing takes back a link or an emailed invite, whichever the code is.
+        if (req.method === "DELETE") await orgCall(env, "DELETE", "email-invites", { slug, code: item ?? body.code, by: login });
         const res = await orgCall(env, req.method, "invites", { slug, role: body.role, code: item ?? body.code, by: login });
         if (!res.ok || req.method !== "POST") return res;
         const i = await res.json<{ code: string; role: OrgRole; expires_at: number }>();
         return Response.json({ ...i, url: `${url.origin}/?invite=${i.code}` });
       }
       // Members: an owner adds or removes someone, or someone leaves. Every project of the org follows.
+      const typed = req.method === "DELETE" ? undefined : typedEmail(body.email);
+      if (typed === null) return Response.json({ error: "give an email address, e.g. you@example.com, or leave it empty" }, { status: 400 });
       const res = await orgCall(env, req.method === "DELETE" ? "DELETE" : "POST", "members", { slug, login: item ?? body.login, role: body.role, by: login });
       if (!res.ok) return res;
-      const o = await res.json<OrgPeople>();
+      const { added, email: saved, name: orgName, ...o } = await res.json<OrgPeople & { added?: boolean; email?: string | null; name?: string }>();
       await syncProjects(env, slug, o.members, o.projects);
-      return Response.json(o);
+      // Someone new hears about it, at the address the owner typed or the one they saved on their account (never shown here).
+      const to = added ? typed ?? saved ?? null : null;
+      const who = String(item ?? body.login ?? "").replace(/^@/, "");
+      const mail = to ? await mailInvite(env, url.origin, to, { by: user.login, kind: "org", name: orgName ?? slug, role: body.role === "owner" ? "owner" : "member", link: `${url.origin}/#org/${slug}`, added: true, login: who }) : undefined;
+      return Response.json(mail ? { ...o, mail: { sent: mail.sent, reason: mail.reason, to: typed && mail.sent ? typed : undefined } } : o);
     }
 
     // The sample project: recorded, served read-only, never stale (src/sample.ts).
@@ -544,6 +601,45 @@ export default {
       const plan = await accountPlan(env, to ? orgAccount(to) : user.login.toLowerCase());
       await (await coordinator(env, mv[1])).fetch("https://do/plan", { method: "POST", body: JSON.stringify({ plan }) });
       return Response.json({ name: mv[1], org: to, plan });
+    }
+
+    // Invites by email to a project: a link for one person, emailed to them. Owners make, list and withdraw them.
+    const pi = path.match(/^\/api\/projects\/([a-z0-9-]+)\/invites(?:\/([a-f0-9]{8,64}))?$/);
+    if (pi) {
+      const owner = await projectOwner(env, req, pi[1]);
+      if (owner instanceof Response) return owner;
+      const by = owner.login.toLowerCase();
+      if (req.method === "GET" && !pi[2]) return orgCall(env, "GET", "email-invites", {}, `project=${pi[1]}&by_project_owner=1`);
+      if (req.method === "DELETE" && pi[2]) return orgCall(env, "DELETE", "email-invites", { project: pi[1], code: pi[2], by, by_project_owner: 1 });
+      if (req.method !== "POST" || pi[2]) return Response.json({ error: "not found" }, { status: 404 });
+      const body = await req.json<any>().catch(() => ({}));
+      const email = typedEmail(body.email);
+      if (!email) return Response.json({ error: "give an email address, e.g. you@example.com" }, { status: 400 });
+      const res = await orgCall(env, "POST", "email-invites", { project: pi[1], email, role: body.owner || body.role === "owner" ? "owner" : "member", by, by_project_owner: true });
+      if (!res.ok) return res;
+      const i = await res.json<{ code: string; role: OrgRole; expires_at: number }>();
+      const link = `${url.origin}/?invite=${i.code}`;
+      const mail = await mailInvite(env, url.origin, email, { by: owner.login, kind: "project", name: pi[1], role: i.role, link, added: false });
+      return Response.json({ code: i.code, role: i.role, email, expires_at: i.expires_at, url: link, mail });
+    }
+
+    // Adding a person to a project by login: someone new hears about it by email, if there's an address for them.
+    const pm = req.method === "POST" && path.match(/^\/api\/projects\/([a-z0-9-]+)\/members$/);
+    if (pm && pm[1] !== SAMPLE_PROJECT) {
+      const body = await req.json<any>().catch(() => ({}));
+      const typed = typedEmail(body.email);
+      if (typed === null) return Response.json({ error: "give an email address, e.g. you@example.com, or leave it empty" }, { status: 400 });
+      const { email: _, ...rest } = body;
+      const res = await forward(env, new Request(req, { body: JSON.stringify(rest) }), pm[1], "members");
+      if (!res.ok || res.headers.get("x-loom-added") !== "1") return res;
+      const user = await sessionUser(env, req);
+      const who = String(body.login ?? "").trim().replace(/^@/, "").toLowerCase();
+      const saved = typed ? null : await orgCall(env, "GET", "person", {}, `login=${encodeURIComponent(who)}`).then((r) => r.json<{ email: string | null }>()).then((p) => p.email).catch(() => null);
+      const to = typed ?? saved;
+      if (!to || !user) return res;
+      const mail = await mailInvite(env, url.origin, to, { by: user.login, kind: "project", name: pm[1], role: body.owner ? "owner" : "member", link: `${url.origin}/?project=${pm[1]}`, added: true, login: who });
+      const members = await res.json();
+      return Response.json(members, { headers: { "x-loom-mail": encodeURIComponent(JSON.stringify({ sent: mail.sent, reason: mail.reason, to: typed && mail.sent ? typed : undefined })) } });
     }
 
     if (path === "/api/projects" && req.method === "POST") {

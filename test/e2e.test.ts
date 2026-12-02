@@ -1175,6 +1175,86 @@ test("an organization: people invited once are members of all its projects, its 
   assert.equal((await B("POST", "/api/account/email", { email: "nope" })).status, 400);
 });
 
+test("invites by email: a link for one person to an org or a project, a note when added by login, limits and opt-outs", { skip: !url, timeout: 90_000 }, async () => {
+  const tag = Date.now().toString(36).slice(-5);
+  const [ann, ben, cat, dan] = [`ann${tag}`, `ben${tag}`, `cat${tag}`, `dan${tag}`];
+  const signIn = async (login: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const cookies: Record<string, string> = {};
+  for (const l of [ann, ben, cat, dan]) cookies[l] = await signIn(l);
+  const as = (who: string) => (method: string, path: string, body?: unknown) => fetch(`${url}${path}`, { method, headers: { cookie: cookies[who], "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const [A, B, C, D] = [as(ann), as(ben), as(cat), as(dan)];
+  await fetch(`${url}/api/admin/creators`, { method: "POST", headers: { authorization: `Bearer ${env.LOOM_ADMIN_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ login: ann }) });
+  const meIn = async (who: typeof A, p: string) => { const r = await who("GET", `/api/projects/${p}/me`); return r.ok ? (await r.json()).agent : null; };
+  const proj = project("e2e-mailinv");
+  assert.equal((await A("POST", "/api/projects", { name: proj, description: "x", visibility: "private" })).status, 200);
+
+  // A project invite by email: only owners make one; it's emailed and listed until taken.
+  assert.equal((await B("POST", `/api/projects/${proj}/invites`, { email: `ben${tag}@example.com` })).status, 403);
+  assert.equal((await A("POST", `/api/projects/${proj}/invites`, { email: "nope" })).status, 400);
+  const inv = await (await A("POST", `/api/projects/${proj}/invites`, { email: `Ben${tag}@Example.com` })).json();
+  assert.equal(inv.mail.sent, true, JSON.stringify(inv));
+  assert.match(inv.url, /\?invite=[a-f0-9]+$/);
+  assert.equal((await (await A("GET", `/api/projects/${proj}/invites`)).json())[0].email, `ben${tag}@example.com`);
+  const seen = await (await fetch(`${url}/api/invites/${inv.code}`)).json();
+  assert.deepEqual([seen.project, seen.by, seen.email], [proj, ann, true]);
+  // Ben takes it and is a member; the link is used up for anyone else, and no longer waiting.
+  assert.equal(await meIn(B, proj), null);
+  assert.equal((await (await B("POST", `/api/invites/${inv.code}/accept`, {})).json()).joined, true);
+  assert.equal((await meIn(B, proj))?.owner, false);
+  assert.equal((await C("POST", `/api/invites/${inv.code}/accept`, {})).status, 410, "an emailed invite works once");
+  assert.equal(await meIn(C, proj), null);
+  assert.equal((await (await A("GET", `/api/projects/${proj}/invites`)).json()).length, 0);
+  // Withdrawn invites stop working; inviting the same address again replaces the older link.
+  const old = await (await A("POST", `/api/projects/${proj}/invites`, { email: `cat${tag}@example.com`, owner: true })).json();
+  const again = await (await A("POST", `/api/projects/${proj}/invites`, { email: `cat${tag}@example.com`, owner: true })).json();
+  assert.equal((await fetch(`${url}/api/invites/${old.code}`)).status, 404);
+  assert.equal((await A("DELETE", `/api/projects/${proj}/invites/${again.code}`)).status, 200);
+  assert.equal((await C("POST", `/api/invites/${again.code}/accept`, {})).status, 404);
+
+  // Added by login: emailed at the address the owner typed, else the one they saved; with neither, not emailed.
+  const add = async (login: string, email?: string) => { const r = await A("POST", `/api/projects/${proj}/members`, { login, email }); assert.equal(r.status, 200); const h = r.headers.get("x-loom-mail"); return { list: await r.json(), mail: h ? JSON.parse(decodeURIComponent(h)) : null }; };
+  assert.equal((await add(cat)).mail, null, "no address known, no email");
+  assert.ok(Array.isArray((await add(cat)).list), "the members list comes back as before");
+  await D("POST", "/api/account/email", { email: `dan${tag}@example.com` });
+  const toDan = await add(dan);
+  assert.equal(toDan.mail.sent, true);
+  assert.equal(toDan.mail.to, undefined, "a saved address is never shown to the inviter");
+  assert.equal((await add(dan, `other${tag}@example.com`)).mail, null, "only someone new is emailed");
+  assert.equal((await A("POST", `/api/projects/${proj}/members`, { login: "x" + tag, email: "bad" })).status, 400);
+
+  // An org invite by email: joins the org and its projects.
+  const slug = `mail-${tag}`;
+  assert.equal((await A("POST", "/api/orgs", { slug, name: "Mailco" })).status, 200);
+  const orgProj = project("e2e-mailorg");
+  assert.equal((await A("POST", "/api/projects", { name: orgProj, description: "x", visibility: "private", org: slug })).status, 200);
+  const oi = await (await A("POST", `/api/orgs/${slug}/invites`, { email: `cat${tag}@example.com`, role: "member" })).json();
+  assert.equal(oi.mail.sent, true);
+  assert.equal((await (await A("GET", `/api/orgs/${slug}`)).json()).emailInvites[0].email, `cat${tag}@example.com`);
+  assert.equal((await (await C("POST", `/api/invites/${oi.code}/accept`, {})).json()).org, slug);
+  assert.ok(await meIn(C, orgProj), "cat is in the org's project");
+  const om = await (await A("POST", `/api/orgs/${slug}/members`, { login: ben, email: `ben${tag}@example.com` })).json();
+  assert.equal(om.mail.sent, true);
+  assert.equal(om.email, undefined, "the registry's copy of a saved address stays out of the reply");
+
+  // Opting out: the link opens a page; only its button opts out. Then no more invites go to that address.
+  const optLink = async (email: string) => { const { optOutLink } = await import("../src/invites.ts"); return optOutLink({ LOOM_SECRET_KEY: process.env.LOOM_SECRET_KEY, LOOM_ADMIN_TOKEN: env.LOOM_ADMIN_TOKEN } as any, url!, email); };
+  const page = await fetch((await optLink(`zed${tag}@example.com`)).replace(/^https?:\/\/[^/]+/, url!));
+  assert.match(await page.text(), /Stop invite emails/);
+  const t = new URL(await optLink(`zed${tag}@example.com`)).searchParams.get("t")!;
+  assert.match(await (await fetch(`${url}/api/invites/unsubscribe`, { method: "POST", body: new URLSearchParams({ t }) })).text(), /won't send invites/);
+  const refused = await (await A("POST", `/api/projects/${proj}/invites`, { email: `zed${tag}@example.com` })).json();
+  assert.equal(refused.mail.sent, false);
+  assert.match(refused.mail.reason, /asked Mergery not to/);
+  assert.ok(refused.code, "the invite is still made, to send by hand");
+
+  // The daily limit for one address.
+  for (let i = 0; i < 2; i++) await A("POST", `/api/projects/${proj}/invites`, { email: `lim${tag}@example.com` });
+  const third = await (await A("POST", `/api/projects/${proj}/invites`, { email: `lim${tag}@example.com` })).json();
+  assert.equal(third.mail.sent, true);
+  const fourth = await (await A("POST", `/api/projects/${proj}/invites`, { email: `lim${tag}@example.com` })).json();
+  assert.match(fourth.mail.reason, /enough invites today/);
+});
+
 test("one line connects an MCP client: it signs in as a person through OAuth, then works as their agent in their projects", { skip: !url, timeout: 90_000 }, async () => {
   const login = `mcp${Date.now().toString(36).slice(-5)}`;
   const cookie = ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
