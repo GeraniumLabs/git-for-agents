@@ -115,9 +115,18 @@ test("titles are the first sentence, cut short", () => {
 
 test("a pasted space URL is split into its server and space", async () => {
   const { parseSpaceUrl } = await import("../src/trust.ts");
-  assert.deepEqual(parseSpaceUrl(" https://trust.example.dev/api/spaces/ab12cd34ef56/ "), { base: "https://trust.example.dev", space: "ab12cd34ef56" });
+  assert.deepEqual(parseSpaceUrl(" https://trust.example.dev/api/spaces/ab12cd34ef56/ "), { base: "https://trust.example.dev/api", space: "ab12cd34ef56" });
+  assert.deepEqual(parseSpaceUrl("https://api-staging.trusthq.dev/v1/spaces/028c4fa98bb0"), { base: "https://api-staging.trusthq.dev/v1", space: "028c4fa98bb0" });
   assert.equal(parseSpaceUrl("https://trust.example.dev/demo/ab12"), null);
   assert.equal(parseSpaceUrl("trust.example.dev/api/spaces/x"), null);
+});
+
+test("the API root keeps a named /api or /v1 and adds /api to a bare server", async () => {
+  const { apiRoot } = await import("../src/trust.ts");
+  assert.equal(apiRoot("https://trust.example.dev"), "https://trust.example.dev/api");
+  assert.equal(apiRoot("https://trust.example.dev/"), "https://trust.example.dev/api");
+  assert.equal(apiRoot("https://trust.example.dev/api"), "https://trust.example.dev/api");
+  assert.equal(apiRoot("https://api-staging.trusthq.dev/v1/"), "https://api-staging.trusthq.dev/v1");
 });
 
 test("checking a space refuses a wrong key and adds the project scope when it's missing", async () => {
@@ -132,4 +141,6 @@ test("checking a space refuses a wrong key and adds the project scope when it's 
   await assert.rejects(checkSpace("https://t", "s1", "bad", "demo", f), /refused that key/);
   assert.deepEqual(await checkSpace("https://t", "s1", "good", "demo", f), { name: "x", persistent: true });
   assert.equal(seen.at(-1), "POST /api/spaces/s1/scopes");
+  await checkSpace("https://t/v1", "s1", "good", "demo", f);
+  assert.equal(seen.at(-1), "POST /v1/spaces/s1/scopes");
 });

@@ -42,7 +42,7 @@ export class TrustLink {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), this.o.timeoutMs ?? 5000);
     try {
-      const r = await this.f(`${this.o.url.replace(/\/$/, "")}${path}`, {
+      const r = await this.f(`${apiRoot(this.o.url)}${path}`, {
         method,
         headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -60,7 +60,7 @@ export class TrustLink {
     const have = await this.o.store.space();
     if (have) return have;
     if (!this.o.canCreate) throw new Error("no Trust space is connected");
-    const r = await this.call(null, "POST", "/api/spaces", {
+    const r = await this.call(null, "POST", "/spaces", {
       name: `mergery/${this.o.project}`,
       scopes: [{ id: TRUST_SCOPE, label: this.o.project, kind: "project" }],
     });
@@ -74,7 +74,7 @@ export class TrustLink {
     const cached = this.sessions.get(agent);
     if (!fresh && cached && cached.expires > Date.now() + 60_000) return cached;
     const sp = await this.space();
-    const r = await this.call(sp.adminToken, "POST", `/api/spaces/${sp.id}/sessions`, { scope: TRUST_SCOPE, agent, supervisor: SUPERVISOR });
+    const r = await this.call(sp.adminToken, "POST", `/spaces/${sp.id}/sessions`, { scope: TRUST_SCOPE, agent, supervisor: SUPERVISOR });
     if (r.status !== 200 || !r.data?.token) throw new Error(`Trust didn't start a session for ${agent} (HTTP ${r.status}: ${r.data?.error ?? "no detail"})`);
     const s = { token: r.data.token as string, id: r.data.id as string, expires: Number(r.data.token_expires_at) || Date.now() + 3_600_000 };
     this.sessions.set(agent, s);
@@ -85,17 +85,17 @@ export class TrustLink {
   private async asAgent(agent: string, method: string, path: string, body: Record<string, unknown>) {
     const sp = await this.space();
     let s = await this.session(agent);
-    let r = await this.call(s.token, method, `/api/spaces/${sp.id}${path}`, { ...body, session: s.id });
+    let r = await this.call(s.token, method, `/spaces/${sp.id}${path}`, { ...body, session: s.id });
     if (r.status === 401) {
       s = await this.session(agent, true);
-      r = await this.call(s.token, method, `/api/spaces/${sp.id}${path}`, { ...body, session: s.id });
+      r = await this.call(s.token, method, `/spaces/${sp.id}${path}`, { ...body, session: s.id });
     }
     return r;
   }
 
   private async asAdmin(method: string, path: string, body: Record<string, unknown>) {
     const sp = await this.space();
-    return this.call(sp.adminToken, method, `/api/spaces/${sp.id}${path}`, body);
+    return this.call(sp.adminToken, method, `/spaces/${sp.id}${path}`, body);
   }
 
   /** Mirror a note or decision. `local` is Mergery's id for it ("note:12", "decision:4"); written once. */
@@ -140,9 +140,22 @@ export function sourcesFor(paths: string[], commit: string | null): TrustSource[
   return paths.map((uri) => ({ uri, kind: "file", ...(commit ? { hash: commit } : {}) }));
 }
 
-/** "https://trust.example/api/spaces/abc123" -> its server and space id, or null. */
+/**
+ * Where Trust's API lives. A bare server ("https://trust.example") means its /api; a value that
+ * already names the API root ("https://trust.example/api", "https://api-staging.trusthq.dev/v1")
+ * is used as it is.
+ */
+export function apiRoot(url: string): string {
+  const u = String(url ?? "").trim().replace(/\/+$/, "");
+  return /^https?:\/\/[^/\s]+\/(api|v1)$/.test(u) ? u : `${u}/api`;
+}
+
+/**
+ * "https://trust.example/api/spaces/abc123" or "https://api-staging.trusthq.dev/v1/spaces/abc123"
+ * -> the API root ("https://trust.example/api") and space id, or null.
+ */
 export function parseSpaceUrl(raw: string): { base: string; space: string } | null {
-  const m = String(raw ?? "").trim().match(/^(https?:\/\/[^/\s]+)\/api\/spaces\/([A-Za-z0-9-]{1,64})\/?$/);
+  const m = String(raw ?? "").trim().match(/^(https?:\/\/[^/\s]+\/(?:api|v1))\/spaces\/([A-Za-z0-9-]{1,64})\/?$/);
   return m ? { base: m[1], space: m[2] } : null;
 }
 
@@ -152,9 +165,10 @@ export function parseSpaceUrl(raw: string): { base: string; space: string } | nu
  */
 export async function checkSpace(base: string, space: string, key: string, project: string, f: typeof fetch = fetch.bind(globalThis)) {
   const headers = { "content-type": "application/json", authorization: `Bearer ${key}` };
+  const root = apiRoot(base);
   let r: Response;
   try {
-    r = await f(`${base}/api/spaces/${space}`, { headers, signal: AbortSignal.timeout(8000) });
+    r = await f(`${root}/spaces/${space}`, { headers, signal: AbortSignal.timeout(8000) });
   } catch (e: any) {
     throw new Error(`couldn't reach Trust at ${base} (${String(e?.message ?? e).slice(0, 120)})`);
   }
@@ -162,7 +176,7 @@ export async function checkSpace(base: string, space: string, key: string, proje
   if (r.status === 401 || r.status === 403) throw new Error("Trust refused that key; it must be the space's admin key");
   if (!r.ok || !Array.isArray(info.scopes)) throw new Error(`Trust didn't answer for that space (HTTP ${r.status}${info.error ? `: ${info.error}` : ""})`);
   if (!info.scopes.some((x: any) => x.id === TRUST_SCOPE)) {
-    const add = await f(`${base}/api/spaces/${space}/scopes`, { method: "POST", headers, body: JSON.stringify({ id: TRUST_SCOPE, label: project, kind: "project" }) });
+    const add = await f(`${root}/spaces/${space}/scopes`, { method: "POST", headers, body: JSON.stringify({ id: TRUST_SCOPE, label: project, kind: "project" }) });
     if (!add.ok) throw new Error(`Trust didn't add a "${TRUST_SCOPE}" scope to that space (HTTP ${add.status})`);
   }
   return { name: (info.name as string) ?? null, persistent: !!info.persistent };
