@@ -318,6 +318,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE changes ADD COLUMN merged_before TEXT",
       "ALTER TABLE tasks ADD COLUMN reverts INTEGER",
       "ALTER TABLE threads ADD COLUMN terms TEXT",
+      // A "you were added" email's join link: the login the owner typed, so a typo still lets the right person in.
+      "ALTER TABLE email_invites ADD COLUMN for_login TEXT",
       "ALTER TABLE tasks ADD COLUMN waits_for INTEGER",
       "ALTER TABLE tasks ADD COLUMN parent INTEGER",
       "ALTER TABLE threads ADD COLUMN escalated TEXT",

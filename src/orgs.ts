@@ -27,7 +27,7 @@ export const ORG_TABLES = `
   CREATE TABLE IF NOT EXISTS org_members (org TEXT, login TEXT, role TEXT, added_by TEXT, added_at INTEGER, PRIMARY KEY (org, login));
   CREATE TABLE IF NOT EXISTS org_invites (code TEXT PRIMARY KEY, org TEXT, role TEXT, created_by TEXT, created_at INTEGER, expires_at INTEGER, uses INTEGER DEFAULT 0, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS people (login TEXT PRIMARY KEY, email TEXT, updated_at INTEGER);
-  CREATE TABLE IF NOT EXISTS email_invites (code TEXT PRIMARY KEY, org TEXT, project TEXT, role TEXT, email TEXT, created_by TEXT, created_at INTEGER, expires_at INTEGER, used_by TEXT, used_at INTEGER, revoked_at INTEGER);
+  CREATE TABLE IF NOT EXISTS email_invites (code TEXT PRIMARY KEY, org TEXT, project TEXT, role TEXT, email TEXT, created_by TEXT, created_at INTEGER, expires_at INTEGER, used_by TEXT, used_at INTEGER, revoked_at INTEGER, for_login TEXT);
   CREATE TABLE IF NOT EXISTS mail_optout (email TEXT PRIMARY KEY, at INTEGER);
   CREATE TABLE IF NOT EXISTS invite_mail (at INTEGER, by TEXT, email TEXT);
 `;
@@ -198,11 +198,15 @@ export function orgRegistry(sql: SqlStorage, method: string, what: string, url: 
       const email = normEmail(body.email);
       if (email.length > 254 || !EMAIL.test(email)) throw new HttpError(400, "give an email address, e.g. you@example.com");
       const role: OrgRole = body.role === "owner" ? "owner" : "member";
-      // Inviting the same address again replaces its waiting invite, so only the newest link works.
-      sql.exec(`UPDATE email_invites SET revoked_at = ? WHERE email = ? AND ${where.kind} = ? AND used_at IS NULL AND revoked_at IS NULL`, Date.now(), email, where.key);
+      // A "you were added" email's link: the owner already added this login, and the link lets the person
+      // who reads the email in under the GitHub account they really use, should the typed login be wrong.
+      const forLogin = body.for_login ? String(body.for_login).trim().replace(/^@/, "").toLowerCase() : null;
+      if (forLogin && !LOGIN.test(forLogin)) throw new HttpError(400, "that isn't a GitHub login");
+      // Inviting the same address again replaces its waiting invite of the same kind, so only the newest link works.
+      sql.exec(`UPDATE email_invites SET revoked_at = ? WHERE email = ? AND ${where.kind} = ? AND used_at IS NULL AND revoked_at IS NULL AND for_login IS ?`, Date.now(), email, where.key, forLogin);
       const code = randomCode();
       const now = Date.now();
-      sql.exec(`INSERT INTO email_invites (code, ${where.kind}, role, email, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, code, where.key, role, email, by, now, now + INVITE_DAYS * 86_400_000);
+      sql.exec(`INSERT INTO email_invites (code, ${where.kind}, role, email, created_by, created_at, expires_at, for_login) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, code, where.key, role, email, by, now, now + INVITE_DAYS * 86_400_000, forLogin);
       return { code, role, email, expires_at: now + INVITE_DAYS * 86_400_000, name: where.kind === "org" ? o_name() : project };
     }
     if (method === "DELETE") {
@@ -252,7 +256,8 @@ function personEmail(sql: SqlStorage, login: string): string | null {
 }
 
 function pendingEmailInvites(sql: SqlStorage, kind: "org" | "project", key: string) {
-  return sql.exec(`SELECT code, role, email, created_by, created_at, expires_at FROM email_invites WHERE ${kind} = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC`, key, Date.now()).toArray();
+  // A "you were added" link isn't waiting on anyone: the login it was sent for is already in.
+  return sql.exec(`SELECT code, role, email, created_by, created_at, expires_at FROM email_invites WHERE ${kind} = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND for_login IS NULL ORDER BY created_at DESC`, key, Date.now()).toArray();
 }
 
 /**
@@ -265,7 +270,7 @@ function takeEmailInvite(sql: SqlStorage, method: string, code: string, login: s
   if (inv.revoked_at || (inv.expires_at as number) < Date.now() || (inv.org && !inv.org_name)) throw new HttpError(404, "this invite has expired or was withdrawn; ask for a new one");
   if (inv.used_by && inv.used_by !== login) throw new HttpError(410, "this invite was already used; ask whoever sent it for a new one");
   const what = inv.org ? { org: inv.org as string, name: inv.org_name as string } : { project: inv.project as string, name: inv.project as string };
-  if (method === "GET") return { ...what, role: inv.role, by: inv.created_by, email: true };
+  if (method === "GET") return { ...what, role: inv.role, by: inv.created_by, email: true, forLogin: (inv.for_login as string | null) ?? null };
   if (method !== "POST") return null;
   if (!LOGIN.test(login)) throw new HttpError(400, "sign in with GitHub first");
   sql.exec("UPDATE email_invites SET used_by = ?, used_at = COALESCE(used_at, ?) WHERE code = ?", login, Date.now(), code);

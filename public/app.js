@@ -2061,13 +2061,24 @@ async function showInvite(code) {
   const i = await fetch(`/api/invites/${encodeURIComponent(code)}`).then((r) => r.json()).catch(() => ({ error: "couldn't read the invite" }));
   const drop = () => { const q = new URLSearchParams(location.search); q.delete("invite"); history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`); };
   if (i.error) { drop(); return openDetail(`<h3>Invite</h3><p>${esc(i.error)}</p>`); }
-  const who = i.by ? `${esc(i.by)} invited you` : "You're invited";
+  const who = i.by ? `${esc(i.by)} ${i.forLogin ? "added" : "invited"} you` : "You're invited";
+  // A "you were added" link, opened by the login it was made for: they're already in, so just open it.
+  const me = user?.login?.toLowerCase();
+  if (i.forLogin && me === i.forLogin) {
+    await site("POST", `/invites/${encodeURIComponent(code)}/accept`, {}).catch(() => {});
+    drop();
+    if (i.project) location.href = `/?project=${encodeURIComponent(i.project)}`;
+    else location.hash = `org/${i.org}`;
+    return;
+  }
+  // Made for another login: the owner may have typed it wrong. Say so, and let them join as who they are.
+  const typo = i.forLogin && user ? `<p class="meta">This was sent for the GitHub account <b>${esc(i.forLogin)}</b>, and you're signed in as <b>${esc(user.login)}</b>. Joining adds ${esc(user.login)}.</p>` : "";
   openDetail(`
     <h3>Join ${esc(i.name)}</h3>
     ${i.project
       ? `<p>${who} to the project <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}.</p>`
       : `<p>${who} to the organization <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}. You'll be a member of every project it owns${i.role === "owner" ? ", and an owner of each" : ""}.</p>`}
-    ${i.email ? `<p class="meta">This invite is for one person: whoever joins with it uses it up.</p>` : ""}
+    ${typo}${i.email ? `<p class="meta">This invite is for one person: whoever joins with it uses it up.</p>` : ""}
     <div class="row">${user ? `<button id="inv-join">Join as ${esc(user.login)}</button>` : auth.github ? `<a class="button" href="${githubUrl()}">Sign in with GitHub to join</a>` : `<p class="meta">GitHub sign-in isn't set up on this server.</p>`}</div>`);
   if ($("#inv-join")) $("#inv-join").onclick = async () => {
     let r;
