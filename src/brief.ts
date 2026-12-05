@@ -181,6 +181,8 @@ export function checkHint(output: string, exitCode: number, touched: string[]): 
   }
   const notFound = output.match(/(?:sh: \d+: )?([\w.-]+): (?:command )?not found/);
   if (exitCode === 127 && notFound) return { blame: "project", hint: `\`${notFound[1]}\` isn't installed where the check ran. Each check starts from a fresh copy of the code with nothing installed, so the check command has to install dependencies first (for example \`npm ci && npm test\`); an owner sets it in Settings.` };
+  const timedOut = output.match(/^timed out after (\d+)s$/m);
+  if (exitCode === 124 && timedOut) return { blame: "project", hint: `The checks ran out of time after ${timedOut[1]}s, so they never finished. A merge waits at most about 12 minutes for them. An owner can pick the standard machine in Settings (twice the CPU of basic) or make the check command faster; the change may be fine.` };
   return null;
 }
 

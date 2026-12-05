@@ -64,11 +64,17 @@ export async function runCheck(env: Env, project: string, files: Map<string, { b
 
 /** One container per project. Runs are serialized by the coordinator's merge queue; each gets a fresh directory. */
 export class CheckRunner extends DurableObject<Env> {
+  /** The run in progress, if any. Runs are one at a time, so another one still here was orphaned. */
+  private current: string | null = null;
+
   async run(archive: Uint8Array, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array }> {
     const c = this.ctx.container;
     if (!c) throw new Error("the CHECKS Durable Object has no container configured");
     // The project changed its machine size: the running container is the old size, so start over.
-    if (c.running && (await this.ctx.storage.get<CheckSize>("size")) !== size) {
+    // A run still going belongs to a caller that was cut off (a merge pass that hit the alarm's
+    // 15-minute limit). Left alone it shares the machine with this run, both crawl, and neither
+    // finishes: start over on a clean container.
+    if (c.running && (this.current || (await this.ctx.storage.get<CheckSize>("size")) !== size)) {
       await c.destroy().catch(() => {});
       for (let i = 0; i < 20 && c.running; i++) await new Promise((r) => setTimeout(r, 500));
     }
@@ -78,7 +84,16 @@ export class CheckRunner extends DurableObject<Env> {
       await this.ctx.storage.put("size", size);
       await c.setInactivityTimeout(WARM_MS);
     }
-    const dir = `/work/${crypto.randomUUID()}`;
+    const id = crypto.randomUUID();
+    this.current = id;
+    try {
+      return await this.runIn(c, `/work/${id}`, archive, command, timeoutMs, secrets, collect);
+    } finally {
+      if (this.current === id) this.current = null;
+    }
+  }
+
+  private async runIn(c: Container, dir: string, archive: Uint8Array, command: string, timeoutMs: number, secrets: Record<string, string>, collect?: string): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array }> {
     // The container takes a moment to accept commands after it starts.
     let unpacked: ExecOutput | null = null;
     for (let i = 0; i < 30 && !unpacked; i++) {
@@ -91,10 +106,21 @@ export class CheckRunner extends DurableObject<Env> {
       }
     }
     if (unpacked!.exitCode !== 0) return { ok: false, exitCode: unpacked!.exitCode, output: `unpacking the code failed:\n${new TextDecoder().decode(unpacked!.stdout)}` };
-    const abort = AbortSignal.timeout(timeoutMs);
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = { ok: false, exitCode: 124, output: `timed out after ${Math.round(timeoutMs / 1000)}s` };
     try {
-      const p = await c.exec(["sh", "-c", command], { cwd: dir, stderr: "combined", signal: abort, env: { ...secrets, CI: "1", HOME: "/root" } });
-      const out = await p.output();
+      const p = await c.exec(["sh", "-c", command], { cwd: dir, stderr: "combined", signal: abort.signal, env: { ...secrets, CI: "1", HOME: "/root" } });
+      // The exec's signal alone doesn't end a run: output() kept waiting well past the timeout
+      // (hosted-trust, Dec 5). Race it against a timer, and on timeout stop the process and the
+      // container, so nothing keeps running with the next run.
+      const out = await Promise.race([p.output(), new Promise<null>((r) => { timer = setTimeout(() => r(null), timeoutMs); })]);
+      if (!out) {
+        abort.abort();
+        try { p.kill(9); } catch { /* already gone */ }
+        await c.destroy().catch(() => {});
+        return timedOut;
+      }
       const result = { ok: out.exitCode === 0, exitCode: out.exitCode, output: new TextDecoder().decode(out.stdout) };
       if (!collect || !result.ok) return result;
       // A preview's build output, as a tar: the folder must stay inside the run's directory.
@@ -103,10 +129,11 @@ export class CheckRunner extends DurableObject<Env> {
       if (t.exitCode !== 0) return { ...result, ok: false, output: `${result.output}\nno ${sub}/ folder after the build: ${new TextDecoder().decode(t.stderr ?? new Uint8Array())}` };
       return { ...result, archive: new Uint8Array(t.stdout) };
     } catch (e: any) {
-      if (abort.aborted) return { ok: false, exitCode: 124, output: `timed out after ${Math.round(timeoutMs / 1000)}s` };
+      if (abort.signal.aborted) return timedOut;
       throw e;
     } finally {
-      this.ctx.waitUntil(c.exec(["rm", "-rf", dir]).then((p) => p.exitCode).catch(() => {}));
+      if (timer !== undefined) clearTimeout(timer);
+      if (c.running) this.ctx.waitUntil(c.exec(["rm", "-rf", dir]).then((p) => p.exitCode).catch(() => {}));
     }
   }
 }

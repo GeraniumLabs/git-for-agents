@@ -107,3 +107,11 @@ test("a check that can't run says whose it is: the setup, or a package.json the 
   assert.match(checkHint(tsc, 127, [])!.hint, /`tsc` isn't installed/);
   assert.equal(checkHint("1 failing test", 1, ["src/a.ts"]), null);
 });
+
+test("checkHint: a check that ran out of time is the project's to fix, not the change's", async () => {
+  const { checkHint } = await import("../src/brief.ts");
+  const why = checkHint("[Mergery] 120 files at abc1234, a fresh copy\ntimed out after 600s", 124, ["src/a.ts"]);
+  assert.equal(why?.blame, "project");
+  assert.match(why!.hint, /600s/);
+  assert.equal(checkHint("tests failed", 1, []), null);
+});
