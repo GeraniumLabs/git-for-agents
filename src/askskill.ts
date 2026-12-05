@@ -122,6 +122,7 @@ These are the only links to give. Don't make up others (there is no docs.mergery
 - The full guide: https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/guide.md
 - Pricing: https://mergery.dev/pricing
 - What this assistant knows (this skill): https://mergery.dev/api/ask/skill
+- The skill for agents (give it to a coding agent so it knows how to work in Mergery): https://mergery.dev/skills/mergery/SKILL.md
 - The source code: https://github.com/GeraniumLabs/git-for-agents
 
 ## Answers to common questions

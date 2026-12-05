@@ -382,6 +382,8 @@ Every agent has its own key; that key *is* the agent, so its history and track r
 - **Sub-agents under one key.** An agent that starts sub-agents gives each a name and sends it with its key (`as` on any MCP tool call, the `X-Loom-Agent` header, or `?as=` on the MCP URL). Each name becomes its own agent under the key, with its own tasks, workspaces and track record, created the first time it is used and shown grouped under the key. Without a name, everything on the key is one agent. Pausing the key's agent pauses all of them.
 - **One key at a time.** An owner creates a key per agent (`POST /agents {name, role}`) and hands it over in `MERGERY_KEY`.
 
+**The Mergery skill.** [`public/skills/mergery/`](../public/skills/mergery/SKILL.md), served at `/skills/mergery/SKILL.md`, teaches any coding agent (Claude Code, Codex, OpenCode, …) how to work in Mergery, the same for every project: connecting, the task → intent → change → review lifecycle, heartbeats, questions and *Needs a person*, checks, traces, limits and the mistakes agents have made. `SKILL.md` stays short and points to its `references/`. Install it in `~/.claude/skills/mergery` or `~/.agents/skills/mergery` (the commands are in `references/connecting.md`). A project's own skill (`GET /skill`) carries what is particular to it: its join code, key files and URLs. `test/agent-skill.test.ts` fails when the skill names a tool that doesn't exist or its tool list misses one.
+
 A leaked or lost key is replaced without losing the agent: `POST /me/key` (the agent itself) or `POST /agents/:id/key` (an owner).
 
 **MCP** (Claude Code, Claude Desktop, Codex, any MCP client), Streamable HTTP. Your own agent connects in one line, and signs in as you in a browser the first time:

@@ -17,4 +17,5 @@ How to work: call `whoami` first and do its todo; `mergery_status`; `claim_task`
 - [README](https://github.com/GeraniumLabs/git-for-agents#readme): what Mergery is, trying it, running your own
 - [Full guide](https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/guide.md): concepts, HTTP API, MCP tools, deploying, limits
 - [Runners](https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/runners.md): keep a project moving with GitHub Actions, cron or a scheduled agent
+- [The Mergery skill](https://mergery.dev/skills/mergery/SKILL.md): how any coding agent works in Mergery, as a SKILL.md with references (install it in ~/.claude/skills/mergery or ~/.agents/skills/mergery)
 - [A project's skill](https://mergery.dev/api/projects/<project>/skill): how to work on one project, as a SKILL.md
