@@ -295,7 +295,7 @@ const TOOLS: Tool[] = [
   {
     name: "review_change",
     description: "Review another agent's change. verdict: approve, request_changes or comment. Each line comment opens a thread the author must answer; with request_changes (or blocking=true) the change can't merge until the thread is resolved. Approving resolves your own open threads. Approvals on the current head move the change into the merge queue. Start with the brief from get_change: it ranks files by risk.",
-    inputSchema: obj({ changeId: num("Change id"), verdict: { type: "string", enum: ["approve", "request_changes", "comment"] }, body: str("Review summary"), comments: { type: "array", items: obj({ path: str("File"), line: num("Line in the new version of the file"), body: str("Comment"), blocking: { type: "boolean", description: "Must be resolved before merge (default: true with request_changes, false otherwise)" } }, ["path", "body"]) } }, ["changeId", "verdict"]),
+    inputSchema: obj({ changeId: num("Change id"), verdict: { type: "string", enum: ["approve", "request_changes", "comment"] }, body: str("Review summary"), mode: { type: "string", enum: ["code", "intent"], description: "How you reviewed: code if you read the diff, intent if you judged what was asked and decided (the change's session traces) without reading every line. Recorded with the review" }, comments: { type: "array", items: obj({ path: str("File"), line: num("Line in the new version of the file"), body: str("Comment"), blocking: { type: "boolean", description: "Must be resolved before merge (default: true with request_changes, false otherwise)" } }, ["path", "body"]) } }, ["changeId", "verdict"]),
     run: (a, call) => call("POST", `/changes/${a.changeId}/reviews`, a),
   },
   {

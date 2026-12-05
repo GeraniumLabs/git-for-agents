@@ -3288,7 +3288,8 @@ function whyPanel(c, rv) {
     const [label, cls] = VERDICT[r.verdict] ?? [r.verdict, ""];
     const comments = reviewThreadsOf(c, r);
     const jump = (t) => `<a class="rv-jump" data-jump-thread="${t.id}" title="Go to this comment in the diff"><span class="mono">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span> <span class="meta">${esc((t.posts[0]?.body ?? "").replace(/\s+/g, " ").slice(0, 90))}</span>${t.status === "open" ? "" : ` <span class="pill">resolved</span>`}</a>`;
-    return `<div class="rv-rev" id="rev-${r.id}">${who(r.reviewer)} <span class="pill ${cls}">${label}</span>${r.head !== c.head ? ` <span class="meta">on an earlier version</span>` : ""} <a class="meta" href="#change/${c.id}/review/${r.id}" title="Link to this review">${ago(r.created_at)} ago</a>${r.body ? descriptionHtml(r.body, { max: 220, cls: "rv-rev-body", id: `rev-${r.id}`, open: review?.moreOpen?.has(`rev-${r.id}`) }) : ""}${comments.length ? `<div class="rv-jumps"><div class="meta">${plural(comments.length, ["line comment", "line comments"])}</div>${comments.map(jump).join("")}</div>` : ""}</div>`;
+    const how = r.mode === "intent" ? ` <span class="pill" title="Given from the Intent view: what was asked and what the agent decided, from its session traces">by intent</span>` : r.mode === "code" ? ` <span class="meta" title="Given from the Code view">read the code</span>` : "";
+    return `<div class="rv-rev" id="rev-${r.id}">${who(r.reviewer)} <span class="pill ${cls}">${label}</span>${how}${r.head !== c.head ? ` <span class="meta">on an earlier version</span>` : ""} <a class="meta" href="#change/${c.id}/review/${r.id}" title="Link to this review">${ago(r.created_at)} ago</a>${r.body ? descriptionHtml(r.body, { max: 220, cls: "rv-rev-body", id: `rev-${r.id}`, open: review?.moreOpen?.has(`rev-${r.id}`) }) : ""}${comments.length ? `<div class="rv-jumps"><div class="meta">${plural(comments.length, ["line comment", "line comments"])}</div>${comments.map(jump).join("")}</div>` : ""}</div>`;
   }).join("");
   const reviewOf = (reviewer) => c.reviews.filter((x) => !x.vote && x.reviewer === reviewer).at(-1);
   const asked = new Set(rv.requested.filter((r) => r.status === "open").map((r) => r.reviewer));
@@ -3412,8 +3413,10 @@ function wireReview(canReview) {
     location.hash = `#change/${r.id}`;
   };
   for (const b of root.querySelectorAll("[data-verdict]")) b.onclick = async () => {
-    const r = await act("POST", `/changes/${c.id}/reviews`, { verdict: b.dataset.verdict, body: $("#rv-body").value, comments: review.pending });
-    track("review_submit", { verdict: slugParam(b.dataset.verdict), line_comments: review.pending.length > 0 });
+    // The review records the view it was given from: Intent (the traces) or Code (the diff).
+    const mode = review.intent && review.mode === "intent" ? "intent" : "code";
+    const r = await act("POST", `/changes/${c.id}/reviews`, { verdict: b.dataset.verdict, body: $("#rv-body").value, comments: review.pending, mode });
+    track("review_submit", { verdict: slugParam(b.dataset.verdict), line_comments: review.pending.length > 0, mode });
     review.pending = [];
     toast(r.next ?? "Review sent");
     loadReview(c.id);
