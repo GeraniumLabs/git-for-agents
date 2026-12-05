@@ -151,6 +151,11 @@ const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 const MERGE_BATCH = 8;
 /** Failed merge attempts before a change goes back to its author with merge.failed, instead of retrying forever. */
 const MERGE_ATTEMPTS = 5;
+/**
+ * A Durable Object alarm is stopped after 15 minutes of wall time, and the merge queue runs in the
+ * alarm. Checks in a merge pass must finish inside this, with time left to push main and record it.
+ */
+const MERGE_PASS_MS = 13 * 60_000;
 /** A merge still "merging" this long after it started was cut off (the object restarted mid-merge): check main and finish it. */
 const MERGE_STALL_MS = 5 * 60_000;
 /** How long a workspace outlives the change that landed (or closed) it, before its Artifacts repo is deleted. */
@@ -3012,8 +3017,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!this.merging) await this.reconcileMerging().catch((e) => console.error("reconcile", e));
     if (this.merging || this.meta("frozen")) return;
     this.merging = true;
+    const passStarted = Date.now();
     try {
       for (;;) {
+        // Another batch could run past the alarm's limit: leave it to the next alarm, which the
+        // retry below arms right away, so each batch with checks gets a whole pass to itself.
+        if (this.checks && Date.now() - passStarted > 60_000) break;
         // A change whose task agreed to land after another task waits its turn.
         const ids = this.sql.exec(`SELECT c.id FROM changes c JOIN tasks t ON t.id = c.task_id
           WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status = 'merged'))
@@ -3021,7 +3030,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!ids.length) break;
         const due = this.checks ? this.holdOverBudget(ids) : ids;
         if (!due.length) continue;
-        await this.mergeBatch(due);
+        this.mergeDeadline = Date.now() + MERGE_PASS_MS;
+        try {
+          await this.mergeBatch(due);
+        } finally {
+          this.mergeDeadline = null;
+        }
         if (this.meta("frozen")) break;
       }
     } finally {
@@ -3458,8 +3472,21 @@ export class ProjectCoordinator extends DurableObject<Env> {
       try { onMain = !!ch.head && (await w.isAncestor(ch.head, tip, true)); } catch { onMain = false; /* main never received the commit */ }
       if (!onMain) {
         if (ch.status === "merging") {
+          // Count it like any failed attempt: a merge that is cut off every time (checks that outlast
+          // the alarm, say) otherwise loops forever, paying for a machine each round.
+          const attempts = Number(this.meta(`merge_attempts:${ch.id}`) ?? 0) + 1;
+          if (attempts >= MERGE_ATTEMPTS) {
+            this.setMeta(`merge_attempts:${ch.id}`, null);
+            this.sql.exec("UPDATE changes SET status = 'changes_requested', updated_at = ? WHERE id = ?", Date.now(), ch.id);
+            const error = "the merge was cut off before main moved, every time (often checks that run longer than a merge can wait)";
+            this.emit("merge.failed", { change: ch.id, task: ch.task_id, to: ch.agent_id, data: { error, attempts,
+              advice: `Merging was cut off ${attempts} times (${error}). Check how long the project's checks take with run_checks, then update_change to queue it again, or withdraw_change if it's no longer needed.` } });
+            out.push({ id: ch.id, outcome: "stopped after repeated cut-offs" });
+            continue;
+          }
+          this.setMeta(`merge_attempts:${ch.id}`, String(attempts));
           this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), ch.id);
-          this.emit("merge.retry", { change: ch.id, task: ch.task_id, data: { error: "the merge was cut off before main moved; trying again", reconciled: true } });
+          this.emit("merge.retry", { change: ch.id, task: ch.task_id, data: { error: "the merge was cut off before main moved; trying again", reconciled: true, attempt: attempts, of: MERGE_ATTEMPTS } });
           await this.armAlarm(Date.now() + 1000);
         }
         out.push({ id: ch.id, outcome: ch.status === "merging" ? "requeued" : "not on main" });
@@ -4405,12 +4432,21 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.startBisect(loom, { reason: `${failed.length} changes by different agents failed the checks in a row` }, true).catch((e) => console.error("auto bisect", e));
   }
 
+  /** While a merge pass runs: when its checks must be done by, so the alarm isn't stopped mid-merge. */
+  private mergeDeadline: number | null = null;
+
   private async checkCommit(w: Workspace, commit: string, onDemand = false, commandOverride?: string): Promise<CheckResult> {
     await w.ensure(commit);
     const flat = await w.flatten(commit);
     const files = new Map<string, { bytes: Uint8Array; mode: string }>();
     for (const [path, { oid, mode }] of flat) files.set(path, { bytes: await w.readBytes(oid), mode });
-    const { timeoutSec } = this.checks!;
+    let { timeoutSec } = this.checks!;
+    if (this.mergeDeadline && !onDemand) {
+      // Leave a minute for starting the machine and copying the code in.
+      const left = Math.floor((this.mergeDeadline - Date.now()) / 1000) - 60;
+      if (left < 60) throw new Error("the merge pass ran out of time before the checks could start; trying again");
+      timeoutSec = Math.min(timeoutSec, left);
+    }
     const pkg = files.get("package.json");
     const { command, added } = withInstall(commandOverride ?? this.checks!.command, files, pkg ? new TextDecoder().decode(pkg.bytes) : null);
     const day = new Date().toISOString().slice(0, 10);
