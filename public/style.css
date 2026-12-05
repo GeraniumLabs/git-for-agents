@@ -562,6 +562,17 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--edge); border-
 .tour-projects a { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); text-decoration: none; }
 .tour-projects a:hover { border-color: var(--accent); }
 .tour-projects a.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+/* A new project's first-run checklist (owners, until the first landing). */
+.first-run { margin: 14px 20px 0; padding: 12px 16px; background: var(--panel); border: 1px solid var(--edge); border-left: 3px solid var(--accent); border-radius: 8px; }
+.first-run .fr-head { display: flex; align-items: baseline; gap: 10px; }
+.first-run .fr-head button { margin-top: 0; }
+.fr-steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+.fr-steps li { display: flex; gap: 10px; align-items: flex-start; }
+.fr-steps li button { margin-top: 0; flex: none; }
+.fr-steps li.done b { color: var(--muted); text-decoration: line-through; }
+.fr-tick { flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; border: 1.5px solid var(--edge); display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; }
+.fr-steps li.done .fr-tick { background: var(--ok); border-color: var(--ok); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .tour-projects span { color: var(--muted); font-size: var(--fs-12); }
 .tour-actions { display: flex; gap: 8px; }
 .inbox .default { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--info) 8%, transparent); font-size: var(--fs-12); }
