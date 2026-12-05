@@ -1166,6 +1166,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const id = user ? (JSON.parse(user) as User).id : null;
       return json({ member: !!id && (this.sql.exec("SELECT 1 FROM agents WHERE identity = ?", id).toArray().length > 0 || this.siteOwner(id)) });
     }
+    // From the Worker for a person's inbox across projects; never routed from outside.
+    if (a === "inbox" && m === "GET" && url.hostname === "do") return json(await this.inboxFor(req, url.searchParams.get("origin") ?? url.origin));
     if (this.isPrivate && (a === "ws" || m === "GET") && !(await this.canRead(req))) {
       throw new HttpError(404, `no project ${this.project ?? ""}; if it's private, sign in as one of its members`);
     }
@@ -5621,6 +5623,34 @@ export class ProjectCoordinator extends DurableObject<Env> {
       url: `${origin}/?project=${this.project}${i.change ? `#change/${i.change}` : i.kind === "task" ? `#task/${i.task}` : ""}`,
       youCan: scope ? { scope, allowed: !actor.standin || actor.standin.scopes.includes(scope) } : null,
       detail: i,
+    };
+  }
+
+  /**
+   * One project's part of a person's inbox: what needs a person here, and a line about the project (agents at work,
+   * last landing, checks) for the projects home. Nothing for someone who isn't a member.
+   */
+  private async inboxFor(req: Request, origin: string) {
+    const user = req.headers.get(USER_HEADER);
+    const id = user ? (JSON.parse(user) as User).id : null;
+    // Only projects the person joined: a site owner can open any project, but their inbox is their own projects'.
+    if (!id || !this.sql.exec("SELECT 1 FROM agents WHERE identity = ?", id).toArray().length) return { member: false };
+    const actor = await this.authenticate(req);
+    if (actor === "admin") return { member: false };
+    const agents = this.agentStates();
+    const items = this.attention(agents).map((i) => this.feedItem(i, actor, origin));
+    const last = this.sql.exec("SELECT id, title, updated_at, checks FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 1").toArray()[0];
+    const lastChecks = last?.checks ? JSON.parse(last.checks as string) : null;
+    return {
+      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"),
+      items,
+      summary: {
+        needsYou: items.filter((i) => i.kind !== "stuck").length,
+        stuck: items.filter((i) => i.kind === "stuck").length,
+        agentsActive: agents.filter((a) => ["working", "idle", "waiting", "conflict"].includes(a.state)).length,
+        lastLanding: last ? { change: last.id, title: last.title, at: last.updated_at } : null,
+        checks: this.checks ? { command: this.checks.command, lastOk: lastChecks ? !!lastChecks.ok : null } : null,
+      },
     };
   }
 

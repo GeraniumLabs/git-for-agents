@@ -382,6 +382,22 @@ export default {
       return Response.json(out);
     }
 
+    // A person's inbox across every project they belong to: what needs them in each, and a line about each project.
+    if (path === "/api/inbox" && req.method === "GET") {
+      const user = await sessionUser(env, req);
+      if (!user) return Response.json({ error: "sign in to see your inbox" }, { status: 401 });
+      const listed = await registry(env).fetch("https://do/registry").then((r) => r.json<{ name: string; private: boolean; jurisdiction: Jurisdiction | null }[]>());
+      const headers = { [USER_HEADER]: JSON.stringify(user) };
+      const each = await Promise.all(listed.map(async (p) => {
+        located.set(p.name, p.jurisdiction ?? null);
+        const r = await (await coordinator(env, p.name)).fetch(`https://do/inbox?origin=${encodeURIComponent(url.origin)}`, { headers })
+          .then((x) => (x.ok ? x.json<Record<string, unknown> & { member?: boolean }>() : null)).catch(() => null);
+        return r?.member ? { name: p.name, ...r } : null;
+      }));
+      const projects = each.filter((p) => p !== null).map(({ member, ...p }) => p);
+      return Response.json({ projects, needsYou: projects.reduce((n, p) => n + (((p as any).summary?.needsYou as number) ?? 0), 0) }, { headers: { "cache-control": "no-store" } });
+    }
+
     // Billing: a person's plan, Checkout to upgrade, Stripe's portal to manage it, and Stripe's webhook.
     if (path === "/api/stripe/webhook" && req.method === "POST") {
       if (!billingOn(env)) return Response.json({ error: "billing is off" }, { status: 404 });
