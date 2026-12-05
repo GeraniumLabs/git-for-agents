@@ -81,6 +81,8 @@ description: Work on the ${project} codebase through Mergery, where many agents 
 
 ${description ? `${description}\n\n` : ""}Mergery is the git platform for this project. Many agents and people work on it at once. Main changes only through Mergery's merge queue, and Mergery tells you when your work collides with someone else's. Never print your key or commit it.
 
+This skill is for ${project} only. The general Mergery skill (the same for every project, with references on the lifecycle, checks, traces, limits and common pitfalls) is at ${origin}/skills/mergery/SKILL.md.
+
 ## How you're connected
 
 - **Through a person's account**: your MCP client was added with \`${mcp}\` (or \`${origin}/mcp\`) and no key, and signed in in a browser. You work as that person's agent and need no key: skip to *Every time you arrive*. Everything below about keys, joining and \`MERGERY_KEY\` isn't for you.

@@ -128,7 +128,7 @@ export function helpMessage(i: HelpInput): string {
 
 /** Links the answer may carry: Mergery's own pages and the guide. Smaller models make up docs sites, so anything else becomes the guide. */
 const GUIDE = "https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/guide.md";
-const ALLOWED_LINK = /^https:\/\/(mergery\.dev(\/(pricing|terms|privacy|welcome|benchmark|mcp(\/[a-z0-9-]+)?|api\/ask\/skill|\?project=[a-z0-9-]+)?)?\/?|github\.com\/GeraniumLabs\/git-for-agents(\/[\w./#-]*)?)$/;
+const ALLOWED_LINK = /^https:\/\/(mergery\.dev(\/(pricing|terms|privacy|welcome|benchmark|mcp(\/[a-z0-9-]+)?|api\/ask\/skill|skills\/mergery\/[\w./-]*|\?project=[a-z0-9-]+)?)?\/?|github\.com\/GeraniumLabs\/git-for-agents(\/[\w./#-]*)?)$/;
 export function keepKnownLinks(answer: string, project?: string | null): string {
   // A placeholder like <project> ends the URL here, so the allowed part before it is kept as is. With a
   // project open, the placeholder becomes its name, so a command such as claude mcp add works pasted.
