@@ -63,6 +63,15 @@ export interface FileChange {
  */
 export const HISTORY = 200;
 
+/**
+ * How many generations a workspace fetch into a main checkout takes. Main is
+ * already here with its history, so a workspace only needs its own few commits
+ * on top; a full HISTORY fetch sent the whole repository again for each one
+ * (about 40 MB on Mergery itself), and a batch of them ran a merge out of
+ * memory. When the merge base is further back, the workspace deepens.
+ */
+export const WS_DEPTH = 20;
+
 function auth(token: string) {
   return () => ({ username: "x", password: tokenSecret(token) });
 }
@@ -118,10 +127,15 @@ export class Workspace {
     }
   }
 
+  /** How many bytes of git objects this workspace holds. */
+  objectBytes(): number {
+    return this.fs.bytes(`${DIR}/.git/objects`);
+  }
+
   /** Fetch `branch` from another remote; returns the fetched commit. */
-  async fetchFrom(name: string, remote: Remote, branch = "main"): Promise<string> {
+  async fetchFrom(name: string, remote: Remote, branch = "main", depth = HISTORY): Promise<string> {
     await git.addRemote({ fs: this.fs, dir: DIR, remote: name, url: remote.url, force: true });
-    await git.fetch({ fs: this.fs, http, dir: DIR, remote: name, ref: branch, singleBranch: true, tags: false, depth: HISTORY, onAuth: auth(remote.token) });
+    await git.fetch({ fs: this.fs, http, dir: DIR, remote: name, ref: branch, singleBranch: true, tags: false, depth, onAuth: auth(remote.token) });
     this.fetched = this.fetched.filter((f) => f.remote !== name).concat({ remote: name, ref: branch, token: remote.token });
     return git.resolveRef({ fs: this.fs, dir: DIR, ref: `refs/remotes/${name}/${branch}` });
   }

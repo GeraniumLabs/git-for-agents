@@ -72,6 +72,13 @@ export class MemoryFS {
     }
   }
 
+  /** How many bytes the files under a folder hold. */
+  bytes(prefix: string): number {
+    let n = 0;
+    for (const [path, node] of this.nodes) if (node.kind === "file" && path.startsWith(`${prefix}/`)) n += node.data.byteLength;
+    return n;
+  }
+
   /** How many files sit under a folder. */
   count(prefix: string): number {
     let n = 0;

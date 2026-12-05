@@ -4,7 +4,7 @@
 // into main through a queue. Main is only ever written by this object.
 
 import { DurableObject } from "cloudflare:workers";
-import { DivergedError, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
+import { DivergedError, WS_DEPTH, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } from "./paths";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
@@ -148,7 +148,9 @@ const PRIORITY_RANK = (col = "priority") => `CASE ${col} WHEN 'urgent' THEN 0 WH
 const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))}m` : ms < 86400_000 ? `${Math.round(ms / 3600_000)}h` : `${Math.round(ms / 86400_000)}d`);
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
-const MERGE_BATCH = 8;
+const MERGE_BATCH = 4;
+/** Past this many bytes of objects, the next main checkout starts fresh instead of from the last one. */
+const SEED_BYTES = 64 * 1024 * 1024;
 /** Failed merge attempts before a change goes back to its author with merge.failed, instead of retrying forever. */
 const MERGE_ATTEMPTS = 5;
 /**
@@ -2455,7 +2457,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async analyze(wsName: string) {
     const w = await this.openMain("read");
     const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", this.remote(wsName, await this.token(wsName, "read")));
+    const head = await w.fetchFrom("ws", this.remote(wsName, await this.token(wsName, "read")), "main", WS_DEPTH);
     const base = (await w.mergeBase(main, head)) ?? main;
     // What would land: main versus main-with-this-change-merged. This stays
     // right after the workspace has merged main into itself, where a plain
@@ -3093,7 +3095,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const id of ids) {
       const ch = this.change(id);
       try {
-        const head = await w.fetchFrom(`ws${id}`, this.remote(ch.workspace, await this.token(ch.workspace, "read")));
+        const head = await w.fetchFrom(`ws${id}`, this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
         if (head !== ch.head) {
           // The agent pushed after review. Approval covered a different commit.
           this.sql.exec("UPDATE changes SET status = 'review', head = ?, updated_at = ? WHERE id = ?", head, now(), id);
@@ -3994,7 +3996,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!runs.length) return;
     const w = await this.openMain("read");
     const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")));
+    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
     const commit = merged?.tree ? await w.commit(merged.tree, [main, fetched], "evals", MERGE_IDENTITY) : fetched;
     for (const r of runs) {
@@ -4154,7 +4156,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What a change would land as: main with its workspace merged in (or the workspace alone when they conflict). */
   private async landingCommit(w: Workspace, ch: any): Promise<string> {
     const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")));
+    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
     return merged?.tree ? w.commit(merged.tree, [main, fetched], "preview", MERGE_IDENTITY) : fetched;
   }
@@ -4230,7 +4232,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** Main's last objects to start from, unless they've piled up past a few hundred files. */
   private seed(): Workspace | null {
-    return this.mainSeed && this.mainSeed.objectFiles() < 400 ? this.mainSeed : null;
+    // Past either cap start fresh: the seed carries every pack fetched into it, workspaces' included.
+    return this.mainSeed && this.mainSeed.objectFiles() < 400 && this.mainSeed.objectBytes() < SEED_BYTES ? this.mainSeed : null;
   }
 
   /**
@@ -4290,7 +4293,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const claimed = await this.claim(actor, taskId);
     const ws = claimed.workspace.name;
     const remote = this.remote(ws, await this.token(ws, "write"));
-    const head = await w.fetchFrom("ws", remote);
+    const head = await w.fetchFrom("ws", remote, "main", WS_DEPTH);
     const result = await w.revert(ch.merged_commit as string, before, head);
     if (!result.tree) throw new HttpError(409, `main moved while reverting change ${id}; try again`);
     const commit = await w.commit(result.tree, [head], `Revert "${ch.title}"\n\nThis reverts change #${id} (${ch.merged_commit}).${reason ? `\n\n${reason}` : ""}`, { name: actor.name, email: `${actor.id}@agents.mergery.dev` });
@@ -4549,7 +4552,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!task.workspace) throw new HttpError(409, `task ${taskId} has no workspace yet; claim it first`);
     const w = await this.openMain("read");
     const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", this.remote(task.workspace as string, await this.token(task.workspace as string, "read")));
+    const head = await w.fetchFrom("ws", this.remote(task.workspace as string, await this.token(task.workspace as string, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, head) ? null : await w.merge(main, head);
     let commit = head, note = "Ran on your workspace, which already includes main.";
     if (merged?.tree) {
