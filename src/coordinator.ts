@@ -3032,7 +3032,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
           WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status = 'merged'))
           ORDER BY c.updated_at, c.id LIMIT ?`, Date.now(), MERGE_BATCH).toArray().map((r) => r.id as number);
         if (!ids.length) break;
-        const due = this.checks ? this.holdOverBudget(ids) : ids;
+        // A change whose last merge failed or was cut off goes on its own. A batch of several changes to a big
+        // repository can run the object out of memory mid-merge (Dec 5: mergery's own queue, six changes); retrying
+        // the same batch fails the same way until every change in it gives up. One at a time fits.
+        const alone = ids.find((id) => Number(this.meta(`merge_attempts:${id}`) ?? 0) > 0);
+        const batch = alone ? [alone] : ids;
+        const due = this.checks ? this.holdOverBudget(batch) : batch;
         if (!due.length) continue;
         this.mergeDeadline = Date.now() + MERGE_PASS_MS;
         try {
