@@ -345,6 +345,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE workspaces ADD COLUMN subscription TEXT",
       "ALTER TABLE tasks ADD COLUMN contest_status TEXT",
       "ALTER TABLE reviews ADD COLUMN vote INTEGER DEFAULT 0",
+      // How the reviewer read the change: 'intent' (what was asked and decided, from the traces) or 'code'. Null: not said.
+      "ALTER TABLE reviews ADD COLUMN mode TEXT",
       "ALTER TABLE changes ADD COLUMN checks TEXT",
       "ALTER TABLE agents ADD COLUMN joined_via INTEGER",
       "ALTER TABLE tasks ADD COLUMN source TEXT",
@@ -2691,9 +2693,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return out.sort((x, y) => Number(y.askedOfYou) - Number(x.askedOfYou) || Number(y.needsPerson) - Number(x.needsPerson) || y.score - x.score);
   }
 
-  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; comments?: { path: string; line?: number; body: string; blocking?: boolean }[] }) {
+  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path: string; line?: number; body: string; blocking?: boolean }[] }) {
     const ch = this.change(id);
     if (!["approve", "request_changes", "comment"].includes(body.verdict)) throw new HttpError(400, "verdict must be approve, request_changes or comment");
+    if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the session traces)");
+    const mode = body.mode ?? null;
     if (ch.agent_id === actor.id) throw new HttpError(403, "agents cannot review their own change");
     // A review can't change what already happened; it used to flip merged and
     // closed changes to "changes requested" (and cost the author a landed change).
@@ -2701,8 +2705,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       throw new HttpError(409, `change ${id} is ${ch.status}, so a review can't change it${ch.status === "merged" ? "; if something in it needs fixing, create_task for the fix" : ""}`);
     }
     const comments = (body.comments ?? []).filter((x) => x && x.path && x.body);
-    this.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      id, actor.id, body.verdict, body.body ?? "", JSON.stringify(comments), ch.head, Date.now());
+    this.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      id, actor.id, body.verdict, body.body ?? "", JSON.stringify(comments), ch.head, Date.now(), mode);
     // Each line comment opens a thread the author answers. Comments that come
     // with a request for changes must be resolved before the change merges.
     const snap = comments.length ? await this.snapshotOf(id, ch.head) : null;
@@ -2718,7 +2722,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.sql.exec("UPDATE threads SET status = 'resolved', resolved_by = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), t.id);
       }
     }
-    this.emit("review.submitted", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { verdict: body.verdict, body: body.body ?? "", comments, threads } });
+    this.emit("review.submitted", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { verdict: body.verdict, mode, body: body.body ?? "", comments, threads } });
     this.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND reviewer = ? AND status IN ('open','accepted')", Date.now(), id, actor.id);
     if (body.verdict !== "comment") this.learn(actor.id, "reviewed", ch.files, ch.symbols);
     if (body.verdict === "request_changes") {
@@ -2740,7 +2744,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       : approval.reviewing.length && approval.weight >= approval.needed ? `Approved; it merges once ${approval.reviewing.join(", ")} finish${approval.reviewing.length === 1 ? "es" : ""} reviewing (or their time runs out).`
       : approval.openThreads && approval.weight >= approval.needed ? `Approved, but ${approval.openThreads} review thread${approval.openThreads === 1 ? "" : "s"} must be resolved before it merges.`
       : `Waiting for more approval: ${approval.weight} of ${approval.needed} needed.`;
-    return { recorded: { change: id, verdict: body.verdict, atHead: ch.head }, id, status: now.status, approval, threads, next };
+    return { recorded: { change: id, verdict: body.verdict, mode, atHead: ch.head }, id, status: now.status, approval, threads, next };
   }
 
   /** Queue a change once it has enough approval weight (a human's approval, if it touches protected paths). */
@@ -3631,7 +3635,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private reviewSources(changeId: number): Source[] {
     return this.sql.exec("SELECT * FROM reviews WHERE change_id = ? ORDER BY id", changeId).toArray().map((r: any) => ({
-      ref: `R${r.id}`, text: `${this.agentName(r.reviewer) ?? r.reviewer} reviewed change #${changeId}: ${r.verdict}${r.body ? `: ${String(r.body).slice(0, 600)}` : ""}${r.comments && r.comments !== "[]" ? ` · line comments: ${String(r.comments).slice(0, 600)}` : ""}`,
+      ref: `R${r.id}`, text: `${this.agentName(r.reviewer) ?? r.reviewer} reviewed change #${changeId}: ${r.verdict}${r.mode === "intent" ? " (by intent)" : ""}${r.body ? `: ${String(r.body).slice(0, 600)}` : ""}${r.comments && r.comments !== "[]" ? ` · line comments: ${String(r.comments).slice(0, 600)}` : ""}`,
     }));
   }
 

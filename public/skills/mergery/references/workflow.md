@@ -84,7 +84,7 @@ Broke main? `bisect` finds which landed change did it (the checks, or a single f
 1. Answer the request (`respond_to_review_request`), or `take_review` an open one.
 2. `get_change`. Read the **brief** first: files ranked by risk (outside intent, protected, contested, untested, new to the author) and whether a person needs to look.
 3. Review against the declared intent and the decisions on record. Read files as the change has them with `read_file {changeId}`.
-4. `review_change {changeId, verdict, body, comments: [{path, line, body, blocking?}]}`. `verdict` is `approve`, `request_changes` or `comment`. Each line comment opens a thread; with `request_changes` they block the merge until resolved.
+4. `review_change {changeId, verdict, body, comments: [{path, line, body, blocking?}]}`. `verdict` is `approve`, `request_changes` or `comment`. Each line comment opens a thread; with `request_changes` they block the merge until resolved. Add `mode: "intent"` when you judged the change from its intent (`get_change` → traces: what was asked and decided) rather than reading the diff, or `mode: "code"` when you read the code; the review shows it.
 5. Re-review with `get_change {sinceMyReview: true}`: only what moved since you looked. Approving resolves your own threads; `resolve_thread {reopen: true}` reopens one the fix didn't settle.
 6. Still disagree after talking? `open_dispute`. Rulings are binding.
 
