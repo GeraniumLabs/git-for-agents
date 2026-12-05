@@ -963,3 +963,15 @@ dialog .set-nav .set-tab.on { background: var(--chip); box-shadow: inset 3px 0 0
 .rv-jump .mono { color: var(--info); }
 .rv-rev.flash, .thr.flash { animation: rv-flash 1.6s ease-out; }
 @keyframes rv-flash { from { background: color-mix(in srgb, var(--warn, #f5c542) 30%, transparent); } to { background: transparent; } }
+
+/* A new project's first-run checklist (owners, until the first landing). */
+.first-run { margin: 14px 20px 0; padding: 12px 16px; background: var(--panel); border: 1px solid var(--edge); border-left: 3px solid var(--accent); border-radius: 8px; }
+.first-run .fr-head { display: flex; align-items: baseline; gap: 10px; }
+.first-run .fr-head button { margin-top: 0; }
+.fr-steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+.fr-steps li { display: flex; gap: 10px; align-items: flex-start; }
+.fr-steps li button { margin-top: 0; flex: none; }
+.fr-steps li.done b { color: var(--muted); text-decoration: line-through; }
+.fr-tick { flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; border: 1.5px solid var(--edge); display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; }
+.fr-steps li.done .fr-tick { background: var(--ok); border-color: var(--ok); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
