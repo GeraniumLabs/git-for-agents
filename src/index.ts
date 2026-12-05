@@ -66,6 +66,18 @@ function mailInvite(env: Env, origin: string, to: string, m: InviteMail): Promis
   return sendInvite(env, (what, body) => orgCall(env, "POST", what, body), origin, to, m);
 }
 
+/**
+ * The link in a "you were added" email: a one-time join link made for the login the owner added, so the
+ * person reading it gets in under the GitHub account they really sign in with, even if that login was
+ * mistyped. Falls back to plain `fallback` (the project or org page) if the link can't be made.
+ */
+async function addedLink(env: Env, origin: string, where: { project: string } | { slug: string }, role: OrgRole, email: string, forLogin: string, by: string, fallback: string): Promise<string> {
+  const res = await orgCall(env, "POST", "email-invites", { ...where, email, role, by, for_login: forLogin, ...("project" in where ? { by_project_owner: true } : {}) }).catch(() => null);
+  if (!res?.ok) return fallback;
+  const i = await res.json<{ code?: string }>().catch(() => ({} as { code?: string }));
+  return i.code ? `${origin}/?invite=${i.code}` : fallback;
+}
+
 /** An address the inviter typed, if any: undefined when none, null when it isn't one. */
 function typedEmail(v: unknown): string | null | undefined {
   const e = String(v ?? "").trim().toLowerCase();
@@ -576,7 +588,9 @@ export default {
       // Someone new hears about it, at the address the owner typed or the one they saved on their account (never shown here).
       const to = added ? typed ?? saved ?? null : null;
       const who = String(item ?? body.login ?? "").replace(/^@/, "");
-      const mail = to ? await mailInvite(env, url.origin, to, { by: user.login, kind: "org", name: orgName ?? slug, role: body.role === "owner" ? "owner" : "member", link: `${url.origin}/#org/${slug}`, added: true, login: who }) : undefined;
+      const role: OrgRole = body.role === "owner" ? "owner" : "member";
+      const link = to ? await addedLink(env, url.origin, { slug }, role, to, who, login, `${url.origin}/#org/${slug}`) : "";
+      const mail = to ? await mailInvite(env, url.origin, to, { by: user.login, kind: "org", name: orgName ?? slug, role, link, added: true, login: who }) : undefined;
       return Response.json(mail ? { ...o, mail: { sent: mail.sent, reason: mail.reason, to: typed && mail.sent ? typed : undefined } } : o);
     }
 
@@ -637,7 +651,9 @@ export default {
       const saved = typed ? null : await orgCall(env, "GET", "person", {}, `login=${encodeURIComponent(who)}`).then((r) => r.json<{ email: string | null }>()).then((p) => p.email).catch(() => null);
       const to = typed ?? saved;
       if (!to || !user) return res;
-      const mail = await mailInvite(env, url.origin, to, { by: user.login, kind: "project", name: pm[1], role: body.owner ? "owner" : "member", link: `${url.origin}/?project=${pm[1]}`, added: true, login: who });
+      const role: OrgRole = body.owner ? "owner" : "member";
+      const link = await addedLink(env, url.origin, { project: pm[1] }, role, to, who, user.login.toLowerCase(), `${url.origin}/?project=${pm[1]}`);
+      const mail = await mailInvite(env, url.origin, to, { by: user.login, kind: "project", name: pm[1], role, link, added: true, login: who });
       const members = await res.json();
       return Response.json(members, { headers: { "x-loom-mail": encodeURIComponent(JSON.stringify({ sent: mail.sent, reason: mail.reason, to: typed && mail.sent ? typed : undefined })) } });
     }

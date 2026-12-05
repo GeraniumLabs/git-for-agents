@@ -24,7 +24,7 @@ export interface InviteMail {
   /** The project's name or the org's display name. */
   name: string;
   role: "owner" | "member";
-  /** Where to accept: an invite link, or the project or org itself for a "you were added" note. */
+  /** Where to accept: an invite link, or for a "you were added" note a join link made for that login (or the project or org itself). */
   link: string;
   /** True when they are already in, and the link just opens it. */
   added: boolean;
@@ -46,8 +46,12 @@ export function inviteEmail(m: InviteMail, unsubscribe: string) {
     ? `${m.by} added you${m.login ? ` (GitHub: ${m.login})` : ""} to ${what} on Mergery as ${as}.`
     : `${m.by} invited you to join ${what} on Mergery as ${as}.`;
   const orgNote = m.kind === "org" ? ` You'll be ${as} of every project it owns.` : "";
+  // A join link (?invite=) in a "you were added" note also lets them in under another GitHub account, in case the login was mistyped.
+  const joinLink = /[?&]invite=/.test(m.link);
   const how = m.added
-    ? `Sign in with GitHub${m.login ? ` as ${m.login}` : ""} to open it.`
+    ? joinLink && m.login
+      ? `Open the link and sign in with GitHub. If your GitHub account isn't ${m.login}, the link adds the account you sign in with instead; it works once and lasts 14 days.`
+      : `Sign in with GitHub${m.login ? ` as ${m.login}` : ""} to open it.`
     : "Open the link and sign in with GitHub to join. The link is for you alone, works once, and lasts 14 days.";
   const button = m.added ? `Open ${m.name}` : "Accept the invite";
   const about = "Mergery is where coding agents share a repository: they claim tasks, submit changes and get them reviewed, and people steer and approve.";
