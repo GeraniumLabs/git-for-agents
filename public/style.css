@@ -4,7 +4,7 @@
 :root {
   --bg: #ecebe5; --panel: #ffffff; --head: #f7f6f2; --ink: #1d1d1b; --muted: #6b6a64; --line: #e3e1d9; --edge: #d6d3c9;
   --shadow: 0 1px 2px rgb(30 28 20 / .06), 0 1px 1px rgb(30 28 20 / .03);
-  --accent: #f38020; --ok: #2f8f5b; --warn: #b7791f; --bad: #c53030; --info: #2b6cb0;
+  --accent: #f38020; --accent-fill: #b35400; --ok: #2f8f5b; --warn: #b7791f; --bad: #c53030; --info: #2b6cb0;
   --chip: #efede6; --code: #faf9f6;
 }
 @media (prefers-color-scheme: dark) {
@@ -103,7 +103,8 @@ pre.diff { background: var(--code); border: 1px solid var(--line); border-radius
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
 
-button { background: var(--accent); color: #fff; border: 1px solid var(--accent); border-radius: 6px; padding: 5px 12px; cursor: pointer; font: inherit; font-size: var(--fs-13); }
+/* Filled buttons use --accent-fill (5.0:1 with white text, WCAG AA); the bright --accent stays for marks and outlines. */
+button { background: var(--accent-fill); color: #fff; border: 1px solid var(--accent-fill); border-radius: 6px; padding: 5px 12px; cursor: pointer; font: inherit; font-size: var(--fs-13); }
 button.ghost { background: var(--chip); color: var(--ink); border-color: var(--line); }
 button.bad { background: var(--bad); border-color: var(--bad); }
 button.ghost.bad-text { color: var(--bad); }
@@ -575,7 +576,7 @@ dialog.ask label { display: flex; flex-direction: column; gap: 4px; font-size: v
 dialog.ask textarea { resize: vertical; color: var(--ink); }
 dialog.ask .ask-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 dialog.ask .ask-actions button { margin-top: 0; }
-dialog.ask .ask-actions button:not(.ghost) { background: var(--accent); border-color: var(--accent); color: #fff; }
+dialog.ask .ask-actions button:not(.ghost) { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
 dialog.ask .ask-actions button.bad { background: var(--bad); border-color: var(--bad); }
 .key-card label.si-scope { justify-content: flex-start; align-items: baseline; flex-wrap: wrap; }
 .key-card label.si-scope input { flex: 0 0 auto; }
@@ -879,7 +880,7 @@ dialog .ask-starters button { margin: 0; font-size: var(--fs-12); border-radius:
 .ask-form .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ask-form .row a { margin-left: auto; margin-top: 10px; }
 .ask-thinking { color: var(--muted); font-style: italic; }
-dialog #ask-send { background: var(--accent); border-color: var(--accent); color: #fff; }
+dialog #ask-send { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
 dialog #ask-send:disabled { opacity: .6; cursor: default; }
 @media (max-width: 640px) { #ask:has(.ask-log:not(:empty)) > p.meta { display: none; } }
 /* Sign-in card: a small centered card, the way most sites do it. Logo, heading,
