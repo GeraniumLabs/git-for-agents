@@ -307,6 +307,15 @@ pre.copy { white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-src { padding: 8px 0; }
 .code-src .cl { display: block; padding-right: 16px; }
 .code-src .cl:hover { background: var(--chip); }
+/* Blame: who last touched each block, beside the lines. */
+.code-src.blamed .cl { display: flex; padding-right: 0; }
+.code-src.blamed .cc { flex: 1; padding-right: 16px; white-space: pre; }
+.code-src .bl { flex: none; width: 26ch; padding: 0 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: ui-sans-serif, system-ui, sans-serif; font-size: var(--fs-11_5); border-right: 1px solid var(--line); }
+.code-src .bk-odd .bl { background: var(--chip); }
+.code-src .bl a { color: var(--info); text-decoration: none; }
+.code-src .bl a:hover { text-decoration: underline; }
+.code-src .bl-meta { color: var(--muted); margin-left: 6px; }
+@media (max-width: 760px) { .code-src .bl { width: 14ch; } .code-src .bl-meta { display: none; } }
 .code-src .ln::before { content: attr(data-ln); display: inline-block; width: 4.5em; padding-right: 1.2em; text-align: right; color: var(--muted); user-select: none; }
 .code-readme { padding: 14px 18px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-13); }
 @media (max-width: 760px) { .code-grid { grid-template-columns: 1fr; } .code-side { position: static; max-height: 40vh; } .code-grid.reading .code-side { order: 2; } .code-src .ln::before { width: 3em; padding-right: .8em; } }
