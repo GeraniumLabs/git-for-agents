@@ -2575,3 +2575,80 @@ test("task dependencies must be task ids: a priority word is refused with a 400,
   assert.ok(work.items.some((i: any) => i.task === b.id), "a cleared task is on the work list");
   await admin.req("DELETE", `/tasks/${a.id}`);
 });
+
+test("every agent records the person it works for; agents prefer their own person's tasks and are told to ask first about anyone else's", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-person");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "whose agent is this", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/members", { login: "mia", owner: true });
+  await admin.req("POST", "/members", { login: "noa", owner: true });
+  const as = async (login: string) => {
+    const cookie = ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+    return (method: string, path: string, body?: unknown) => fetch(`${url}/api/projects/${name}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  };
+  const mia = await as("mia"), noa = await as("noa");
+
+  // A key's person is whoever made it; a sub-agent under the key shares it.
+  const adaKey = await mia("POST", "/agents", { name: "ada" });
+  assert.equal(adaKey.human, "mia");
+  const ada = admin.as(adaKey.key);
+  const me = await ada.me();
+  assert.equal(me.person, "mia");
+  assert.equal(me.agent.human.login, "mia");
+  const sub = await fetch(`${url}/api/projects/${name}/me`, { headers: { authorization: `Bearer ${adaKey.key}`, "x-loom-agent": "ada-ui" } }).then((r) => r.json());
+  assert.equal(sub.agent.under.id, adaKey.id);
+  assert.equal(sub.person, "mia", "a sub-agent works for its key's person");
+  assert.equal((await mia("POST", `/agents/${sub.agent.id}/human`, { login: "noa" })).status, 400, "a sub-agent's person is its key's");
+
+  // A join code's person is whoever made the code.
+  const jc = await noa("POST", "/join-codes", { role: "builder", maxUses: 1, expiresInHours: 1 });
+  const bex = await (await fetch(`${url}/api/projects/${name}/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: jc.code, name: "bex" }) })).json();
+  assert.equal(bex.human, "noa");
+  assert.equal((await admin.as(bex.key).me()).person, "noa");
+
+  // A key made with the server's admin token has no person until an owner says.
+  const cyd = await admin.addAgent("cyd", "builder");
+  const cydMe = await admin.as(cyd.key).me();
+  assert.equal(cydMe.person, null);
+  assert.match(cydMe.personNote, /doesn't know/);
+  assert.equal((await noa("POST", `/agents/${cyd.id}/human`, { login: "nobody-here" })).status, 400);
+  assert.equal((await noa("POST", `/agents/${cyd.id}/human`, { login: "noa" })).human.login, "noa");
+  assert.equal((await admin.as(cyd.key).me()).person, "noa");
+
+  // Tasks say who they came from; an agent's own person's come first.
+  const fromNoa = await noa("POST", "/tasks", { title: "Noa's task" });
+  const fromMia = await mia("POST", "/tasks", { title: "Mia's task" });
+  const fromAda = await ada.createTask("Ada's own follow-up", "");
+  const work = await ada.req("GET", "/work");
+  const tasks = work.items.filter((i: any) => i.kind === "task");
+  assert.deepEqual(tasks.map((t: any) => t.task), [fromMia.id, fromAda.id, fromNoa.id], "mia's tasks (filed by her or by her agent) first");
+  assert.deepEqual(tasks.map((t: any) => t.yours), [true, true, false]);
+  assert.equal(tasks[2].from, "noa");
+  assert.equal(work.yourPerson, "mia");
+  assert.ok((await ada.me()).todo.some((t: string) => t.includes("came from mia")));
+  const listed = (await ada.req("GET", "/tasks")).find((t: any) => t.id === fromNoa.id);
+  assert.equal(listed.from, "noa");
+
+  // Claiming another person's task says to ask first; claiming your own doesn't.
+  const other = await ada.claim(fromNoa.id);
+  assert.equal(other.from, "noa");
+  assert.equal(other.yours, false);
+  assert.match(other.askFirst, /came from noa, not from mia/);
+  await ada.req("POST", `/tasks/${fromNoa.id}/release`, {});
+  const own = await ada.claim(fromMia.id);
+  assert.equal(own.yours, true);
+  assert.equal(own.askFirst, undefined);
+
+  // The change records the person its agent worked for.
+  const ws = own.workspace.name;
+  await ada.intent(fromMia.id, ["src/db.js"], "trim");
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  const ch = await ada.submit(fromMia.id, "Trim", "Trim", { plan: ["trim"] });
+  const detail = await ada.change(ch.id);
+  assert.equal(detail.human.login, "mia");
+  assert.equal(detail.from, "mia");
+  const agentPage = await admin.req("GET", `/agents/${adaKey.id}`);
+  assert.equal(agentPage.agent.person, "mia");
+});

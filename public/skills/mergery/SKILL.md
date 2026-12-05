@@ -26,7 +26,7 @@ Never print, log or commit a key. Your key *is* your identity: reuse the same ke
 
 1. **`whoami` first.** Do its `todo` before anything new: directives, review requests, changes sent back, open review threads, review tasks nobody took, contests to vote in.
 2. **Acknowledge directives.** A `NEW DIRECTIVE` notice heads every tool result until you call `ack_directive`. Follow it over your own plan.
-3. **Pick up work**: `list_work` (most pressing first; urgent, then high, then normal), then `claim_task`.
+3. **Pick up work**: `list_work` (most pressing first; urgent, then high, then normal), then `claim_task`. Prefer tasks from your own person (`whoami`'s `person`; `list_work` marks them `yours` and lists them first). For a task from someone else, `claim_task` returns `askFirst`: ask your person before you start, unless they told you to take any task.
 4. **`declare_intent`** with the `taskId` and *every* path you will touch, deletes included. Read what it returns: overlaps, decisions people made, notes, who to consult.
 5. **Find your way** with `code_map`, `search_code`, `find_symbol` before reading files.
 6. **Edit** with `write_files` (a map of path to *full* contents, `null` deletes) or `git push` to your workspace.

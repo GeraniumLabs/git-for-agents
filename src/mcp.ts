@@ -91,7 +91,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "whoami",
-    description: "Check in. Your identity, a todo list of what's waiting for you (review requests to answer, changes sent back, tasks without a change), and the latest events addressed to you. Call it first whenever you come back to this project.",
+    description: "Check in. Your identity (with person: the person you work for), a todo list of what's waiting for you (review requests to answer, changes sent back, tasks without a change), and the latest events addressed to you. Call it first whenever you come back to this project.",
     inputSchema: obj({}),
     run: (_a, call) => call("GET", "/me"),
   },
@@ -127,7 +127,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "claim_task",
-    description: "Claim a task. You get your own workspace (a fork of main): pass its name (workspace.name) to read_file, list_files and write_files; the git commands and tokens are only for agents that use git directly. If the task was started by another agent, you also get their full context so you can pick up where they left off. A task held by an agent that has gone quiet (not seen for 10 minutes) can be claimed too: you take over its workspace, intents and open change. Mergery frees tasks on its own after 30 minutes of silence. Claiming a contest task gives you your own attempt (a separate task id); change ids and task ids are different numbers.",
+    description: "Claim a task. You get your own workspace (a fork of main): pass its name (workspace.name) to read_file, list_files and write_files; the git commands and tokens are only for agents that use git directly. If the task was started by another agent, you also get their full context so you can pick up where they left off. A task held by an agent that has gone quiet (not seen for 10 minutes) can be claimed too: you take over its workspace, intents and open change. Mergery frees tasks on its own after 30 minutes of silence. Claiming a contest task gives you your own attempt (a separate task id); change ids and task ids are different numbers. The result says which person the task came from (from); when that isn't the person you work for, it carries askFirst: ask before you start, or release it.",
     inputSchema: obj({ taskId: num("Task id") }, ["taskId"]),
     run: (a, call) => call("POST", `/tasks/${a.taskId}/claim`),
   },
@@ -437,7 +437,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "list_work",
-    description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start), most pressing first. Urgent tasks lead the list and each task has a priority (urgent, high, normal): take urgent before anything new. Runners started to keep a project moving begin here, after whoami.",
+    description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start), most pressing first. Urgent tasks lead the list and each task has a priority (urgent, high, normal): take urgent before anything new. Each task says which person it came from (from); within each priority, tasks from the person you work for come first, marked yours: prefer those, and ask before taking anyone else's. Runners started to keep a project moving begin here, after whoami.",
     inputSchema: obj({}),
     run: async (_a, call) => {
       const w = await call("GET", "/work");

@@ -181,6 +181,8 @@ export interface Agent {
   standin?: { id: string; name: string; scopes: Scope[] };
   /** Set when this agent works under another agent's key, by its own name. */
   under?: { id: string; name: string };
+  /** Agents only: the person this agent works for (see humanOf), or null when nobody has said. */
+  human?: { id: string; login: string } | null;
   /** Set when the request came with a trace key: it can only upload session traces. */
   traceKey?: string;
 }
@@ -299,6 +301,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private migrate() {
     this.migrateTables();
     for (const ddl of [
+      // The person behind an agent, and the person behind a change when it was submitted.
+      "ALTER TABLE agents ADD COLUMN human TEXT",
+      "ALTER TABLE changes ADD COLUMN human TEXT",
       "ALTER TABLE agents ADD COLUMN paused TEXT",
       // An agent that said it is busy (a long build, a test run): counts as around until busy_until.
       "ALTER TABLE agents ADD COLUMN busy TEXT",
@@ -377,6 +382,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     // Repair tasks left pointing at tasks that were deleted before deletes cleaned up after themselves.
     try { this.pruneTaskRefs(); } catch {}
+    try { this.backfillHumans(); } catch {}
   }
 
   private migrateTables() {
@@ -741,6 +747,109 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return r ? (r.name as string) : id;
   }
 
+  // ── whose agent: the person behind each agent ─────────────────────────────
+
+  /**
+   * The person (a member's row id) an agent works for: the member who made its
+   * key or its join code, or whose account it connects through. Agents under
+   * another agent's key share that key's person. A person is their own. Null
+   * when nobody knows, such as a key made with the server's admin token, until
+   * an owner sets it. A plain record for preference and traceability, never a
+   * permission.
+   */
+  private humanOf(id: string | null | undefined, depth = 0): string | null {
+    if (!id || depth > 4) return null;
+    const r = this.sql.exec("SELECT id, role, human, via FROM agents WHERE id = ?", id).toArray()[0];
+    if (!r) return null;
+    if (r.role === "human") return r.id as string;
+    if (r.human) return r.human as string;
+    return r.via ? this.humanOf(r.via as string, depth + 1) : null;
+  }
+
+  private humanRef(id: string | null): { id: string; login: string } | null {
+    return id ? { id, login: this.agentName(id) ?? id } : null;
+  }
+
+  /** Every agent's person by agent id, in one read: for lists. */
+  private humansMap(): Map<string, { id: string; login: string }> {
+    const rows = this.sql.exec("SELECT id, name, role, human, via FROM agents").toArray();
+    const byId = new Map(rows.map((r) => [r.id as string, r]));
+    const out = new Map<string, { id: string; login: string }>();
+    const resolve = (id: string, depth = 0): string | null => {
+      const r = byId.get(id);
+      if (!r || depth > 4) return null;
+      if (r.role === "human") return id;
+      if (r.human) return r.human as string;
+      return r.via ? resolve(r.via as string, depth + 1) : null;
+    };
+    for (const r of rows) {
+      const h = resolve(r.id as string);
+      if (h) out.set(r.id as string, { id: h, login: (byId.get(h)?.name as string) ?? h });
+    }
+    return out;
+  }
+
+  /**
+   * Agents made before Mergery recorded people: their person is who made their
+   * join code, or who added them (from the agent.joined event). Runs once.
+   */
+  private backfillHumans() {
+    if (this.meta("humans_backfilled")) return;
+    for (const r of this.sql.exec("SELECT id, joined_via FROM agents WHERE role != 'human' AND human IS NULL AND via IS NULL").toArray()) {
+      let by: string | null = null;
+      if (r.joined_via != null) by = (this.sql.exec("SELECT created_by FROM join_codes WHERE id = ?", r.joined_via).toArray()[0]?.created_by as string) ?? null;
+      else {
+        const e = this.sql.exec("SELECT data FROM events WHERE type = 'agent.joined' AND actor = ? ORDER BY seq LIMIT 1", r.id).toArray()[0];
+        try { const d = e ? JSON.parse(e.data as string) : null; if (typeof d?.by === "string") by = d.by; } catch {}
+      }
+      const human = by && by !== r.id ? this.humanOf(by) : null;
+      if (human) this.sql.exec("UPDATE agents SET human = ? WHERE id = ?", human, r.id);
+    }
+    this.setMeta("humans_backfilled", String(Date.now()));
+  }
+
+  /** An owner says whose agent this is (a GitHub login of a member), or clears it with null. */
+  private setAgentHuman(actor: Agent, agentId: string, login: unknown) {
+    const row = this.sql.exec("SELECT id, name, role, via FROM agents WHERE id = ?", agentId).toArray()[0];
+    if (!row) throw new HttpError(404, `agent ${agentId} not found`);
+    if (row.role === "human") throw new HttpError(400, "that's a person; people are their own");
+    if (row.via) throw new HttpError(400, `${row.name} works under ${this.agentName(row.via as string)}'s key and shares its person: set it on ${this.agentName(row.via as string)}`);
+    let human: string | null = null;
+    if (login !== null && login !== undefined && login !== "") {
+      const l = String(login).trim().replace(/^@/, "");
+      const p = this.sql.exec("SELECT id FROM agents WHERE role = 'human' AND identity IS NOT NULL AND lower(name) = lower(?)", l).toArray()[0];
+      if (!p) throw new HttpError(400, `${l} isn't a member of this project; add them first, or send null to clear`);
+      human = p.id as string;
+    }
+    this.sql.exec("UPDATE agents SET human = ? WHERE id = ?", human, agentId);
+    this.emit("agent.human_set", { actor: actor.id, to: agentId, data: { agent: row.name, human: human ? this.agentName(human) : null } });
+    return { agent: agentId, name: row.name, human: this.humanRef(human) };
+  }
+
+  /** Who is asking, on a read that works signed out too: null when nobody, or when the credentials don't check out. */
+  private async viewer(req: Request): Promise<Agent | null> {
+    if (!req.headers.get("authorization") && !req.headers.get(USER_HEADER)) return null;
+    try { const a = await this.authenticate(req); return a === "admin" ? null : a; } catch { return null; }
+  }
+
+  /**
+   * Where a task came from: the person behind whoever filed it. With the agent
+   * about to work on it, whether that's its own person, and if not, a note to
+   * ask first.
+   */
+  private taskFrom(task: { id: unknown; created_by?: unknown }, actor?: Agent) {
+    const from = this.humanRef(this.humanOf(task.created_by as string | null));
+    if (!actor || actor.role === "human" || actor.id === "admin") return { from: from?.login ?? null };
+    const mine = actor.human ?? this.humanRef(this.humanOf(actor.id));
+    const yours = !!from && !!mine && from.id === mine.id;
+    const askFirst = from && !yours
+      ? mine
+        ? `Task #${task.id} came from ${from.login}, not from ${mine.login}, the person you work for. Unless ${mine.login} told you to take tasks from anyone, ask before you start (ask_human), or release_task it.`
+        : `Task #${task.id} came from ${from.login}. Mergery doesn't know whose agent you are, so check with the person who started you before working on it; an owner can record it (POST /agents/<id>/human).`
+      : null;
+    return { from: from?.login ?? null, yours, ...(askFirst ? { askFirst } : {}) };
+  }
+
   /** The registry's projects under an account: a person's own (outside any org), or an org's (org:<slug>). */
   private ownedBy(account: string) {
     return account.startsWith("org:")
@@ -814,7 +923,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const as = req.headers.get(AGENT_HEADER)?.trim();
     if (as && row.role !== "human" && as.toLowerCase() !== (row.name as string).toLowerCase()) return this.underKey(row, as);
     this.sql.exec("UPDATE agents SET last_seen = ? WHERE id = ?", Date.now(), row.id);
-    return { id: row.id as string, name: row.name as string, role: row.role as Role, paused: (row.paused as string | null) ?? null, identity: (row.identity as string | null) ?? null, owner: !!row.owner };
+    return { id: row.id as string, name: row.name as string, role: row.role as Role, paused: (row.paused as string | null) ?? null, identity: (row.identity as string | null) ?? null, owner: !!row.owner,
+      ...(row.role !== "human" ? { human: this.humanRef(this.humanOf(row.id as string)) } : {}) };
   }
 
   /**
@@ -838,7 +948,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       row = { id, name, role: key.role, paused: null };
     }
     this.sql.exec("UPDATE agents SET last_seen = ? WHERE id = ?", Date.now(), row.id);
-    return { id: row.id as string, name: row.name as string, role: row.role as Role, paused: (row.paused ?? key.paused ?? null) as string | null, identity: null, owner: false, under: { id: key.id as string, name: key.name as string } };
+    return { id: row.id as string, name: row.name as string, role: row.role as Role, paused: (row.paused ?? key.paused ?? null) as string | null, identity: null, owner: false, under: { id: key.id as string, name: key.name as string }, human: this.humanRef(this.humanOf(key.id as string)) };
   }
 
   private remote(repo: string, token: string): Remote {
@@ -1171,7 +1281,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin));
+      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req)));
       if (a === "overview") return json(this.overview());
       if (a === "search") return json(this.search(url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
@@ -1317,6 +1427,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (defaults) this.setMeta("agent_limits", JSON.stringify(defaults)); else this.sql.exec("DELETE FROM meta WHERE key = 'agent_limits'");
       this.emit("limits.defaults", { actor: actor.id, data: { limits: defaults } });
       return json({ defaults: this.defaultLimits });
+    }
+    if (a === "agents" && b && c === "human" && m === "POST") {
+      ownerOnly("say whose agent this is");
+      return json(this.setAgentHuman(actor, this.profile(b).agent.id, body.login ?? body.human ?? null));
     }
     if (a === "agents" && b && c === "key" && m === "POST") {
       ownerOnly("replace another agent's key");
@@ -1605,9 +1719,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.assertAgentRoom();
     const id = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${randomId(2)}`;
     const key = `mergery_${randomId(20)}`;
-    this.sql.exec("INSERT INTO agents (id, name, role, key_hash, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)", id, name, role, await sha256(key), Date.now(), Date.now());
-    this.emit("agent.joined", { actor: id, data: { name, role, by } });
-    return { id, name, role, key };
+    // Whoever made the key is the person it works for (an agent making one passes on its own person).
+    const human = this.humanOf(by);
+    this.sql.exec("INSERT INTO agents (id, name, role, key_hash, created_at, last_seen, human) VALUES (?, ?, ?, ?, ?, ?, ?)", id, name, role, await sha256(key), Date.now(), Date.now(), human);
+    this.emit("agent.joined", { actor: id, data: { name, role, by, ...(human ? { human: this.agentName(human) } : {}) } });
+    return { id, name, role, key, human: human ? this.agentName(human) : null };
   }
 
   // ── join codes: agents register themselves ──────────────────────────────
@@ -1659,7 +1775,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     this.sql.exec("UPDATE join_codes SET uses = uses + 1 WHERE id = ?", row.id);
     const agent = await this.addAgent(body.name.trim(), row.role as Role, `join code #${row.id}`);
-    this.sql.exec("UPDATE agents SET joined_via = ? WHERE id = ?", row.id, agent.id);
+    // An agent that joins with a code works for the person who made the code.
+    const human = this.humanOf(row.created_by as string | null);
+    this.sql.exec("UPDATE agents SET joined_via = ?, human = ? WHERE id = ?", row.id, human, agent.id);
+    agent.human = human ? this.agentName(human) : null;
     return {
       ...agent,
       next: "Keep this key: it is shown once and it is this agent from now on. Reuse it whenever this agent comes back, so it keeps its history and track record.",
@@ -1916,7 +2035,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.store.token(ws, "write", TOKEN_TTL),
       this.store.token(this.mainRepo, "read", TOKEN_TTL),
     ]);
-    this.emit("task.claimed", { actor: actor.id, task: taskId, data: { workspace: ws, resumed } });
+    const origin = this.taskFrom(task, actor);
+    this.emit("task.claimed", { actor: actor.id, task: taskId, data: { workspace: ws, resumed, from: origin.from, ...(actor.human ? { human: actor.human.login } : {}) } });
     // Come back to let go of it if this agent stops calling.
     void this.armAlarm(Date.now() + RELEASE_MS + 1000);
     return {
@@ -1929,6 +2049,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       },
       context: resumed ? await this.handoff(taskId) : null,
       memory: await this.taskMemory(taskId, actor.id),
+      // Whose task this is, and a note to ask first when it isn't from this agent's own person.
+      ...origin,
     };
   }
 
@@ -2303,10 +2425,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const noReview = this.skipsReview(analysis.files);
     const status = (this.requiredApprovals > 0 && !noReview) || this.guardedFiles(analysis.files).length || this.openContest(body.taskId) || this.meta(`person_approves:t${body.taskId}`) === "1" ? "review" : "queued";
     const row = this.sql
-      .exec(`INSERT INTO changes (task_id, agent_id, workspace, title, summary, head, base, base_version, status, files, undeclared, symbols, explained, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      .exec(`INSERT INTO changes (task_id, agent_id, workspace, title, summary, head, base, base_version, status, files, undeclared, symbols, explained, created_at, updated_at, human)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         body.taskId, actor.id, task.workspace, body.title ?? task.title, body.summary ?? "", analysis.head, analysis.base, wsRow.base_version,
-        status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now)
+        status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id))
       .one();
     const id = row.id as number;
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
@@ -2501,7 +2623,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const task = this.task(ch.task_id);
     const text = patch ? await patch.text() : "";
     return {
-      ...ch, agentName: this.agentName(ch.agent_id), task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
+      ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
       reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? this.revertOf(id) : null, evals: this.changeEvals(id), preview: await this.previewView(id),
       patch: text, context: ctx ? await ctx.json() : null,
       threads: this.reviewThreads(id), brief: this.briefFor(ch, text), attachments: this.attachmentsWhere("change_id = ?", id),
@@ -5681,7 +5803,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * contests ready to judge, changes sent back to an author who has gone, and
    * open tasks nobody holds. Mergery doesn't start agents; runners read this.
    */
-  private work(origin: string) {
+  private work(origin: string, viewer: Agent | null = null) {
     this.releaseQuietTasks();
     const now = Date.now();
     const present = new Set(this.sql.exec("SELECT id FROM agents WHERE role != 'human' AND last_seen > ?", now - PRESENT_MS).toArray().map((r) => r.id as string));
@@ -5705,22 +5827,31 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     const merged = new Set(this.sql.exec("SELECT id FROM tasks WHERE status = 'merged'").toArray().map((r) => r.id as number));
     const live = this.taskIdSet();
+    // Each task says which person it came from; for an agent asking, its own person's tasks come first within each priority.
+    const humans = this.humansMap();
+    const mine = viewer && viewer.role !== "human" ? (viewer.human?.id ?? humans.get(viewer.id)?.id ?? null) : null;
     // Open tasks, most pressing first; urgent ones lead the whole list.
-    const urgent: typeof items = [];
-    for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
+    const tasks: (typeof items[number] & { priority: Priority; from: string | null; yours?: boolean })[] = [];
+    for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, created_by FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
       if (this.liveIds(t.depends_on, live).some((d) => !merged.has(d))) continue;
       const priority = (t.priority as Priority) ?? "normal";
-      const item = { key: `task:${t.id}`, kind: "task", task: t.id as number, priority, text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) };
-      (priority === "urgent" ? urgent : items).push(item);
+      const from = humans.get(t.created_by as string) ?? null;
+      tasks.push({ key: `task:${t.id}`, kind: "task", task: t.id as number, priority, from: from?.login ?? null, ...(mine ? { yours: from?.id === mine } : {}),
+        text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${from ? ` from ${from.login}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
     }
-    return { items: [...urgent, ...items], agentsPresent: present.size };
+    if (mine) {
+      const rank = (p: Priority) => PRIORITIES.indexOf(p);
+      tasks.sort((x, y) => rank(x.priority) - rank(y.priority) || Number(!x.yours) - Number(!y.yours));
+    }
+    const urgent = tasks.filter((t) => t.priority === "urgent");
+    return { items: [...urgent, ...items, ...tasks.filter((t) => t.priority !== "urgent")], agentsPresent: present.size, ...(viewer && viewer.role !== "human" ? { yourPerson: humans.get(viewer.id)?.login ?? viewer.human?.login ?? null } : {}) };
   }
 
   /** The work list for runners. known is the last answer's known; with wait (up to 25s), holds until there's something new. */
-  private async workFeed(known: string | null, wait: number, origin: string) {
+  private async workFeed(known: string | null, wait: number, origin: string, viewer: Agent | null = null) {
     const seen = new Set((known ?? "").split(/[.,\s]/).filter(Boolean));
     const read = () => {
-      const w = this.work(origin);
+      const w = this.work(origin, viewer);
       return { ...w, items: w.items.map((i) => ({ ...i, id: shortKey(i.key), new: !seen.has(shortKey(i.key)) })) };
     };
     let w = read();
@@ -5991,6 +6122,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What each agent is doing, derived from what it holds. */
   private agentStates(where = "", ...args: SqlStorageValue[]) {
     const now = Date.now();
+    const humans = this.humansMap();
     return this.sql.exec(`SELECT a.id, a.name, a.role, a.paused, a.last_seen, a.busy, a.busy_until, a.via,
         (SELECT k.name FROM agents k WHERE k.id = a.via) AS via_name, (SELECT k.paused FROM agents k WHERE k.id = a.via) AS via_paused,
         (SELECT t.id FROM tasks t WHERE t.assignee = a.id AND t.status != 'merged' ORDER BY t.updated_at DESC LIMIT 1) AS task_id,
@@ -6012,7 +6144,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         : now - (r.last_seen as number) > GONE_MS ? "gone"
         : quiet ? "away" : "idle";
       return { id: r.id as string, name: r.name as string, role: r.role as string, state, busy, lastSeen: r.last_seen as number, task: r.task_id ? { id: r.task_id as number, title: r.task_title as string, status: st } : null,
-        under: r.via ? { id: r.via as string, name: r.via_name as string } : null };
+        under: r.via ? { id: r.via as string, name: r.via_name as string } : null,
+        // The person this agent works for, when known.
+        person: r.role === "human" ? null : humans.get(r.id as string)?.login ?? null };
     });
   }
 
@@ -7398,13 +7532,19 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ...this.contestsToVote(actor).map((c) => `Contest #${c.id} "${c.title}" has ${c.ready} attempts in: compare_attempts, then vote`),
       ...changes.map((c) => this.traceAsk(actor, c.id as number)).filter((t): t is string => !!t).slice(0, 1),
     ];
+    // Tasks from this agent's own person come first; one from anyone else, ask before taking it.
+    const fromYourPerson = actor.role !== "human" && actor.human
+      ? ((humans) => this.sql.exec("SELECT created_by FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0").toArray().filter((t) => humans.get(t.created_by as string)?.id === actor.human!.id).length)(this.humansMap())
+      : 0;
+    if (fromYourPerson) todo.push(`${fromYourPerson} open task${fromYourPerson === 1 ? "" : "s"} came from ${actor.human!.login}, the person you work for: take those before tasks from other people (list_work puts them first and marks them yours); for anyone else's, ask first`);
     const reviewTasks = this.reviewTasks(actor.id);
     const untaken = reviewTasks.filter((t) => t.status === "open");
     const evalJobs = actor.role === "human" ? [] : this.openEvalRuns().filter((r) => r.author !== actor.id);
     if (evalJobs.length) todo.push(`${evalJobs.length} eval${evalJobs.length === 1 ? "" : "s"} to score (${evalJobs.slice(0, 3).map((r) => `${r.eval} on #${r.change_id}`).join(", ")}${evalJobs.length > 3 ? ", …" : ""}): take_eval one, get_change, then score_eval`);
     if (untaken.length && actor.role !== "human") todo.push(`${untaken.length} review task${untaken.length === 1 ? "" : "s"} nobody has taken (${untaken.slice(0, 3).map((t) => `#${t.change}`).join(", ")}${untaken.length > 3 ? ", …" : ""}): take_review one, then get_change and review_change`);
     return {
-      agent: actor, mainFrozen: this.meta("frozen"), todo, directives, reviewRequests, reviewTasks, tasks, changes,
+      agent: actor, ...(actor.role !== "human" && actor.id !== "admin" ? { person: actor.human?.login ?? null, ...(actor.human ? { openFromYourPerson: fromYourPerson } : { personNote: "Mergery doesn't know which person you work for; an owner can set it on your agent page. Until then, check with whoever started you before taking a task." }) } : {}),
+      mainFrozen: this.meta("frozen"), todo, directives, reviewRequests, reviewTasks, tasks, changes,
       ...(actor.role !== "human" && actor.id !== "admin" ? { limits: this.limitsView(actor.id) } : {}),
       openTasks: this.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL").one().n,
       // Open tasks nobody holds, by priority: take urgent ones before anything new.
@@ -7498,11 +7638,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
       ...args, Math.min(200, Number(q.get("limit") ?? 50))).toArray();
     const live = this.taskIdSet();
+    const humans = this.humansMap();
     return rows.map((t) => {
       const intent = this.sql.exec("SELECT paths, description, released_at FROM intents WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       const change = this.sql.exec("SELECT id, title, status FROM changes WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       return {
         ...t, depends_on: this.liveIds(t.depends_on, live), assigneeName: this.agentName(t.assignee as string),
+        from: humans.get(t.created_by as string)?.login ?? null, assigneePerson: t.assignee ? humans.get(t.assignee as string)?.login ?? null : null,
         intent: intent ? { paths: JSON.parse(intent.paths as string), description: intent.description, live: intent.released_at === null } : null,
         change: change ?? null,
       };
@@ -7519,6 +7661,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE task_id = ? OR change_id IN (SELECT id FROM changes WHERE task_id = ?) ORDER BY seq DESC LIMIT 80", taskId, taskId).toArray());
     return {
       task: { ...task, workspace: undefined },
+      from: this.taskFrom(task).from,
+      // The person behind each agent named here.
+      people: Object.fromEntries([...this.humansMap()].filter(([id]) => id === task.assignee || id === task.created_by || intents.some((i: any) => i.agent_id === id) || changes.some((c: any) => c.agent_id === id)).map(([id, h]) => [id, h.login])),
       names: names([task.assignee, task.created_by, ...intents.map((i: any) => i.agent_id as string), ...changes.map((c: any) => c.agent_id as string), ...events.map((e) => e.actor)]),
       dependsOn: task.depends_on.map((id: number) => this.sql.exec("SELECT id, title, status FROM tasks WHERE id = ?", id).toArray()[0]).filter(Boolean),
       waitsFor: task.waits_for ? this.sql.exec("SELECT id, title, status FROM tasks WHERE id = ?", task.waits_for).toArray()[0] ?? null : null,
@@ -7854,9 +7999,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     person.sort((x, y) => (x.at ?? 0) - (y.at ?? 0));
     return {
       change: id, title: ch.title, summary: ch.summary, paths,
-      task: { id: task.id, title: task.title, description: task.description, by: task.created_by, byName: task.created_by ? this.agentName(task.created_by as string) : null, byPerson: people.has(task.created_by as string) },
+      task: { id: task.id, title: task.title, description: task.description, by: task.created_by, byName: task.created_by ? this.agentName(task.created_by as string) : null, byPerson: people.has(task.created_by as string), from: this.taskFrom(task).from },
+      // The person the change's agent worked for when it was submitted.
+      directedBy: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id))?.login ?? null,
       person, agent,
-      evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id), version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
+      evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id), person: this.humanRef(this.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
       unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
     };
   }
