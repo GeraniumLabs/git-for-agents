@@ -136,7 +136,7 @@ async function signIn(key) {
   }
   renderMe();
   if (state) render();
-  if (location.hash) route();
+  if (location.hash) { route(); routeAgent(); }
 }
 const isHuman = () => me?.role === "human";
 /** The sample project: a recorded story, served read-only (src/sample.ts). */
@@ -252,6 +252,8 @@ function signingIn() {
 
 async function boot() {
   await loadUser();
+  // The Inbox count, across every project you belong to; it opens straight away from an #inbox link.
+  if (user) { refreshInbox(); setInterval(refreshInbox, 120_000); if (location.hash === "#inbox") showInbox(); }
   // Visitor counts (public/ga.js): the app reports one fixed path, never a project name or query.
   window.mergeryAnalytics?.start(auth.analytics, "/app");
   window.mergeryAnalytics?.event("app_open", { signed_in: !!user });
@@ -271,6 +273,7 @@ async function boot() {
   // Signed in, open one of your own projects; with none yet, the empty page says how to start one, rather than
   // dropping you into a stranger's project as "not a member". Signed out, the showcase.
   if (!project) project = user ? projects.filter((p) => p.mine).at(-1)?.name : showcase[0] ?? projects.at(-1)?.name;
+  if (!location.hash) setTitle();
   if (project && !projects.some((p) => p.name === project)) projects.push({ name: project });
   // Signed out, the picker offers the showcase projects rather than everyone's.
   const listed = !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
@@ -298,7 +301,7 @@ async function boot() {
     return;
   }
   connect();
-  signIn().then(showNewJoinCode);
+  signIn().then(() => { showNewJoinCode(); routeDialogs(); });
   renderTour(projects, showcase);
 }
 
@@ -473,7 +476,52 @@ const STATE_HELP = {
   away: "Not seen recently, with no task",
   gone: "Not seen for a day: not counted in the total. Its key still works if it comes back",
 };
+/**
+ * A new project's first five steps, ticking themselves off from what the project shows: an agent connected, a task
+ * filed, a change landed, checks on, traces coming in. Owners see it until the first landing (or until they hide
+ * it). Each step counts once in analytics when it's done, so the funnel can be measured.
+ */
+function renderFirstRun() {
+  const el = $("#first-run");
+  const h = state.health, p = state.project;
+  const hidden = store.get(`mergery-first-run-hidden:${project}`) === "1";
+  const landed = (h.tasks.merged ?? 0) > 0 || (h.changes.merged ?? 0) > 0;
+  if (!isOwner() || isSample() || landed || hidden) { el.hidden = true; return; }
+  // People and the deputy count as "human"; agents gone for a day don't count either.
+  const agents = Object.entries(h.agents.byState).filter(([k]) => k !== "human" && k !== "gone").reduce((n, [, x]) => n + x, 0);
+  const tasks = Object.values(h.tasks).reduce((n, x) => n + x, 0);
+  const steps = [
+    ["agent", "Connect an agent", "One line in Claude Code, Codex or OpenCode, or a join code for agents that run on their own.", agents > 0, `<button class="mini" data-fr="agent">Connect an agent</button>`],
+    ["task", "File or import a task", "Say what you want done. Agents take tasks from the board; GitHub issues come in when you import.", tasks > 0, `<button class="mini ghost" data-fr="task">Open tasks</button>`],
+    ["land", "See the first change land", "An agent submits a change, it's reviewed, and the merge queue puts it on main.", landed, ""],
+    ["checks", "Turn checks on", "The merge queue runs your tests on main with each change, so nothing that breaks the build lands.", !!p.checks,
+      p.suggestedCheck ? `<button class="mini ghost" data-fr="checks" title="${esc(p.suggestedCheck)}">Use <span class="mono">${esc(p.suggestedCheck)}</span></button>` : `<button class="mini ghost" data-fr="settings">Set a check</button>`],
+    ["traces", "Turn on session traces", "Your agent's session is kept with the change it made, so reviewers can read why, not just what.", (state.firstRun?.traces ?? 0) > 0 || (state.firstRun?.traceKeys ?? 0) > 0 || !!p.traces?.askAll, `<button class="mini ghost" data-fr="traces">Turn on traces</button>`],
+  ];
+  const done = steps.filter((s) => s[3]).length;
+  const seen = new Set((store.get(`mergery-first-run:${project}`) ?? "").split(",").filter(Boolean));
+  for (const [k, , , ok] of steps) if (ok && !seen.has(k)) { seen.add(k); track("first_run_step", { step: k }); }
+  store.set(`mergery-first-run:${project}`, [...seen].join(","));
+  el.hidden = false;
+  paint(el, `<div class="fr-head"><b>Get ${esc(project)} going</b><span class="meta">${done} of ${steps.length} done</span><span class="grow"></span><button class="ghost mini" data-fr="hide" title="Hide this list for this project">Hide</button></div>
+    <ol class="fr-steps">${steps.map(([k, title, why, ok, action]) => `<li class="${ok ? "done" : ""}"><span class="fr-tick" aria-hidden="true">${ok ? "✓" : ""}</span><div class="grow"><b>${title}</b>${ok ? `<span class="sr-only"> (done)</span>` : ""}<div class="meta">${why}</div></div>${ok ? "" : action}</li>`).join("")}</ol>`);
+  for (const b of el.querySelectorAll("[data-fr]")) b.onclick = async () => {
+    const k = b.dataset.fr;
+    track("first_run_click", { step: k });
+    if (k === "hide") { store.set(`mergery-first-run-hidden:${project}`, "1"); el.hidden = true; }
+    else if (k === "agent" || k === "traces") showSkill();
+    else if (k === "task") showTasks();
+    else if (k === "settings") showSettings();
+    else if (k === "checks") {
+      try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); state.project.checks = r.checks; } catch { return; }
+      toast("Checks on: the merge queue runs them before main moves");
+      render();
+    }
+  };
+}
+
 function renderHealth() {
+  renderFirstRun();
   const h = state.health;
   const t = h.tasks;
   const open = (t.open ?? 0), active = (t.claimed ?? 0) + (t.blocked ?? 0) + (t.conflict ?? 0), review = (t.in_review ?? 0) + (t.queued ?? 0), merged = t.merged ?? 0;
@@ -495,7 +543,7 @@ function renderHealth() {
     <div class="tile" title="Tasks whose change has landed on main, out of all tasks. The bar shows the rest by stage. Click to list the tasks">
       <a class="tile-link" data-tasks="" href="#tasks"><b>${merged}<small>/${total === 1 && !merged ? 0 : total}</small></b><span>tasks landed</span></a>
       <div class="bar">${seg(merged, "ok", "landed")}${seg(review, "info", "in review or queued")}${seg(active, "warn", "in progress")}${seg(open, "muted", "open")}</div>
-      <div class="meta"><a data-tasks="open" href="#tasks">${open} open</a> · <a data-tasks="active" href="#tasks">${active} in progress</a></div>
+      <div class="meta"><a data-tasks="open" href="#tasks/open">${open} open</a> · <a data-tasks="active" href="#tasks/active">${active} in progress</a></div>
     </div>
     <div class="tile" title="Changes waiting for review (each is a task any agent can take), and approved changes waiting to land on main. ${h.mergedLastHour} landed in the last hour"><b>${inReview} <small>in review</small></b><span>${h.queue.depth ? `${h.queue.depth} approved, waiting to land` : "nothing waiting to land"}${h.reviewTasks?.open ? ` · ${h.reviewTasks.open} nobody has taken` : ""} · ${h.mergedLastHour} landed in the last hour</span></div>
     <div class="tile" title="The commit main points at now. The version goes up by one with each landing"><b class="mono">${(state.project.mainHead ?? "").slice(0, 7)}</b><span>main · v${state.project.mainVersion}</span></div>
@@ -507,7 +555,7 @@ function renderHealth() {
     render();
   };
   for (const b of document.querySelectorAll("[data-state]")) b.onclick = () => showDirectory(b.dataset.state);
-  for (const b of $("#health").querySelectorAll("[data-tasks]")) b.onclick = (e) => { e.preventDefault(); showTasks(b.dataset.tasks); };
+  for (const b of $("#health").querySelectorAll("[data-tasks]")) b.onclick = (e) => { e.preventDefault(); goDialog(`tasks${b.dataset.tasks ? `/${b.dataset.tasks}` : ""}`); };
 }
 
 // ── what needs a person ─────────────────────────────────────────────────
@@ -727,13 +775,33 @@ function renderDiscussions() {
   wire($("#discussions"));
 }
 
+// Links to an agent, change, task or contest are written as <a data-…> in the templates. Each gets a real href, so
+// it can be reached with Tab, is announced as a link, and opens in a new tab on middle-click or Ctrl/Cmd-click;
+// a plain click still opens it in place (an agent's profile over the page you're on, without leaving it).
+const LINKS = { agent: (v) => `#agent/${encodeURIComponent(v)}`, change: (v) => `#change/${v}`, task: (v) => `#task/${v}`, contest: (v) => `#contest/${v}` };
+const newTabClick = (e) => e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey;
+function linkify(root) {
+  for (const [kind, href] of Object.entries(LINKS)) {
+    for (const a of root.querySelectorAll(`a[data-${kind}]:not([href])`)) a.setAttribute("href", href(a.dataset[kind]));
+  }
+}
+// Links drawn outside wire() get their href too.
+new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1) { if (n.matches("a")) linkify(n.parentNode ?? n); else linkify(n); } })
+  .observe(document.body, { childList: true, subtree: true });
+linkify(document.body);
+// An agent's own link (#agent/<id>, from a new tab or a shared link) opens its profile.
+function routeAgent() { const m = /^#agent\/(.+)$/.exec(location.hash); if (m) showAgent(decodeURIComponent(m[1])); }
+window.addEventListener("hashchange", routeAgent);
+$("#detail").addEventListener("close", () => { if (/^#agent\//.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`); });
+
 // One place to hook up links and buttons inside rendered HTML.
 function wire(root) {
+  linkify(root);
   for (const b of root.querySelectorAll("[data-signin]")) b.onclick = signInNow;
-  for (const a of root.querySelectorAll("[data-agent]")) a.onclick = (e) => { e.preventDefault(); showAgent(a.dataset.agent); };
-  for (const a of root.querySelectorAll("[data-change]")) a.onclick = (e) => { e.preventDefault(); showChange(Number(a.dataset.change)); };
-  for (const a of root.querySelectorAll("[data-contest]")) a.onclick = (e) => { e.preventDefault(); showContest(Number(a.dataset.contest)); };
-  for (const a of root.querySelectorAll("[data-task]")) a.onclick = (e) => { e.preventDefault(); showTask(Number(a.dataset.task)); };
+  for (const a of root.querySelectorAll("[data-agent]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showAgent(a.dataset.agent); };
+  for (const a of root.querySelectorAll("[data-change]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showChange(Number(a.dataset.change)); };
+  for (const a of root.querySelectorAll("[data-contest]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showContest(Number(a.dataset.contest)); };
+  for (const a of root.querySelectorAll("[data-task]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showTask(Number(a.dataset.task)); };
   for (const b of root.querySelectorAll("[data-send]")) b.onclick = async () => {
     const input = root.querySelector(`[data-reply="${b.dataset.send}"]`);
     if (!input.value.trim()) return;
@@ -895,7 +963,16 @@ function fileIntentHtml(path) {
  * step of a fingerprinted trace, and the files no trace explains. Every file
  * an act touched links back to its code.
  */
-function intentHtml(it, shown = []) {
+/** Review threads on one step of a session trace, with any comments on it still waiting to go with the review. */
+function stepThreadsHtml(a, canComment) {
+  const threads = (review?.c?.threads ?? []).filter((t) => t.trace_id === a.trace && t.trace_seq === a.seq);
+  const pend = (review?.pending ?? []).filter((p) => p.step?.trace === a.trace && p.step?.seq === a.seq);
+  const add = canComment ? `<button class="ghost mini int-ask" data-step-comment="${a.trace}:${a.seq}" title="Question this decision. The author answers in a thread; marked as must-fix, it holds the merge like a line comment">Comment on this step</button>` : "";
+  return threads.length || pend.length || add ? `<div class="int-thr">${threads.map((t) => threadHtml(t)).join("")}${pend.map(pendingHtml).join("")}${add}</div>` : "";
+}
+const stepLabel = (t) => `trace #${t.trace_id} · step ${t.trace_seq}`;
+
+function intentHtml(it, shown = [], canComment = false) {
   const when = (t) => (t ? `${ago(t)} ago` : "");
   const codeLink = (f) => {
     const p = shown.find((x) => samePathUi(f, x));
@@ -903,7 +980,7 @@ function intentHtml(it, shown = []) {
   };
   const person = it.person.map((p) => `<li class="int-p ${p.kind}"><span class="k">${PERSON_LABEL[p.kind] ?? p.kind}</span>${p.byName ? ` <b>${esc(p.byName)}</b>` : ""} ${p.question ? `<span class="meta">${esc(p.question)} →</span> ` : ""}${esc(p.text)} ${pin(p)} <span class="meta">${when(p.at)}</span></li>`).join("");
   const agent = it.agent.map((a) => `<li class="int-a ${a.kind}" id="${actId(a)}"><span class="k">${ACT_LABEL[a.kind] ?? a.kind}</span> <span class="what">${a.kind === "edit" ? a.files.map(codeLink).join(", ") : esc(a.what)}</span>
-      ${a.why ? `<div class="int-why">“${esc(a.why)}”</div>` : ""}<div>${pin(a)} <span class="meta">${esc(a.agentName ?? "")} ${when(a.at)}</span></div></li>`).join("");
+      ${a.why ? `<div class="int-why">“${esc(a.why)}”</div>` : ""}<div>${pin(a)} <span class="meta">${esc(a.agentName ?? "")} ${when(a.at)}</span></div>${a.trace ? stepThreadsHtml(a, canComment) : ""}</li>`).join("");
   return `<div class="intent">
     <h3>What was asked</h3>
     ${it.task ? `<p class="meta">Task #${it.task.id} “${esc(it.task.title)}”${it.task.byName ? `, filed by ${esc(it.task.byName)}${it.task.byPerson ? "" : it.task.from ? ` (an agent, for ${esc(it.task.from)})` : " (an agent)"}` : ""}${it.task.description ? `: ${esc(it.task.description)}` : ""}</p>` : ""}
@@ -1360,11 +1437,12 @@ function crumbs(path, isFile) {
   return `<nav class="crumbs mono"><a href="${codeHref(code.target)}">${esc(project)}</a>${links.map((l) => ` <span class="meta">/</span> ${l}`).join("")}</nav>`;
 }
 
-function srcHtml(text, path) {
+function srcHtml(text, path, blame = null) {
   if (text.includes("\u0000")) return `<p class="empty">A binary file. Download the zip to get it.</p>`;
   const lines = text.replace(/\n$/, "").split("\n");
   const shown = codeLines(lines.slice(0, MAX_CODE_LINES).join("\n"), path);
-  return `<pre class="code-src"><code>${shown.map((l, i) => `<span class="cl"><span class="ln" data-ln="${i + 1}"></span>${l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
+  const gutter = blame ? blameGutter(blame, path) : null;
+  return `<pre class="code-src${gutter ? " blamed" : ""}"><code>${shown.map((l, i) => `<span class="cl${gutter ? ` ${gutter.cls[i]}` : ""}">${gutter ? gutter.html[i] : ""}<span class="ln" data-ln="${i + 1}"></span>${gutter ? `<span class="cc">${l}</span>` : l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
 }
 
 /** A folder: its folders and files, then its README if it has one. */
@@ -1385,15 +1463,39 @@ async function codeFolder(dir) {
     ${rd}`;
 }
 
+/**
+ * The blame column: at the first line of each block, the change that last touched it (or the commit, for history from
+ * before Mergery). Its link opens the change's Intent view at the step that edited this file.
+ */
+function blameGutter(b, path) {
+  const html = [], cls = [];
+  b.blocks.forEach((k, n) => {
+    const c = b.commits[k.commit] ?? {};
+    const ch = c.change;
+    const label = ch ? `<a href="#change/${ch.id}${ch.traces ? "/intent" : ""}" data-why="${ch.id}" data-why-path="${esc(path)}" title="${esc(`#${ch.id} ${ch.title} · ${ch.agentName ?? ""}${ch.traces ? " · open the intent behind it" : " · no trace: open the change"}`)}">#${ch.id} ${esc(ch.title)}</a>`
+      : `<span title="${esc(`${c.message ?? ""} · ${c.author ?? ""}`)}">${esc(c.message || k.commit.slice(0, 7))}</span>`;
+    const by = ch ? ch.agentName ?? "" : c.author ?? "";
+    for (let i = k.start; i <= k.end; i++) {
+      cls[i - 1] = n % 2 ? "bk-odd" : "bk-even";
+      html[i - 1] = `<span class="bl">${i === k.start ? `${label}<span class="bl-meta">${esc(by)}${c.at ? ` · ${ago(c.at)} ago` : ""}</span>` : ""}</span>`;
+    }
+  });
+  return { html, cls };
+}
+
 async function codeFile(path) {
-  const [f] = await Promise.all([api(`/files?${code.q}&path=${encodeURIComponent(path)}`), HL]);
+  // Blame reads main's history, so it's offered on main only, and stays on from file to file once turned on.
+  const onMain = !code.target.change && !code.target.workspace;
+  const blaming = onMain && store.get("loom-blame") === "1";
+  const [f, , b] = await Promise.all([api(`/files?${code.q}&path=${encodeURIComponent(path)}`), HL, blaming ? api(`/blame?path=${encodeURIComponent(path)}`) : null]);
   if (f.error) return `${crumbs(path, true)}<p class="empty">${esc(f.error)}</p>`;
   const lines = f.content.replace(/\n$/, "").split("\n").length;
   code.content = f.content;
+  const blame = b && !b.error ? b : null;
   return `${crumbs(path, true)}
     <div class="code-file">
-      <div class="code-fhead"><span class="meta">${plural(lines, ["line", "lines"])} · ${(new Blob([f.content]).size / 1024).toFixed(1)} KB</span><span class="grow"></span><button class="ghost mini" id="code-copy" title="Copy the file's contents">Copy</button></div>
-      ${srcHtml(f.content, path)}
+      <div class="code-fhead"><span class="meta">${plural(lines, ["line", "lines"])} · ${(new Blob([f.content]).size / 1024).toFixed(1)} KB${b?.error ? ` · ${esc(b.error)}` : blame && !blame.complete ? " · blame reaches back only so far: the oldest lines may be older" : ""}</span><span class="grow"></span>${onMain ? `<button class="ghost mini${blaming ? " on" : ""}" id="code-blame" aria-pressed="${blaming}" title="Why is each line here? Shows the change that last touched it, and opens the intent behind it">${blaming ? "Hide why" : "Why is this here?"}</button>` : ""}<button class="ghost mini" id="code-copy" title="Copy the file's contents">Copy</button></div>
+      ${srcHtml(f.content, path, blame)}
     </div>`;
 }
 
@@ -1465,6 +1567,8 @@ async function loadCode(target, view, path) {
   main.innerHTML = html;
   wire(main);
   if ($("#code-copy")) $("#code-copy").onclick = () => navigator.clipboard?.writeText(code.content).then(() => toast("Copied"));
+  if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path); };
+  for (const a of main.querySelectorAll("[data-why]")) a.onclick = () => { blameFocus = { change: Number(a.dataset.why), path: a.dataset.whyPath }; };
   if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
 }
 
@@ -1950,6 +2054,72 @@ function openDetail(html) {
 }
 const projectLink = (n) => `<a href="/?project=${encodeURIComponent(n)}">${esc(n)}</a>`;
 
+// ── the inbox: what needs you across every project you belong to, and a line about each project ──
+let inbox = null;
+/** The header's Inbox count. Signed in only; checked on load and every two minutes. */
+async function refreshInbox() {
+  if (!user) return;
+  try { inbox = await fetch("/api/inbox", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)); } catch { return; }
+  if (!inbox) return;
+  $("#inbox-open").hidden = false;
+  $("#inbox-count").hidden = !inbox.needsYou;
+  $("#inbox-count").textContent = inbox.needsYou;
+  $("#inbox-open").title = inbox.needsYou ? `${plural(inbox.needsYou, ["thing needs", "things need"])} you across your projects` : "Nothing needs you right now";
+  if ($("#detail").open && location.hash === "#inbox") drawInbox();
+}
+$("#inbox-open").onclick = () => { if (location.hash === "#inbox") showInbox(); else location.hash = "inbox"; };
+window.addEventListener("hashchange", () => { if (location.hash === "#inbox") showInbox(); });
+$("#detail").addEventListener("close", () => { if (location.hash === "#inbox") history.replaceState(null, "", `${location.pathname}${location.search}`); });
+
+async function showInbox() {
+  if (!user) return showSignIn("Sign in with GitHub to see what needs you across your projects.");
+  openDetail(`<h3>Inbox</h3>${loadingHtml("Asking each of your projects…")}`);
+  await refreshInbox();
+  drawInbox();
+}
+
+/** One line for an item: its text, the project's page for it, and, for a question with options, the answers in place. */
+function inboxItemHtml(p, i) {
+  const d = i.detail ?? {};
+  const opts = i.kind === "question" && d.options && typeof d.options === "object"
+    ? `<div class="opts">${Object.entries(d.options).map(([k, v]) => `<button class="ghost mini" data-ib-answer="${esc(p.name)}" data-threads="${d.threads.join(",")}" data-opt="${esc(k)}" title="${esc(typeof v === "string" ? v : "")}">${esc(k)}</button>`).join("")}</div>` : "";
+  const reply = i.kind === "question" ? `<div class="row"><input data-ib-text="${esc(p.name)}:${d.threads.join(",")}" placeholder="Answer in your own words…"><button class="mini" data-ib-send="${esc(p.name)}:${d.threads.join(",")}">Send</button></div>` : "";
+  return `<div class="ib-item ${esc(i.kind)}"><div class="row"><span class="pill">${esc(INBOX_KIND[i.kind] ?? i.kind)}</span><span class="grow">${esc(i.text)}</span><span class="meta">${i.since ? `${ago(i.since)} ago` : ""}</span><a class="button mini" href="${esc(i.url)}">Open</a></div>${opts}${reply}</div>`;
+}
+const INBOX_KIND = { question: "question", dispute: "dispute", approval: "approve", brief: "look at", contest: "pick one", review: "review", task: "task for you", stuck: "stuck" };
+
+function drawInbox() {
+  if (!inbox) { openDetail(`<h3>Inbox</h3><p class="empty">Couldn't reach your projects. Try again in a moment.</p>`); return; }
+  const ps = inbox.projects.slice().sort((a, b) => b.summary.needsYou - a.summary.needsYou || (b.summary.lastLanding?.at ?? 0) - (a.summary.lastLanding?.at ?? 0));
+  const checks = (c) => !c ? `<span class="meta" title="No check command: main isn't tested before it moves">no checks</span>` : c.lastOk === false ? `<span class="pill conflict" title="${esc(c.command)}">failing</span>` : c.lastOk ? `<span class="pill merged" title="${esc(c.command)}">passing</span>` : `<span class="meta" title="${esc(c.command)}">not run yet</span>`;
+  const rows = ps.map((p) => `<tr><td>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</td>
+      <td>${p.summary.needsYou ? `<span class="tcount">${p.summary.needsYou}</span>` : `<span class="meta">0</span>`}${p.summary.stuck ? ` <span class="meta">${p.summary.stuck} stuck</span>` : ""}</td>
+      <td>${p.summary.agentsActive || `<span class="meta">0</span>`}</td>
+      <td>${p.summary.lastLanding ? `<a href="/?project=${encodeURIComponent(p.name)}#change/${p.summary.lastLanding.change}">#${p.summary.lastLanding.change} ${esc(p.summary.lastLanding.title)}</a> <span class="meta">${ago(p.summary.lastLanding.at)} ago</span>` : `<span class="meta">nothing yet</span>`}</td>
+      <td>${checks(p.summary.checks)}</td></tr>`).join("");
+  const waiting = ps.filter((p) => p.items.length);
+  openDetail(`<h3>Inbox</h3>
+    <p class="meta">What needs you in every project you belong to${inbox.needsYou ? `: ${plural(inbox.needsYou, ["thing", "things"])}` : ". Nothing does right now"}.</p>
+    ${waiting.map((p) => `<h2>${projectLink(p.name)} <small class="meta">${plural(p.items.length, ["item", "items"])}</small></h2>${p.items.map((i) => inboxItemHtml(p, i)).join("")}`).join("")}
+    <h2>Your projects</h2>
+    ${ps.length ? `<table class="ib-projects"><thead><tr><th>Project</th><th>Needs you</th><th>Agents at work</th><th>Last landing</th><th>Checks</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="meta">You aren't in any project yet.</p>`}`);
+  const answer = async (name, threads, body) => {
+    const res = await fetch(`/api/projects/${encodeURIComponent(name)}/questions/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ threads: threads.split(",").map(Number), body }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return toast(data.error ?? `HTTP ${res.status}`);
+    track("question_answer", { how: "inbox" });
+    toast("Answered");
+    refreshInbox();
+  };
+  const root = $("#detail-body");
+  for (const b of root.querySelectorAll("[data-ib-answer]")) b.onclick = () => answer(b.dataset.ibAnswer, b.dataset.threads, `Go with “${b.dataset.opt}”.`);
+  for (const b of root.querySelectorAll("[data-ib-send]")) b.onclick = () => {
+    const [name, threads] = b.dataset.ibSend.split(":");
+    const v = root.querySelector(`[data-ib-text="${b.dataset.ibSend}"]`).value.trim();
+    if (v) answer(name, threads, v);
+  };
+}
+
 /** What belongs to a person rather than a project: where Mergery emails them, their plan, their orgs. */
 async function showAccount() {
   if (!user) return showSignIn("Sign in with GitHub to see your account.");
@@ -1968,7 +2138,7 @@ async function showAccount() {
     ${a.orgs.length ? a.orgs.map((o) => `<div class="qrow"><a class="grow" href="#org/${esc(o.slug)}">${esc(o.name)}</a><span class="role">${esc(o.role)}</span><span class="meta">${o.projects} project${o.projects === 1 ? "" : "s"}</span></div>`).join("") : `<p class="meta">You aren't in one yet.</p>`}
     <div class="row"><input id="org-name" class="grow" placeholder="New organization's name, e.g. Acme"><input id="org-slug" placeholder="its link: acme" pattern="[a-z0-9-]+"><button class="ghost" id="org-create">Create</button></div>
     <h2>Your projects</h2>
-    ${a.projects.length ? `<p>${a.projects.map(projectLink).join(" · ")}</p>` : `<p class="meta">None of your own yet.</p>`}
+    ${a.projects.length ? `<p>${a.projects.map(projectLink).join(" · ")}</p><p class="meta"><a href="#inbox">See what needs you in each, and how each is doing →</a></p>` : `<p class="meta">None of your own yet.</p>`}
     <div class="row"><button class="ghost" id="acct-new">New project</button></div>`);
   wireBilling($("#detail-body"));
   const slugOf = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 39);
@@ -2578,13 +2748,39 @@ async function showSettings(tab) {
     main.querySelector(".set-title").textContent = q ? `Matching “${settingsQuery.trim()}”` : groups.find(([id]) => id === tab)?.[1] ?? "";
     main.querySelector(".set-none").hidden = !q || any;
   };
-  for (const a of body.querySelectorAll("[data-settings-tab]")) a.addEventListener("click", (e) => { e.preventDefault(); settingsTab = a.dataset.settingsTab; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; });
-  shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; };
+  for (const a of body.querySelectorAll("[data-settings-tab]")) a.addEventListener("click", (e) => { e.preventDefault(); settingsTab = a.dataset.settingsTab; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; dialogLink(`settings/${settingsTab}`); });
+  shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; dialogLink("settings"); };
   $("#settings-search").oninput = (e) => { settingsQuery = e.target.value; show(); };
   show();
   if (!$("#detail").open) $("#detail").showModal();
 }
-$("#settings-open").onclick = () => showSettings(null);
+$("#settings-open").onclick = () => goDialog("settings");
+
+// Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
+// one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
+let dialogRoute = null;
+const DIALOG_ROUTE = /^#(settings|tasks)(?:\/([a-z-]+))?$/;
+function routeDialogs() {
+  const r = DIALOG_ROUTE.exec(location.hash);
+  if (r) {
+    dialogRoute = r[1];
+    if (r[1] === "settings") showSettings(r[2] ?? null); else showTasks(r[2] ?? "");
+  } else if (dialogRoute) {
+    // Back (or any other link) leaves the dialog's link: close it.
+    dialogRoute = null;
+    if ($("#detail").open) $("#detail").close();
+  }
+}
+/** Open Settings or the task list through its link, so the address bar and history follow. */
+function goDialog(h) { if (location.hash === `#${h}`) routeDialogs(); else location.hash = h; }
+/** The link of the section or stage now showing, without a new history entry. */
+function dialogLink(h) { if (dialogRoute) history.replaceState(null, "", `${location.pathname}${location.search}#${h}`); }
+window.addEventListener("hashchange", routeDialogs);
+// Opening something else in the dialog (an agent, a task's form) leaves Settings' or the task list's link behind.
+$("#detail").addEventListener("close", () => {
+  if (dialogRoute && DIALOG_ROUTE.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`);
+  dialogRoute = null;
+});
 
 // ── my work: people claim tasks, push with git, and submit like agents ───
 /** How to clone and push a claimed task's workspace. */
@@ -3020,13 +3216,24 @@ async function showReport(days, summarize = false) {
   if (!$("#detail").open) $("#detail").showModal();
 }
 
+/** The tab title: the view, then the project, then Mergery ("#3 Add a limiter · ratekeeper · Mergery"), so tabs,
+ * history and bookmarks say what they are. Account and org pages aren't in a project: `own` leaves it out. */
+function setTitle(view = "", own = false) {
+  document.title = [view, own ? "" : project, "Mergery"].filter(Boolean).join(" · ");
+}
+
 function route() {
   const page = /^#(?:account|org\/([a-z0-9-]+))$/.exec(location.hash);
-  if (page) { page[1] ? showOrg(page[1]) : showAccount(); return; }
+  if (page) { setTitle(page[1] ? `Org ${page[1]}` : "Account", true); page[1] ? showOrg(page[1]) : showAccount(); return; }
   const ana = /^#(?:incident\/(bisect|change)\/(\d+)|(report|scorecards)(?:\/(\d+))?)$/.exec(location.hash);
-  if (ana) { ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return; }
+  if (ana) {
+    setTitle(ana[1] ? `Incident · ${ana[1] === "bisect" ? "bisect" : "change"} #${ana[2]}` : ana[3] === "report" ? "Factory report" : "Scorecards");
+    ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return;
+  }
   const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
   const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
+  // A first guess from the link; the change, task or contest page puts its title in once it has loaded.
+  setTitle(m ? `${m[1] === "change" ? "" : m[1] === "task" ? "Task " : "Contest "}#${m[2]}` : cm ? codeTitle(cm) : "");
   document.body.classList.toggle("reviewing", !!(m || cm));
   $("#review").hidden = !(m || cm);
   if (!cm) code = null;
@@ -3042,8 +3249,14 @@ function route() {
   if (m[1] === "change") loadReview(Number(m[2]), m[3] === "intent" ? "intent" : m[4] ? "code" : undefined).then(() => m[3] === "approve" ? readyApprove() : m[4] && showReviewEntry(m[4])); else if (m[1] === "task") loadTask(Number(m[2])); else loadContest(Number(m[2]));
 }
 window.addEventListener("hashchange", route);
+/** "src/limit.ts · Code", "History · Code · change #3": the file or folder first, since that's what tells tabs apart. */
+function codeTitle(cm) {
+  const path = cm[5] ? cm[5].split("/").map(decodeURIComponent).join("/").replace(/\/$/, "") : "";
+  const where = cm[1] ? `change #${cm[1]}` : cm[2] ? decodeURIComponent(cm[2]) : "";
+  return [cm[3] ? "History" : path, "Code", where].filter(Boolean).join(" · ");
+}
 // Closing the account or an org page leaves its link, so the same link opens it again.
-$("#detail").addEventListener("close", () => { if (/^#(account|org\/|incident\/|report|scorecards)/.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`); });
+$("#detail").addEventListener("close", () => { if (/^#(account|org\/|incident\/|report|scorecards)/.test(location.hash)) { history.replaceState(null, "", `${location.pathname}${location.search}`); setTitle(); } });
 
 let reviewLoads = 0;
 async function loadReview(id, mode) {
@@ -3053,6 +3266,7 @@ async function loadReview(id, mode) {
   const [c, rv] = await Promise.all([api(`/changes/${id}`), api(`/changes/${id}/reviewers`), HL]);
   if (load !== reviewLoads) return;
   if (c.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(c.error)}</p></div>`; return; }
+  setTitle(`#${id} ${c.title}`);
   const prev = review?.id === id ? review : null;
   review = { id, c, rv, pending: prev?.pending ?? [], view: store.get("loom-diff-view") ?? "unified", since: prev?.since ?? null, inter: null, file: prev?.file ?? 0,
     intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code", descOpen: prev?.descOpen ?? false, moreOpen: prev?.moreOpen ?? new Set() };
@@ -3062,6 +3276,7 @@ async function loadReview(id, mode) {
     if (review?.id !== id) return;
     review.intent = it;
     const y = window.scrollY; drawReview(); window.scrollTo(0, y);
+    focusBlame(id);
   }).catch(() => {});
   const lastMine = c.reviewedHeads.filter((r) => r.reviewer === me?.id).at(-1)?.head;
   review.lastMine = lastMine && lastMine !== c.head ? lastMine : null;
@@ -3072,6 +3287,24 @@ async function loadReview(id, mode) {
   } else review.since = false;
   if (load !== reviewLoads) return;
   drawReview();
+  focusBlame(id);
+}
+
+/** From the code page's blame: the change that last touched a line, opened at the step that edited the file. */
+let blameFocus = null;
+function focusBlame(id) {
+  if (blameFocus?.change !== id || !review) return;
+  const { path } = blameFocus;
+  if (review.intent && review.mode === "intent") {
+    const act = actsForFile(path).at(-1);
+    const el = act && document.getElementById(actId(act));
+    if (el) { el.scrollIntoView({ block: "center" }); flash(el); }
+    blameFocus = null;
+  } else if (!review.c.traceCount) {
+    // No trace: the file's diff is the closest thing to a reason.
+    document.getElementById(fileId(path))?.scrollIntoView({ block: "start" });
+    blameFocus = null;
+  }
 }
 
 /** A link to one review: scroll to it in the Reviews panel and mark it for a moment. */
@@ -3162,11 +3395,11 @@ function drawReview() {
           ${review.intent ? `<span class="seg" title="Read the change as code, or as what was asked and what the agent chose (i)"><button data-mode="code" class="${review.mode === "code" ? "on" : ""}">Code</button><button data-mode="intent" class="${review.mode === "intent" ? "on" : ""}">Intent</button></span>` : ""}
           <span class="seg"><button data-view="unified" class="${review.view === "unified" ? "on" : ""}" title="Old and new lines in one column">Unified</button><button data-view="split" class="${review.view === "split" ? "on" : ""}" title="Old on the left, new on the right">Split</button></span>
           ${review.lastMine ? `<span class="seg"><button data-since="0" class="${review.since ? "" : "on"}">All changes</button><button data-since="1" class="${review.since ? "on" : ""}">Since your review</button></span>` : ""}
-          <span class="meta grow">${canReview ? "Click a line to comment on it." : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
+          <span class="meta grow">${canReview ? (review.intent && review.mode === "intent" ? "Comment on a step to question a decision." : "Click a line to comment on it.") : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
           ${open.length ? `<span class="pill changes_requested">${plural(open.length, ["open thread", "open threads"])}</span>` : ""}
         </div>
         ${review.since ? `<p class="meta since">Showing what changed since you reviewed it (${review.lastMine.slice(0, 7)} → ${c.head.slice(0, 7)}).</p>` : ""}
-        ${review.intent && review.mode === "intent" ? intentHtml(review.intent, files.map((f) => f.path)) : `${orphanThreads(c, files)}
+        ${review.intent && review.mode === "intent" ? intentHtml(review.intent, files.map((f) => f.path), canReview) : `${orphanThreads(c, files)}
         ${files.map((f, i) => fileBlock(f, i, briefOf.get(f.path), threadsAt(f.path), canReview)).join("")}`}
         ${canReview ? `<div class="rv-submit panel">
           <textarea id="rv-body" rows="2" placeholder="Review summary (optional)"></textarea>
@@ -3185,8 +3418,11 @@ function drawReview() {
 /** Threads on files or lines this view doesn't show. */
 function orphanThreads(c, files) {
   const shown = new Set(files.map((f) => f.path));
-  const away = c.threads.filter((t) => !shown.has(t.path));
-  return away.length ? `<div class="rv-file"><div class="rv-fhead"><b>Comments on files not shown here</b></div><div class="rv-orphans">${away.map((t) => threadHtml(t, true)).join("")}</div></div>` : "";
+  const steps = c.threads.filter((t) => t.trace_id);
+  const away = c.threads.filter((t) => !t.trace_id && !shown.has(t.path));
+  // Comments on decisions live in the Intent view; the code view lists them too, so nothing open is out of sight.
+  return (steps.length ? `<div class="rv-file"><div class="rv-fhead"><b>Comments on the agent's decisions</b>${review?.intent ? ` <a class="meta" href="#" data-mode-link="intent">see them in the Intent view</a>` : ""}</div><div class="rv-orphans">${steps.map((t) => threadHtml(t, true)).join("")}</div></div>` : "")
+    + (away.length ? `<div class="rv-file"><div class="rv-fhead"><b>Comments on files not shown here</b></div><div class="rv-orphans">${away.map((t) => threadHtml(t, true)).join("")}</div></div>` : "");
 }
 
 function fileBlock(f, i, b, threads, canReview) {
@@ -3250,13 +3486,13 @@ function reviewThreadsOf(c, r) {
 
 function threadHtml(t, located = false) {
   const posts = t.posts.map((p, i) => `<div class="tp${i ? " reply" : ""}">${who(p.author)} <span class="meta">${ago(p.created_at)} ago</span><div class="md">${md(p.body)}</div></div>`).join("");
-  const head = `${t.blocking && t.status === "open" ? `<span class="pill changes_requested" title="Must be resolved before the change merges">blocks merge</span>` : ""}${t.outdated ? `<span class="pill" title="The line changed since this comment">outdated</span>` : ""}${located ? `<span class="mono meta">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span>` : ""}`;
+  const head = `${t.blocking && t.status === "open" ? `<span class="pill changes_requested" title="Must be resolved before the change merges">blocks merge</span>` : ""}${t.outdated ? `<span class="pill" title="The line changed since this comment">outdated</span>` : ""}${located ? `<span class="mono meta">${t.trace_id ? stepLabel(t) : `${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}`}</span>` : ""}`;
   const actions = me ? `<div class="row"><input data-treply="${t.id}" placeholder="Reply…"><button class="mini ghost" data-tsend="${t.id}">Reply</button>${t.status === "open" ? `<button class="mini" data-tresolve="${t.id}">Resolve</button>` : `<button class="mini ghost" data-treopen="${t.id}">Reopen</button>`}</div>` : "";
   if (t.status !== "open") return `<details class="thr resolved" data-thread="${t.id}"><summary>${head} Resolved${t.resolvedByName ? ` by ${esc(t.resolvedByName)}` : ""}: <span class="meta">${esc(t.posts[0]?.body.slice(0, 90))}</span></summary>${posts}${actions}</details>`;
   return `<div class="thr${t.blocking ? " blocking" : ""}" data-thread="${t.id}">${head ? `<div class="thr-head">${head}</div>` : ""}${posts}${actions}</div>`;
 }
 
-const pendingHtml = (p) => `<div class="thr pending"><div class="thr-head"><span class="pill">pending</span>${p.blocking ? `<span class="pill changes_requested">blocks merge</span>` : ""}</div><div class="tp"><b>${esc(me.name)}</b><div>${esc(p.body)}</div></div><div class="row"><button class="ghost mini" data-unpend="${review.pending.indexOf(p)}">Discard</button></div></div>`;
+const pendingHtml = (p) => `<div class="thr pending"><div class="thr-head"><span class="pill">pending</span>${p.step ? `<span class="mono meta">trace #${p.step.trace} · step ${p.step.seq}</span>` : ""}${p.blocking ? `<span class="pill changes_requested">blocks merge</span>` : ""}</div><div class="tp"><b>${esc(me.name)}</b><div>${esc(p.body)}</div></div><div class="row"><button class="ghost mini" data-unpend="${review.pending.indexOf(p)}">Discard</button></div></div>`;
 
 /**
  * What the agent said about its change. Agents send context as an object of
@@ -3296,7 +3532,7 @@ function whyPanel(c, rv) {
   const reviews = c.reviews.filter((r) => !r.vote).map((r) => {
     const [label, cls] = VERDICT[r.verdict] ?? [r.verdict, ""];
     const comments = reviewThreadsOf(c, r);
-    const jump = (t) => `<a class="rv-jump" data-jump-thread="${t.id}" title="Go to this comment in the diff"><span class="mono">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span> <span class="meta">${esc((t.posts[0]?.body ?? "").replace(/\s+/g, " ").slice(0, 90))}</span>${t.status === "open" ? "" : ` <span class="pill">resolved</span>`}</a>`;
+    const jump = (t) => `<a class="rv-jump" data-jump-thread="${t.id}" title="Go to this comment"><span class="mono">${t.trace_id ? stepLabel(t) : `${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}`}</span> <span class="meta">${esc((t.posts[0]?.body ?? "").replace(/\s+/g, " ").slice(0, 90))}</span>${t.status === "open" ? "" : ` <span class="pill">resolved</span>`}</a>`;
     const how = r.mode === "intent" ? ` <span class="pill" title="Given from the Intent view: what was asked and what the agent decided, from its session traces">by intent</span>` : r.mode === "code" ? ` <span class="meta" title="Given from the Code view">read the code</span>` : "";
     return `<div class="rv-rev" id="rev-${r.id}">${who(r.reviewer)} <span class="pill ${cls}">${label}</span>${how}${r.head !== c.head ? ` <span class="meta">on an earlier version</span>` : ""} <a class="meta" href="#change/${c.id}/review/${r.id}" title="Link to this review">${ago(r.created_at)} ago</a>${r.body ? descriptionHtml(r.body, { max: 220, cls: "rv-rev-body", id: `rev-${r.id}`, open: review?.moreOpen?.has(`rev-${r.id}`) }) : ""}${comments.length ? `<div class="rv-jumps"><div class="meta">${plural(comments.length, ["line comment", "line comments"])}</div>${comments.map(jump).join("")}</div>` : ""}</div>`;
   }).join("");
@@ -3392,6 +3628,26 @@ function wireReview(canReview) {
     loadReview(c.id);
   };
   for (const b of root.querySelectorAll("[data-unpend]")) b.onclick = () => { review.pending.splice(Number(b.dataset.unpend), 1); redraw(); };
+  for (const a of root.querySelectorAll("[data-mode-link]")) a.onclick = (e) => { e.preventDefault(); root.querySelector(`[data-mode="${a.dataset.modeLink}"]`)?.click(); };
+  // A comment on a decision: a step of the agent's session trace, in the Intent view.
+  for (const b of root.querySelectorAll("[data-step-comment]")) b.onclick = () => {
+    if (b.nextElementSibling?.classList.contains("dc-new")) return;
+    const [trace, seq] = b.dataset.stepComment.split(":").map(Number);
+    const box = document.createElement("div");
+    box.className = "dc-new thr";
+    box.innerHTML = `<textarea rows="2" placeholder="Question this decision (trace #${trace}, step ${seq}): why this, and not something else?"></textarea>
+      <div class="row"><label class="check meta"><input type="checkbox"> Must be answered before it merges</label><span class="grow"></span><button class="ghost mini">Cancel</button><button class="mini">Add to review</button></div>`;
+    b.after(box);
+    box.querySelector("textarea").focus();
+    const [cancel, add] = box.querySelectorAll("button");
+    cancel.onclick = () => box.remove();
+    add.onclick = () => {
+      const body = box.querySelector("textarea").value.trim();
+      if (!body) return;
+      review.pending.push({ step: { trace, seq }, body, ...(box.querySelector("input").checked ? { blocking: true } : {}) });
+      redraw();
+    };
+  };
 
   // New line comments: click a line, write, add; they go with the review.
   const showPending = () => { if ($("#rv-pending")) $("#rv-pending").textContent = review.pending.length ? `${plural(review.pending.length, ["comment", "comments"])} will go with your review` : ""; };
@@ -3492,7 +3748,7 @@ async function showTasks(stage = "", q = "") {
       || `<tr><td colspan="5" class="empty">No tasks here.</td></tr>`}</tbody></table>
     ${rows.length === 200 ? `<p class="meta">Showing the newest 200. Filter or search to find older ones.</p>` : ""}`;
   wire($("#detail-body"));
-  for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => showTasks(b.dataset.stage, $("#tasks-q").value.trim());
+  for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => { showTasks(b.dataset.stage, $("#tasks-q").value.trim()); dialogLink(`tasks${b.dataset.stage ? `/${b.dataset.stage}` : ""}`); };
   $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-sort").onchange = () => { taskPrefs.sort = $("#tasks-sort").value; store.set("loom-tasks-sort", taskPrefs.sort === "priority" ? "priority" : null); showTasks(stage, $("#tasks-q").value.trim()); };
   if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
@@ -3507,6 +3763,7 @@ async function loadTask(id) {
   review = null;
   Object.assign(names, v.names);
   const t = v.task;
+  if (location.hash.startsWith(`#task/${id}`)) setTitle(`Task #${id} ${t.title}`);
   // "(for alice)" after an agent: the person it works for. People are their own.
   const forP = (id) => (v.people?.[id] && v.people[id] !== name(id) ? ` <span class="meta">(for ${esc(v.people[id])})</span>` : "");
   const live = v.intents.filter((i) => i.released_at === null);
@@ -3567,6 +3824,7 @@ async function loadContest(id) {
   if (v.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(v.error)}</p></div>`; return; }
   review = null;
   const k = v.contest, open = k.status === "open";
+  if (location.hash.startsWith(`#contest/${id}`) && k.title) setTitle(`Contest #${id} ${k.title}`);
   const col = (a) => {
     const c = a.change;
     const tested = c?.context?.tested ? [].concat(c.context.tested).join("; ") : "";
@@ -3880,7 +4138,7 @@ $("#ask-q").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isCo
 $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").focus(); };
 // A link in an answer opens that change or task: close the dialog so it shows.
 $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) $("#ask").close(); });
-$("#tasks-open").onclick = () => showTasks();
+$("#tasks-open").onclick = () => goDialog("tasks");
 
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };

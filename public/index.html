@@ -28,6 +28,7 @@
   </div>
   <nav class="nav" id="nav">
     <button id="tasks-open" class="ghost menu-only" title="Every task, by stage">Tasks</button>
+    <button id="inbox-open" class="ghost" hidden title="What needs you in every project you belong to">Inbox <span id="inbox-count" class="tcount" hidden></span></button>
     <button id="code-open" class="ghost" title="Browse main and any change's files and history; download a zip or check out locally">Code</button>
     <button id="work-open" class="ghost" hidden title="Take a task yourself: get a workspace, declare what you'll touch and submit it for review, like an agent">My work</button>
     <button id="skill-open" class="ghost" title="Connect your own agent with one command, or let agents that run on their own register with a join code">Connect an agent</button>
@@ -61,6 +62,8 @@
 </section>
 
 <section class="tour" id="tour" hidden></section>
+
+<section class="first-run" id="first-run" hidden aria-label="Getting started"></section>
 
 <section class="health" id="health"></section>
 

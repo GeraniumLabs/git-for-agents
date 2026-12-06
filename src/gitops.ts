@@ -63,6 +63,15 @@ export interface FileChange {
  */
 export const HISTORY = 200;
 
+/**
+ * How many generations a workspace fetch into a main checkout takes. Main is
+ * already here with its history, so a workspace only needs its own few commits
+ * on top; a full HISTORY fetch sent the whole repository again for each one
+ * (about 40 MB on Mergery itself), and a batch of them ran a merge out of
+ * memory. When the merge base is further back, the workspace deepens.
+ */
+export const WS_DEPTH = 20;
+
 function auth(token: string) {
   return () => ({ username: "x", password: tokenSecret(token) });
 }
@@ -118,10 +127,15 @@ export class Workspace {
     }
   }
 
+  /** How many bytes of git objects this workspace holds. */
+  objectBytes(): number {
+    return this.fs.bytes(`${DIR}/.git/objects`);
+  }
+
   /** Fetch `branch` from another remote; returns the fetched commit. */
-  async fetchFrom(name: string, remote: Remote, branch = "main"): Promise<string> {
+  async fetchFrom(name: string, remote: Remote, branch = "main", depth = HISTORY): Promise<string> {
     await git.addRemote({ fs: this.fs, dir: DIR, remote: name, url: remote.url, force: true });
-    await git.fetch({ fs: this.fs, http, dir: DIR, remote: name, ref: branch, singleBranch: true, tags: false, depth: HISTORY, onAuth: auth(remote.token) });
+    await git.fetch({ fs: this.fs, http, dir: DIR, remote: name, ref: branch, singleBranch: true, tags: false, depth, onAuth: auth(remote.token) });
     this.fetched = this.fetched.filter((f) => f.remote !== name).concat({ remote: name, ref: branch, token: remote.token });
     return git.resolveRef({ fs: this.fs, dir: DIR, ref: `refs/remotes/${name}/${branch}` });
   }
@@ -251,6 +265,23 @@ export class Workspace {
   }
 
   /**
+   * Put `commit` on a new branch of `remote`, for something outside the
+   * Worker to fetch (a check run). The branch starts at `base`, which the
+   * remote already has, so the push sends only what `commit` adds; a new
+   * branch pushed straight to `commit` sent every object in its tree.
+   */
+  async pushBranch(remote: Remote, commit: string, branch: string, base: string): Promise<void> {
+    if (base !== commit) await this.push(remote, base, branch);
+    await this.push(remote, commit, branch);
+  }
+
+  /** Delete `branch` on a remote. */
+  async deleteBranch(remote: Remote, branch: string): Promise<void> {
+    const res = await git.push({ fs: this.fs, http, dir: DIR, url: remote.url, remoteRef: branch, delete: true, onAuth: auth(remote.token) });
+    if (!res.ok) throw new Error(`delete rejected: ${JSON.stringify(res.refs)}`);
+  }
+
+  /**
    * Where `branch` of an outside repository points (null when it doesn't
    * exist yet), asked the way a push asks: so it also proves the token may
    * push there, without sending anything.
@@ -329,6 +360,64 @@ export class Workspace {
       parents: e.commit.parent,
       author: { name: e.commit.author.name, email: e.commit.author.email, at: e.commit.author.timestamp * 1000 },
     }));
+  }
+
+  /** The blob a path names in a commit's tree, or null when it isn't there. Reads only the trees along the path. */
+  async blobAt(commit: string, path: string): Promise<string | null> {
+    let tree = (await git.readCommit({ fs: this.fs, dir: DIR, oid: commit })).commit.tree;
+    const parts = path.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      let entries = this.trees.get(tree);
+      if (!entries) this.trees.set(tree, (entries = (await git.readTree({ fs: this.fs, dir: DIR, oid: tree })).tree));
+      const e = entries.find((x) => x.path === parts[i]);
+      if (!e) return null;
+      if (i === parts.length - 1) return e.type === "blob" ? e.oid : null;
+      if (e.type !== "tree") return null;
+      tree = e.oid;
+    }
+    return null;
+  }
+
+  /**
+   * Which commit last changed each line of a file, walking first parents from `head` (on main, each landing is one
+   * commit there). Lines older than `depth` commits, or than the history this copy has, belong to the oldest version
+   * seen, and `complete` says so. Returns the commit of each line, top to bottom.
+   */
+  async blame(head: string, path: string, depth = 300): Promise<{ lines: string[]; complete: boolean } | null> {
+    const versions: { commit: string; blob: string }[] = [];
+    let at: string | null = head, blob = await this.blobAt(head, path);
+    if (!blob) return null;
+    let complete = false;
+    for (let n = 0; at && n < depth; n++) {
+      let parent: string | null;
+      try { parent = (await git.readCommit({ fs: this.fs, dir: DIR, oid: at })).commit.parent[0] ?? null; } catch { break; }
+      let before: string | null = null;
+      let known = true;
+      if (parent) { try { before = await this.blobAt(parent, path); } catch { known = false; } }
+      if (!known) { versions.push({ commit: at, blob }); break; }
+      if (before !== blob) versions.push({ commit: at, blob });
+      if (!before) { complete = true; break; }
+      at = parent; blob = before;
+    }
+    if (!versions.length || versions.at(-1)!.blob !== blob) versions.push({ commit: at ?? head, blob });
+    // Oldest first: every line starts as the oldest version's, then each newer version keeps the lines it didn't change.
+    versions.reverse();
+    const split = (s: string) => s.replace(/\n$/, "").split("\n");
+    let text = split(await this.readText(versions[0].blob));
+    let owners = text.map(() => versions[0].commit);
+    for (const v of versions.slice(1)) {
+      const next = split(await this.readText(v.blob));
+      const out: string[] = [];
+      let i = 0;
+      for (const c of diffIndices(text, next)) {
+        for (; i < c.buffer1[0]; i++) out.push(owners[i]);
+        for (let k = 0; k < c.buffer2[1]; k++) out.push(v.commit);
+        i = c.buffer1[0] + c.buffer1[1];
+      }
+      for (; i < text.length; i++) out.push(owners[i]);
+      text = next; owners = out;
+    }
+    return { lines: owners, complete };
   }
 
   async changes(from: string | null, to: string): Promise<FileChange[]> {

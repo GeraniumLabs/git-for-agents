@@ -4,7 +4,7 @@
 // into main through a queue. Main is only ever written by this object.
 
 import { DurableObject } from "cloudflare:workers";
-import { DivergedError, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
+import { DivergedError, WS_DEPTH, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } from "./paths";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
@@ -18,7 +18,7 @@ import { GONE_MS, RELEASE_MS, byName, canTakeOver, nextRelease, releaseNow, type
 import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
 import { zip } from "./zip";
 import { FilesShapeError, normalizeFiles } from "./files";
-import { runCheck, untar, type CheckResult, type CheckSize } from "./checks";
+import { runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
 import { buildBrief, checkHint, countTests, fileStats, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
@@ -26,7 +26,7 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, sha256 as digestOf, typeOf } from "./attachments";
-import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, sha256Hex, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
@@ -148,7 +148,9 @@ const PRIORITY_RANK = (col = "priority") => `CASE ${col} WHEN 'urgent' THEN 0 WH
 const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))}m` : ms < 86400_000 ? `${Math.round(ms / 3600_000)}h` : `${Math.round(ms / 86400_000)}d`);
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
-const MERGE_BATCH = 8;
+const MERGE_BATCH = 4;
+/** Past this many bytes of objects, the next main checkout starts fresh instead of from the last one. */
+const SEED_BYTES = 64 * 1024 * 1024;
 /** Failed merge attempts before a change goes back to its author with merge.failed, instead of retrying forever. */
 const MERGE_ATTEMPTS = 5;
 /**
@@ -352,6 +354,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE reviews ADD COLUMN vote INTEGER DEFAULT 0",
       // How the reviewer read the change: 'intent' (what was asked and decided, from the traces) or 'code'. Null: not said.
       "ALTER TABLE reviews ADD COLUMN mode TEXT",
+      // A review thread on a step of the agent's session trace (the Intent view) rather than a line of code.
+      "ALTER TABLE threads ADD COLUMN trace_id INTEGER",
+      "ALTER TABLE threads ADD COLUMN trace_seq INTEGER",
       "ALTER TABLE changes ADD COLUMN checks TEXT",
       "ALTER TABLE agents ADD COLUMN joined_via INTEGER",
       "ALTER TABLE tasks ADD COLUMN source TEXT",
@@ -1273,6 +1278,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const id = user ? (JSON.parse(user) as User).id : null;
       return json({ member: !!id && (this.sql.exec("SELECT 1 FROM agents WHERE identity = ?", id).toArray().length > 0 || this.siteOwner(id)) });
     }
+    // From the Worker for a person's inbox across projects; never routed from outside.
+    if (a === "inbox" && m === "GET" && url.hostname === "do") return json(await this.inboxFor(req, url.searchParams.get("origin") ?? url.origin));
     if (this.isPrivate && (a === "ws" || m === "GET") && !(await this.canRead(req))) {
       throw new HttpError(404, `no project ${this.project ?? ""}; if it's private, sign in as one of its members`);
     }
@@ -1309,6 +1316,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
+      if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
       if (a === "skill") return new Response(skill(url.origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
@@ -1325,10 +1333,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "attachments" && b && !c) return json(this.attachmentView(this.attachmentRow(Number(b))));
       // An owner can publish a public project's traces, so anyone can review a change's intent without signing in.
       if (this.tracesPublic) {
-        if (a === "changes" && b && c === "intent") return json(await this.changeIntent(Number(b)));
+        if (a === "changes" && b && c === "intent") return d === "otlp" ? json(await this.changeIntentOtlp(Number(b))) : json(await this.changeIntent(Number(b)));
         if (a === "traces" && !b) return json(await this.listTraces(url.searchParams));
         if (a === "traces" && b && b !== "settings") {
           if (c === "raw") return await this.serveTrace(Number(b));
+          if (c === "otlp") return json(await this.traceOtlp(Number(b)));
           if (c === "verify") return json(await this.verifyTrace(Number(b)));
           if (c === "versions") return json(this.traceVersions(Number(b)));
           if (!c) return json(await this.traceDetail(Number(b), url.searchParams));
@@ -1504,7 +1513,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
     if (a === "changes" && b && c === "intent" && m === "GET") {
       this.assertCanReadTraces(actor);
-      return json(await this.changeIntent(Number(b)));
+      return d === "otlp" ? json(await this.changeIntentOtlp(Number(b))) : json(await this.changeIntent(Number(b)));
     }
     // Asking Mergery about what it holds, the incident view and the factory report: people only, like traces.
     if (a === "ask" && m === "POST") { this.assertCanReadTraces(actor); return json(await this.askLoom(actor, body)); }
@@ -1523,6 +1532,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (b === "settings") { ownerOnly("see trace settings"); return json(this.traceSettings); }
       if (!b) return json(await this.listTraces(url.searchParams));
       if (b && c === "raw") return await this.serveTrace(Number(b));
+      if (b && c === "otlp") return json(await this.traceOtlp(Number(b)));
       if (b && c === "verify") return json(await this.verifyTrace(Number(b)));
       if (b && c === "versions") return json(this.traceVersions(Number(b)));
       if (b && !c) return json(await this.traceDetail(Number(b), url.searchParams));
@@ -2276,6 +2286,37 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { repo, head, base: mainHead, commits: out };
   }
 
+  /**
+   * "Why is this line here?": main's file in blocks of lines, each with the landing that last changed it and, through
+   * that change, the intent behind it (the dashboard opens the change's Intent view at the step that edited the file).
+   */
+  private async blame(path: string) {
+    path = path.replace(/^\/+/, "");
+    if (!path) throw new HttpError(400, "path is required");
+    const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed());
+    const head = await w.head();
+    if (!head) throw new HttpError(404, "main has no commits yet");
+    const b = await w.blame(head, path);
+    if (!b) throw new HttpError(404, `${path} isn't on main`);
+    const byCommit = new Map(this.sql.exec("SELECT id, title, agent_id, task_id, merged_commit FROM changes WHERE merged_commit IS NOT NULL").toArray().map((c) => [c.merged_commit as string, c]));
+    const commits: Record<string, unknown> = {};
+    for (const oid of new Set(b.lines)) {
+      const c = (await w.log(oid, 1).catch(() => []))[0];
+      const ch = byCommit.get(oid);
+      const traces = ch ? this.traceCount(ch.id as number) : 0;
+      commits[oid] = {
+        oid, message: c?.message.trim().split("\n")[0] ?? "", at: c?.author.at ?? null, author: c?.author.name ?? null,
+        change: ch ? { id: ch.id, title: ch.title, task: ch.task_id, agent: ch.agent_id, agentName: this.agentName(ch.agent_id as string), traces } : null,
+      };
+    }
+    const blocks: { start: number; end: number; commit: string }[] = [];
+    b.lines.forEach((oid, i) => {
+      const last = blocks.at(-1);
+      if (last && last.commit === oid) last.end = i + 1; else blocks.push({ start: i + 1, end: i + 1, commit: oid });
+    });
+    return { path, head, complete: b.complete, blocks, commits };
+  }
+
   /** The files of main, a workspace or a change as a zip. */
   private async archive(q: URLSearchParams) {
     const { repo, label, at } = this.repoFor({ workspace: q.get("workspace"), change: q.get("change") });
@@ -2577,7 +2618,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async analyze(wsName: string) {
     const w = await this.openMain("read");
     const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", this.remote(wsName, await this.token(wsName, "read")));
+    const head = await w.fetchFrom("ws", this.remote(wsName, await this.token(wsName, "read")), "main", WS_DEPTH);
     const base = (await w.mergeBase(main, head)) ?? main;
     // What would land: main versus main-with-this-change-merged. This stays
     // right after the workspace has merged main into itself, where a plain
@@ -2676,7 +2717,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** Open blocking threads, as an author agent needs them: where, what, and what to call. */
   private openThreadList(changeId: number) {
     return this.reviewThreads(changeId).filter((t) => t.status === "open" && t.blocking)
-      .map((t) => ({ thread: t.id, path: t.path, line: t.line, by: t.createdByName, says: t.posts.at(-1)?.body, outdated: t.outdated, advice: "fix it, then resolve_thread (or reply_thread if you disagree)" }));
+      .map((t) => ({ thread: t.id, path: t.path, line: t.line, ...(t.trace_id ? { step: { trace: t.trace_id, seq: t.trace_seq }, on: "a decision in your session trace: answer why, or change course" } : {}), by: t.createdByName, says: t.posts.at(-1)?.body, outdated: t.outdated, advice: "fix it, then resolve_thread (or reply_thread if you disagree)" }));
   }
 
   /** An agent's id from its id or name (the name itself when nobody has it). */
@@ -2815,7 +2856,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return out.sort((x, y) => Number(y.askedOfYou) - Number(x.askedOfYou) || Number(y.needsPerson) - Number(x.needsPerson) || y.score - x.score);
   }
 
-  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path: string; line?: number; body: string; blocking?: boolean }[] }) {
+  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path?: string; line?: number; step?: { trace: number; seq: number }; body: string; blocking?: boolean }[] }) {
     const ch = this.change(id);
     if (!["approve", "request_changes", "comment"].includes(body.verdict)) throw new HttpError(400, "verdict must be approve, request_changes or comment");
     if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the session traces)");
@@ -2826,7 +2867,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (["merged", "merging", "closed", "abandoned"].includes(ch.status)) {
       throw new HttpError(409, `change ${id} is ${ch.status}, so a review can't change it${ch.status === "merged" ? "; if something in it needs fixing, create_task for the fix" : ""}`);
     }
-    const comments = (body.comments ?? []).filter((x) => x && x.path && x.body);
+    // A comment sits on a line of a file (path, line) or on a step of the agent's session trace (step: {trace, seq}),
+    // to question a decision rather than the code it produced.
+    for (const x of body.comments ?? []) {
+      if (x?.step && !(Number.isInteger(x.step.trace) && Number.isInteger(x.step.seq))) throw new HttpError(400, "a comment's step is {trace, seq}: the trace id and step number the Intent view shows");
+    }
+    const comments = (body.comments ?? []).filter((x) => x && (x.path || x.step) && x.body);
     this.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       id, actor.id, body.verdict, body.body ?? "", JSON.stringify(comments), ch.head, Date.now(), mode);
     // Each line comment opens a thread the author answers. Comments that come
@@ -2834,8 +2880,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const snap = comments.length ? await this.snapshotOf(id, ch.head) : null;
     const threads = comments.map((x) => {
       const t = this.openThread(actor, { silent: true, kind: "review", changeId: id, path: x.path, line: x.line, body: x.body, to: ch.agent_id });
-      const lineText = x.line ? snap?.after[x.path]?.split("\n")[x.line - 1] ?? null : null;
-      this.sql.exec("UPDATE threads SET head = ?, line_text = ?, blocking = ? WHERE id = ?", ch.head, lineText, (x.blocking ?? body.verdict === "request_changes") ? 1 : 0, t.id);
+      const lineText = x.line && x.path ? snap?.after[x.path]?.split("\n")[x.line - 1] ?? null : null;
+      this.sql.exec("UPDATE threads SET head = ?, line_text = ?, blocking = ?, trace_id = ?, trace_seq = ? WHERE id = ?", ch.head, lineText, (x.blocking ?? body.verdict === "request_changes") ? 1 : 0, x.step?.trace ?? null, x.step?.seq ?? null, t.id);
       return t.id as number;
     });
     // Approving settles the approver's own open threads.
@@ -2850,7 +2896,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (body.verdict === "request_changes") {
       this.sql.exec("UPDATE changes SET status = 'changes_requested', updated_at = ? WHERE id = ?", Date.now(), id);
       if (actor.role === "human" && body.body) {
-        const paths = body.comments?.length ? [...new Set(body.comments.map((x) => x.path))] : (ch.files as FileChange[]).map((f) => f.path);
+        const lined = comments.filter((x) => x.path).map((x) => x.path as string);
+        const paths = lined.length ? [...new Set(lined)] : (ch.files as FileChange[]).map((f) => f.path);
         this.recordDecision("review", actor, { question: `Change #${id}: ${ch.title}`, decision: body.body, paths, task: ch.task_id, change: id });
       }
     } else if (ch.status === "review") {
@@ -3154,7 +3201,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
           WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status = 'merged'))
           ORDER BY c.updated_at, c.id LIMIT ?`, Date.now(), MERGE_BATCH).toArray().map((r) => r.id as number);
         if (!ids.length) break;
-        const due = this.checks ? this.holdOverBudget(ids) : ids;
+        // A change whose last merge failed or was cut off goes on its own. A batch of several changes to a big
+        // repository can run the object out of memory mid-merge (Dec 5: mergery's own queue, six changes); retrying
+        // the same batch fails the same way until every change in it gives up. One at a time fits.
+        const alone = ids.find((id) => Number(this.meta(`merge_attempts:${id}`) ?? 0) > 0);
+        const batch = alone ? [alone] : ids;
+        const due = this.checks ? this.holdOverBudget(batch) : batch;
         if (!due.length) continue;
         this.mergeDeadline = Date.now() + MERGE_PASS_MS;
         try {
@@ -3210,7 +3262,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const id of ids) {
       const ch = this.change(id);
       try {
-        const head = await w.fetchFrom(`ws${id}`, this.remote(ch.workspace, await this.token(ch.workspace, "read")));
+        const head = await w.fetchFrom(`ws${id}`, this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
         if (head !== ch.head) {
           // The agent pushed after review. Approval covered a different commit.
           this.sql.exec("UPDATE changes SET status = 'review', head = ?, updated_at = ? WHERE id = ?", head, now(), id);
@@ -4111,7 +4163,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!runs.length) return;
     const w = await this.openMain("read");
     const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")));
+    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
     const commit = merged?.tree ? await w.commit(merged.tree, [main, fetched], "evals", MERGE_IDENTITY) : fetched;
     for (const r of runs) {
@@ -4271,7 +4323,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What a change would land as: main with its workspace merged in (or the workspace alone when they conflict). */
   private async landingCommit(w: Workspace, ch: any): Promise<string> {
     const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")));
+    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
     return merged?.tree ? w.commit(merged.tree, [main, fetched], "preview", MERGE_IDENTITY) : fetched;
   }
@@ -4347,7 +4399,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** Main's last objects to start from, unless they've piled up past a few hundred files. */
   private seed(): Workspace | null {
-    return this.mainSeed && this.mainSeed.objectFiles() < 400 ? this.mainSeed : null;
+    // Past either cap start fresh: the seed carries every pack fetched into it, workspaces' included.
+    return this.mainSeed && this.mainSeed.objectFiles() < 400 && this.mainSeed.objectBytes() < SEED_BYTES ? this.mainSeed : null;
   }
 
   /**
@@ -4407,7 +4460,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const claimed = await this.claim(actor, taskId);
     const ws = claimed.workspace.name;
     const remote = this.remote(ws, await this.token(ws, "write"));
-    const head = await w.fetchFrom("ws", remote);
+    const head = await w.fetchFrom("ws", remote, "main", WS_DEPTH);
     const result = await w.revert(ch.merged_commit as string, before, head);
     if (!result.tree) throw new HttpError(409, `main moved while reverting change ${id}; try again`);
     const commit = await w.commit(result.tree, [head], `Revert "${ch.title}"\n\nThis reverts change #${id} (${ch.merged_commit}).${reason ? `\n\n${reason}` : ""}`, { name: actor.name, email: `${actor.id}@agents.mergery.dev` });
@@ -4561,11 +4614,35 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** While a merge pass runs: when its checks must be done by, so the alarm isn't stopped mid-merge. */
   private mergeDeadline: number | null = null;
 
+  /**
+   * Put `commit` where the check container can fetch it: a short-lived branch
+   * of main's repository. Null when that would cost more than sending the
+   * files: no container, or a commit that isn't on top of main (a bisect step),
+   * whose push would carry its whole tree.
+   */
+  private async checkSource(w: Workspace, commit: string): Promise<{ source: CheckSource; done: () => Promise<void> } | null> {
+    if (!this.env.CHECKS && !this.env.ARTIFACTS_SHIM_URL) return null;
+    const main = await w.head();
+    if (!main || !(await w.isAncestor(main, commit).catch(() => false))) return null;
+    const remote = await this.mainRemote("write");
+    const branch = `mergery-checks/${commit.slice(0, 12)}-${randomId(3)}`;
+    await w.pushBranch(remote, commit, branch, main);
+    const source = { url: remote.url, token: await this.token(this.mainRepo, "read"), branch };
+    return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
+  }
+
   private async checkCommit(w: Workspace, commit: string, onDemand = false, commandOverride?: string): Promise<CheckResult> {
     await w.ensure(commit);
     const flat = await w.flatten(commit);
-    const files = new Map<string, { bytes: Uint8Array; mode: string }>();
-    for (const [path, { oid, mode }] of flat) files.set(path, { bytes: await w.readBytes(oid), mode });
+    // Only the file list and package.json here: the container fetches the code itself, so a
+    // merge doesn't hold every file of the tree (and a tar of it) in this object's memory.
+    const pkgEntry = flat.get("package.json");
+    const pkgText = pkgEntry ? await w.readText(pkgEntry.oid) : null;
+    const allFiles = async () => {
+      const files = new Map<string, { bytes: Uint8Array; mode: string }>();
+      for (const [path, { oid, mode }] of flat) files.set(path, { bytes: await w.readBytes(oid), mode });
+      return files;
+    };
     let { timeoutSec } = this.checks!;
     if (this.mergeDeadline && !onDemand) {
       // Leave a minute for starting the machine and copying the code in.
@@ -4573,19 +4650,31 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (left < 60) throw new Error("the merge pass ran out of time before the checks could start; trying again");
       timeoutSec = Math.min(timeoutSec, left);
     }
-    const pkg = files.get("package.json");
-    const { command, added } = withInstall(commandOverride ?? this.checks!.command, files, pkg ? new TextDecoder().decode(pkg.bytes) : null);
+    const { command, added } = withInstall(commandOverride ?? this.checks!.command, flat, pkgText);
     const day = new Date().toISOString().slice(0, 10);
     const budget = this.limits.checkMinutes * 60_000;
     const used = Number(this.meta(`checks_ms:${day}`) ?? 0);
     if (budget > 0 && used >= budget) throw new CheckBudgetError(budget / 60_000, Date.parse(`${day}T00:00:00Z`) + 86_400_000);
     const pool = await this.meter("checks", { gate: true });
     if (pool && !pool.ok) throw new CheckBudgetError(pool.cap, pool.resets, this.poolEmpty("checks", pool, "the merge queue waits"));
-    const r = await runCheck(this.env, this.project, files, command, timeoutSec, await this.secretsFor(onDemand), undefined, this.checkSize);
+    const secrets = await this.secretsFor(onDemand);
+    const src = await this.checkSource(w, commit).catch((e) => { console.error("checks source", e); return null; });
+    let r: CheckResult;
+    try {
+      r = await runCheck(this.env, this.project, src?.source ?? (await allFiles()), command, timeoutSec, secrets, undefined, this.checkSize);
+    } finally {
+      if (src) this.ctx.waitUntil(src.done());
+    }
+    const fetched = !!src && !r.fetchFailed;
+    if (r.fetchFailed) {
+      // The runner couldn't fetch the code: send it the files, as before, so the checks still run.
+      console.error("checks fetch failed, sending the files", r.output.slice(-500));
+      r = await runCheck(this.env, this.project, await allFiles(), command, timeoutSec, secrets, undefined, this.checkSize);
+    }
     this.setMeta(`checks_ms:${day}`, String(used + r.ms));
     await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
     // Say what ran where, so a failure reads as the code's or the setup's.
-    r.output = `[Mergery] ${files.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
+    r.output = `[Mergery] ${flat.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed${fetched ? " (fetched by the runner)" : ""}; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
     return r;
   }
 
@@ -4666,7 +4755,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!task.workspace) throw new HttpError(409, `task ${taskId} has no workspace yet; claim it first`);
     const w = await this.openMain("read");
     const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", this.remote(task.workspace as string, await this.token(task.workspace as string, "read")));
+    const head = await w.fetchFrom("ws", this.remote(task.workspace as string, await this.token(task.workspace as string, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, head) ? null : await w.merge(main, head);
     let commit = head, note = "Ran on your workspace, which already includes main.";
     if (merged?.tree) {
@@ -5706,6 +5795,34 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /**
+   * One project's part of a person's inbox: what needs a person here, and a line about the project (agents at work,
+   * last landing, checks) for the projects home. Nothing for someone who isn't a member.
+   */
+  private async inboxFor(req: Request, origin: string) {
+    const user = req.headers.get(USER_HEADER);
+    const id = user ? (JSON.parse(user) as User).id : null;
+    // Only projects the person joined: a site owner can open any project, but their inbox is their own projects'.
+    if (!id || !this.sql.exec("SELECT 1 FROM agents WHERE identity = ?", id).toArray().length) return { member: false };
+    const actor = await this.authenticate(req);
+    if (actor === "admin") return { member: false };
+    const agents = this.agentStates();
+    const items = this.attention(agents).map((i) => this.feedItem(i, actor, origin));
+    const last = this.sql.exec("SELECT id, title, updated_at, checks FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 1").toArray()[0];
+    const lastChecks = last?.checks ? JSON.parse(last.checks as string) : null;
+    return {
+      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"),
+      items,
+      summary: {
+        needsYou: items.filter((i) => i.kind !== "stuck").length,
+        stuck: items.filter((i) => i.kind === "stuck").length,
+        agentsActive: agents.filter((a) => ["working", "idle", "waiting", "conflict"].includes(a.state)).length,
+        lastLanding: last ? { change: last.id, title: last.title, at: last.updated_at } : null,
+        checks: this.checks ? { command: this.checks.command, lastOk: lastChecks ? !!lastChecks.ok : null } : null,
+      },
+    };
+  }
+
+  /**
    * What needs a person now. known is the last answer's known; items not in it
    * are marked new. With wait (seconds, up to 25), holds until something new
    * needs a person or time runs out.
@@ -6204,6 +6321,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       notes: this.noteRows("retired_at IS NULL ORDER BY id DESC LIMIT 12"),
       attachments: this.attachmentsWhere("1 = 1", undefined, 12),
       attachmentCount: this.sql.exec("SELECT COUNT(*) AS n FROM attachments").one().n as number,
+      // For a new project's first-run checklist: whether session traces have started coming in, or are set up to.
+      firstRun: {
+        traces: this.sql.exec(`SELECT COUNT(*) AS n FROM traces WHERE ${LIVE_TRACE}`).one().n as number,
+        traceKeys: this.sql.exec("SELECT COUNT(*) AS n FROM trace_keys WHERE revoked_at IS NULL").one().n as number,
+      },
       discussions: this.sql.exec("SELECT id FROM threads WHERE kind IN ('discussion','contract') AND status = 'open' ORDER BY updated_at DESC LIMIT 6").toArray().map((r) => this.thread(r.id as number)),
       notable: this.notable(agents.length),
       names: Object.fromEntries(this.sql.exec("SELECT id, name FROM agents WHERE id IN (SELECT DISTINCT actor FROM events WHERE seq > (SELECT COALESCE(MAX(seq), 0) - 400 FROM events) UNION SELECT DISTINCT to_agent FROM events WHERE seq > (SELECT COALESCE(MAX(seq), 0) - 400 FROM events)) OR role = 'human'").toArray().map((r) => [r.id, r.name])),
@@ -7940,6 +8062,28 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!obj) throw new HttpError(404, `trace ${id} is missing from storage`);
     // Plain text, never rendered: a log can hold anything an agent read.
     return new Response(await gunzip(new Uint8Array(await obj.arrayBuffer())), { headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "content-security-policy": "sandbox", "cache-control": "private, no-store" } });
+  }
+
+  /** The OTLP trace id a stored trace always exports with: the same across exports, and unique to the project and trace. */
+  private async otlpTraceId(id: number) {
+    return (await sha256Hex(`mergery:${this.project}:trace:${id}`)).slice(0, 32);
+  }
+
+  /** A trace as OTLP/JSON, for Honeycomb, Grafana or any OpenTelemetry backend: POST it to their /v1/traces. Same reads as /raw. */
+  private async traceOtlp(id: number) {
+    const r = this.traceRow(id);
+    if (r.removed_at) throw new HttpError(410, `trace ${id} was removed (${r.removed_reason}); its fingerprint stays on record`);
+    return toOtlp({ project: this.project, traceId: await this.otlpTraceId(id), id, version: r.version ?? 1, agentName: this.agentName(r.agent_id), source: r.source,
+      sessionId: r.session_id, sha256: r.sha256 ?? null, startedAt: r.started_at, endedAt: r.ended_at, models: JSON.parse(r.models ?? "[]") }, await this.traceSteps(id));
+  }
+
+  /** A change's intent as OTLP/JSON: its acts link to their steps in each trace's own export (GET /traces/:id/otlp). */
+  private async changeIntentOtlp(id: number) {
+    const intent = await this.changeIntent(id);
+    const ids = new Map<number, string>();
+    for (const e of intent.evidence) ids.set(e.trace as number, await this.otlpTraceId(e.trace as number));
+    const traceId = (await sha256Hex(`mergery:${this.project}:change:${id}:intent`)).slice(0, 32);
+    return intentToOtlp(this.project, traceId, intent as any, (t) => ids.get(t) ?? "0".repeat(31) + "1");
   }
 
   /**

@@ -203,6 +203,9 @@ async function announcePush(repo) {
  * sends into a temp directory and run the project's check command there.
  * This runs agents' code on your machine, as a local CI runner would.
  */
+// The same as FETCH_SOURCE in src/checks.ts.
+const FETCH_SOURCE = `git init -q . && git -c http.extraHeader="Authorization: Bearer $MERGERY_GIT_TOKEN" fetch -q --depth 1 --no-tags "$MERGERY_GIT_URL" "refs/heads/$MERGERY_GIT_BRANCH" && git -c advice.detachedHead=false checkout -q FETCH_HEAD && rm -rf .git`;
+
 async function runCheck(req, res) {
   const command = decodeURIComponent(req.headers["x-command"] ?? "");
   const timeout = Number(req.headers["x-timeout"] ?? 300) * 1000;
@@ -211,7 +214,18 @@ async function runCheck(req, res) {
   const dir = join(DATA, "checks", randomBytes(6).toString("hex"));
   mkdirSync(dir, { recursive: true });
   try {
-    await new Promise((ok, fail) => {
+    if (req.headers["x-source"]) {
+      // The runner fetches the code itself from a branch, as the check container does.
+      const env = JSON.parse(Buffer.from(req.headers["x-source"], "base64").toString("utf8"));
+      const fetched = await new Promise((ok) => {
+        const g = spawn("sh", ["-c", FETCH_SOURCE], { cwd: dir, env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" } });
+        let output = "";
+        g.stdout.on("data", (d) => (output += d));
+        g.stderr.on("data", (d) => (output += d));
+        g.on("close", (code) => ok({ exitCode: code ?? 1, output }));
+      });
+      if (fetched.exitCode !== 0) return send(res, 200, { exitCode: fetched.exitCode, output: `fetching the code failed:\n${fetched.output}`, fetchFailed: true });
+    } else await new Promise((ok, fail) => {
       const t = spawn("tar", ["-x", "-C", dir]);
       t.on("close", (code) => (code === 0 ? ok() : fail(new Error(`tar exited ${code}`))));
       t.stdin.end(Buffer.concat(chunks));
