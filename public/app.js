@@ -273,6 +273,7 @@ async function boot() {
   // Signed in, open one of your own projects; with none yet, the empty page says how to start one, rather than
   // dropping you into a stranger's project as "not a member". Signed out, the showcase.
   if (!project) project = user ? projects.filter((p) => p.mine).at(-1)?.name : showcase[0] ?? projects.at(-1)?.name;
+  if (!location.hash) setTitle();
   if (project && !projects.some((p) => p.name === project)) projects.push({ name: project });
   // Signed out, the picker offers the showcase projects rather than everyone's.
   const listed = !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
@@ -3153,13 +3154,24 @@ async function showReport(days, summarize = false) {
   if (!$("#detail").open) $("#detail").showModal();
 }
 
+/** The tab title: the view, then the project, then Mergery ("#3 Add a limiter · ratekeeper · Mergery"), so tabs,
+ * history and bookmarks say what they are. Account and org pages aren't in a project: `own` leaves it out. */
+function setTitle(view = "", own = false) {
+  document.title = [view, own ? "" : project, "Mergery"].filter(Boolean).join(" · ");
+}
+
 function route() {
   const page = /^#(?:account|org\/([a-z0-9-]+))$/.exec(location.hash);
-  if (page) { page[1] ? showOrg(page[1]) : showAccount(); return; }
+  if (page) { setTitle(page[1] ? `Org ${page[1]}` : "Account", true); page[1] ? showOrg(page[1]) : showAccount(); return; }
   const ana = /^#(?:incident\/(bisect|change)\/(\d+)|(report|scorecards)(?:\/(\d+))?)$/.exec(location.hash);
-  if (ana) { ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return; }
+  if (ana) {
+    setTitle(ana[1] ? `Incident · ${ana[1] === "bisect" ? "bisect" : "change"} #${ana[2]}` : ana[3] === "report" ? "Factory report" : "Scorecards");
+    ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return;
+  }
   const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
   const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
+  // A first guess from the link; the change, task or contest page puts its title in once it has loaded.
+  setTitle(m ? `${m[1] === "change" ? "" : m[1] === "task" ? "Task " : "Contest "}#${m[2]}` : cm ? codeTitle(cm) : "");
   document.body.classList.toggle("reviewing", !!(m || cm));
   $("#review").hidden = !(m || cm);
   if (!cm) code = null;
@@ -3175,8 +3187,14 @@ function route() {
   if (m[1] === "change") loadReview(Number(m[2]), m[3] === "intent" ? "intent" : m[4] ? "code" : undefined).then(() => m[3] === "approve" ? readyApprove() : m[4] && showReviewEntry(m[4])); else if (m[1] === "task") loadTask(Number(m[2])); else loadContest(Number(m[2]));
 }
 window.addEventListener("hashchange", route);
+/** "src/limit.ts · Code", "History · Code · change #3": the file or folder first, since that's what tells tabs apart. */
+function codeTitle(cm) {
+  const path = cm[5] ? cm[5].split("/").map(decodeURIComponent).join("/").replace(/\/$/, "") : "";
+  const where = cm[1] ? `change #${cm[1]}` : cm[2] ? decodeURIComponent(cm[2]) : "";
+  return [cm[3] ? "History" : path, "Code", where].filter(Boolean).join(" · ");
+}
 // Closing the account or an org page leaves its link, so the same link opens it again.
-$("#detail").addEventListener("close", () => { if (/^#(account|org\/|incident\/|report|scorecards)/.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`); });
+$("#detail").addEventListener("close", () => { if (/^#(account|org\/|incident\/|report|scorecards)/.test(location.hash)) { history.replaceState(null, "", `${location.pathname}${location.search}`); setTitle(); } });
 
 let reviewLoads = 0;
 async function loadReview(id, mode) {
@@ -3186,6 +3204,7 @@ async function loadReview(id, mode) {
   const [c, rv] = await Promise.all([api(`/changes/${id}`), api(`/changes/${id}/reviewers`), HL]);
   if (load !== reviewLoads) return;
   if (c.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(c.error)}</p></div>`; return; }
+  setTitle(`#${id} ${c.title}`);
   const prev = review?.id === id ? review : null;
   review = { id, c, rv, pending: prev?.pending ?? [], view: store.get("loom-diff-view") ?? "unified", since: prev?.since ?? null, inter: null, file: prev?.file ?? 0,
     intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code", descOpen: prev?.descOpen ?? false, moreOpen: prev?.moreOpen ?? new Set() };
@@ -3663,6 +3682,7 @@ async function loadTask(id) {
   review = null;
   Object.assign(names, v.names);
   const t = v.task;
+  if (location.hash.startsWith(`#task/${id}`)) setTitle(`Task #${id} ${t.title}`);
   const live = v.intents.filter((i) => i.released_at === null);
   const taskLink = (x) => `<a data-task="${x.id}">#${x.id} ${esc(x.title)}</a> ${taskStatus(x.status)}`;
   const panel = (title, body, extra = "") => `<section class="panel"><div class="panel-head"><h2>${title}</h2>${extra}</div><div class="panel-body">${body}</div></section>`;
@@ -3721,6 +3741,7 @@ async function loadContest(id) {
   if (v.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(v.error)}</p></div>`; return; }
   review = null;
   const k = v.contest, open = k.status === "open";
+  if (location.hash.startsWith(`#contest/${id}`) && k.title) setTitle(`Contest #${id} ${k.title}`);
   const col = (a) => {
     const c = a.change;
     const tested = c?.context?.tested ? [].concat(c.context.tested).join("; ") : "";
