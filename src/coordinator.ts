@@ -3213,6 +3213,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
           await this.mergeBatch(due);
         } finally {
           this.mergeDeadline = null;
+          // The merge fetched each change's workspace into main's objects. Kept as the seed, those packs
+          // pile up pass after pass until the object runs out of memory (Dec 6: exceededMemory at 13:22Z
+          // and 13:35Z, a few one-change passes in a row, every merge cut off). Start the next one from main alone.
+          this.mainSeed = null;
         }
         if (this.meta("frozen")) break;
       }
