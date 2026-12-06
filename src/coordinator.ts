@@ -6548,10 +6548,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const text = (q.get("q") ?? "").trim();
     const state = q.get("state");
     const limit = Math.min(Number(q.get("limit") ?? 20), 200);
-    const like = `%${text.toLowerCase()}%`;
+    // instr, not LIKE: Durable Object SQLite refuses a LIKE pattern over 50 bytes, and a pasted path is longer.
+    const like = text.toLowerCase();
     const num = Number(text.replace(/^#/, ""));
     let agents = this.agentStates(
-      text ? "WHERE lower(a.name) LIKE ? OR lower(a.id) LIKE ? OR a.id IN (SELECT assignee FROM tasks WHERE lower(title) LIKE ? OR id = ?) OR a.id IN (SELECT agent_id FROM intents WHERE released_at IS NULL AND lower(paths) LIKE ?) OR a.id IN (SELECT agent_id FROM changes WHERE id = ?)" : "",
+      text ? "WHERE instr(lower(a.name), ?) > 0 OR instr(lower(a.id), ?) > 0 OR a.id IN (SELECT assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ?) OR a.id IN (SELECT agent_id FROM intents WHERE released_at IS NULL AND instr(lower(paths), ?) > 0) OR a.id IN (SELECT agent_id FROM changes WHERE id = ?)" : "",
       ...(text ? [like, like, like, num || -1, like, num || -1] : []),
     ).filter((a) => a.state !== "human" || !state);
     // "present": every agent that isn't away, the ones a person might steer right now.
@@ -6565,8 +6566,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     else if (state) agents = agents.filter((a) => a.state === state);
     agents.sort((a, b) => b.lastSeen - a.lastSeen);
     const total = agents.length;
-    const tasks = text ? this.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE lower(title) LIKE ? OR id = ? ORDER BY updated_at DESC LIMIT 8", like, num || -1).toArray().map((t) => ({ ...t, assigneeName: this.agentName(t.assignee as string) })) : [];
-    const changes = text ? this.sql.exec("SELECT id, title, status, agent_id FROM changes WHERE lower(title) LIKE ? OR id = ? OR lower(files) LIKE ? ORDER BY updated_at DESC LIMIT 8", like, num || -1, like).toArray().map((c) => ({ ...c, agentName: this.agentName(c.agent_id as string) })) : [];
+    const tasks = text ? this.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ? ORDER BY updated_at DESC LIMIT 8", like, num || -1).toArray().map((t) => ({ ...t, assigneeName: this.agentName(t.assignee as string) })) : [];
+    const changes = text ? this.sql.exec("SELECT id, title, status, agent_id FROM changes WHERE instr(lower(title), ?) > 0 OR id = ? OR instr(lower(files), ?) > 0 ORDER BY updated_at DESC LIMIT 8", like, num || -1, like).toArray().map((c) => ({ ...c, agentName: this.agentName(c.agent_id as string) })) : [];
     return { agents: agents.slice(0, limit), total, tasks, changes };
   }
 
@@ -6610,9 +6611,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     };
     const recency = (t: number) => 1 / (1 + (now - t) / (7 * 86400_000));
     // The paths go in as JSON: a term per file broke SQLite's expression depth (100) on a change of a hundred files.
+    // Folders match by prefix, not LIKE: Durable Object SQLite refuses a LIKE pattern over 50 bytes
+    // ("LIKE or GLOB pattern too complex"), and a deep folder is longer than that.
     const rows = files.length || folders.length ? this.sql.exec(
-      "SELECT * FROM familiarity WHERE path IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM json_each(?) f WHERE familiarity.path LIKE f.value) LIMIT 5000",
-      JSON.stringify(files), JSON.stringify(folders.map((f) => `${f}/%`))).toArray() : [];
+      "SELECT * FROM familiarity WHERE path IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM json_each(?) f WHERE substr(familiarity.path, 1, length(f.value)) = f.value) LIMIT 5000",
+      JSON.stringify(files), JSON.stringify(folders.map((f) => `${f}/`))).toArray() : [];
     for (const r of rows) {
       const path = r.path as string, sym = r.symbol as string, wrote = r.kind === "wrote";
       if (isHousekeeping(path)) continue;
@@ -7755,10 +7758,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const priorities = (q.get("priority") ?? "").split(",").map((p) => p.trim().toLowerCase()).filter((p) => (PRIORITIES as readonly string[]).includes(p));
     const where = [
       statuses ? `t.status IN (${statuses.map(() => "?").join(",") || "NULL"})` : "1",
-      text ? "(lower(t.title) LIKE ? OR t.id = ?)" : "1",
+      text ? "(instr(lower(t.title), ?) > 0 OR t.id = ?)" : "1",
       priorities.length ? `COALESCE(t.priority, 'normal') IN (${priorities.map(() => "?").join(",")})` : "1",
     ].join(" AND ");
-    const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [`%${text}%`, Number(text.replace(/^#/, "")) || -1] : []), ...priorities];
+    const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...priorities];
     // sort=priority: urgent first, then high, newest first within each.
     const order = q.get("sort") === "priority" ? `${PRIORITY_RANK("t.priority")}, t.id DESC` : "t.id DESC";
     const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,

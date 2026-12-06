@@ -3263,8 +3263,10 @@ async function loadReview(id, mode) {
   // Opening a change while sign-in is still being checked loads it twice; only the newest load draws,
   // so a slow first load can't draw the page as signed out after the signed-in one.
   const load = ++reviewLoads;
-  const [c, rv] = await Promise.all([api(`/changes/${id}`), api(`/changes/${id}/reviewers`), HL]);
+  let [c, rv] = await Promise.all([api(`/changes/${id}`), api(`/changes/${id}/reviewers`), HL]);
   if (load !== reviewLoads) return;
+  // Suggested reviewers are extra: if they fail to load, the change still shows.
+  if (!Array.isArray(rv?.requested) || !Array.isArray(rv?.candidates)) rv = { requested: Array.isArray(rv?.requested) ? rv.requested : [], candidates: Array.isArray(rv?.candidates) ? rv.candidates : [] };
   if (c.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(c.error)}</p></div>`; return; }
   setTitle(`#${id} ${c.title}`);
   const prev = review?.id === id ? review : null;
