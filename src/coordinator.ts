@@ -1206,6 +1206,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
+      if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
       if (a === "skill") return new Response(skill(url.origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
@@ -2159,6 +2160,37 @@ export class ProjectCoordinator extends DurableObject<Env> {
       });
     }
     return { repo, head, base: mainHead, commits: out };
+  }
+
+  /**
+   * "Why is this line here?": main's file in blocks of lines, each with the landing that last changed it and, through
+   * that change, the intent behind it (the dashboard opens the change's Intent view at the step that edited the file).
+   */
+  private async blame(path: string) {
+    path = path.replace(/^\/+/, "");
+    if (!path) throw new HttpError(400, "path is required");
+    const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed());
+    const head = await w.head();
+    if (!head) throw new HttpError(404, "main has no commits yet");
+    const b = await w.blame(head, path);
+    if (!b) throw new HttpError(404, `${path} isn't on main`);
+    const byCommit = new Map(this.sql.exec("SELECT id, title, agent_id, task_id, merged_commit FROM changes WHERE merged_commit IS NOT NULL").toArray().map((c) => [c.merged_commit as string, c]));
+    const commits: Record<string, unknown> = {};
+    for (const oid of new Set(b.lines)) {
+      const c = (await w.log(oid, 1).catch(() => []))[0];
+      const ch = byCommit.get(oid);
+      const traces = ch ? this.traceCount(ch.id as number) : 0;
+      commits[oid] = {
+        oid, message: c?.message.trim().split("\n")[0] ?? "", at: c?.author.at ?? null, author: c?.author.name ?? null,
+        change: ch ? { id: ch.id, title: ch.title, task: ch.task_id, agent: ch.agent_id, agentName: this.agentName(ch.agent_id as string), traces } : null,
+      };
+    }
+    const blocks: { start: number; end: number; commit: string }[] = [];
+    b.lines.forEach((oid, i) => {
+      const last = blocks.at(-1);
+      if (last && last.commit === oid) last.end = i + 1; else blocks.push({ start: i + 1, end: i + 1, commit: oid });
+    });
+    return { path, head, complete: b.complete, blocks, commits };
   }
 
   /** The files of main, a workspace or a change as a zip. */

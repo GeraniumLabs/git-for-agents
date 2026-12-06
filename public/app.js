@@ -1429,11 +1429,12 @@ function crumbs(path, isFile) {
   return `<nav class="crumbs mono"><a href="${codeHref(code.target)}">${esc(project)}</a>${links.map((l) => ` <span class="meta">/</span> ${l}`).join("")}</nav>`;
 }
 
-function srcHtml(text, path) {
+function srcHtml(text, path, blame = null) {
   if (text.includes("\u0000")) return `<p class="empty">A binary file. Download the zip to get it.</p>`;
   const lines = text.replace(/\n$/, "").split("\n");
   const shown = codeLines(lines.slice(0, MAX_CODE_LINES).join("\n"), path);
-  return `<pre class="code-src"><code>${shown.map((l, i) => `<span class="cl"><span class="ln" data-ln="${i + 1}"></span>${l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
+  const gutter = blame ? blameGutter(blame, path) : null;
+  return `<pre class="code-src${gutter ? " blamed" : ""}"><code>${shown.map((l, i) => `<span class="cl${gutter ? ` ${gutter.cls[i]}` : ""}">${gutter ? gutter.html[i] : ""}<span class="ln" data-ln="${i + 1}"></span>${gutter ? `<span class="cc">${l}</span>` : l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
 }
 
 /** A folder: its folders and files, then its README if it has one. */
@@ -1454,15 +1455,39 @@ async function codeFolder(dir) {
     ${rd}`;
 }
 
+/**
+ * The blame column: at the first line of each block, the change that last touched it (or the commit, for history from
+ * before Mergery). Its link opens the change's Intent view at the step that edited this file.
+ */
+function blameGutter(b, path) {
+  const html = [], cls = [];
+  b.blocks.forEach((k, n) => {
+    const c = b.commits[k.commit] ?? {};
+    const ch = c.change;
+    const label = ch ? `<a href="#change/${ch.id}${ch.traces ? "/intent" : ""}" data-why="${ch.id}" data-why-path="${esc(path)}" title="${esc(`#${ch.id} ${ch.title} · ${ch.agentName ?? ""}${ch.traces ? " · open the intent behind it" : " · no trace: open the change"}`)}">#${ch.id} ${esc(ch.title)}</a>`
+      : `<span title="${esc(`${c.message ?? ""} · ${c.author ?? ""}`)}">${esc(c.message || k.commit.slice(0, 7))}</span>`;
+    const by = ch ? ch.agentName ?? "" : c.author ?? "";
+    for (let i = k.start; i <= k.end; i++) {
+      cls[i - 1] = n % 2 ? "bk-odd" : "bk-even";
+      html[i - 1] = `<span class="bl">${i === k.start ? `${label}<span class="bl-meta">${esc(by)}${c.at ? ` · ${ago(c.at)} ago` : ""}</span>` : ""}</span>`;
+    }
+  });
+  return { html, cls };
+}
+
 async function codeFile(path) {
-  const [f] = await Promise.all([api(`/files?${code.q}&path=${encodeURIComponent(path)}`), HL]);
+  // Blame reads main's history, so it's offered on main only, and stays on from file to file once turned on.
+  const onMain = !code.target.change && !code.target.workspace;
+  const blaming = onMain && store.get("loom-blame") === "1";
+  const [f, , b] = await Promise.all([api(`/files?${code.q}&path=${encodeURIComponent(path)}`), HL, blaming ? api(`/blame?path=${encodeURIComponent(path)}`) : null]);
   if (f.error) return `${crumbs(path, true)}<p class="empty">${esc(f.error)}</p>`;
   const lines = f.content.replace(/\n$/, "").split("\n").length;
   code.content = f.content;
+  const blame = b && !b.error ? b : null;
   return `${crumbs(path, true)}
     <div class="code-file">
-      <div class="code-fhead"><span class="meta">${plural(lines, ["line", "lines"])} · ${(new Blob([f.content]).size / 1024).toFixed(1)} KB</span><span class="grow"></span><button class="ghost mini" id="code-copy" title="Copy the file's contents">Copy</button></div>
-      ${srcHtml(f.content, path)}
+      <div class="code-fhead"><span class="meta">${plural(lines, ["line", "lines"])} · ${(new Blob([f.content]).size / 1024).toFixed(1)} KB${b?.error ? ` · ${esc(b.error)}` : blame && !blame.complete ? " · blame reaches back only so far: the oldest lines may be older" : ""}</span><span class="grow"></span>${onMain ? `<button class="ghost mini${blaming ? " on" : ""}" id="code-blame" aria-pressed="${blaming}" title="Why is each line here? Shows the change that last touched it, and opens the intent behind it">${blaming ? "Hide why" : "Why is this here?"}</button>` : ""}<button class="ghost mini" id="code-copy" title="Copy the file's contents">Copy</button></div>
+      ${srcHtml(f.content, path, blame)}
     </div>`;
 }
 
@@ -1534,6 +1559,8 @@ async function loadCode(target, view, path) {
   main.innerHTML = html;
   wire(main);
   if ($("#code-copy")) $("#code-copy").onclick = () => navigator.clipboard?.writeText(code.content).then(() => toast("Copied"));
+  if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path); };
+  for (const a of main.querySelectorAll("[data-why]")) a.onclick = () => { blameFocus = { change: Number(a.dataset.why), path: a.dataset.whyPath }; };
   if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
 }
 
@@ -3240,6 +3267,7 @@ async function loadReview(id, mode) {
     if (review?.id !== id) return;
     review.intent = it;
     const y = window.scrollY; drawReview(); window.scrollTo(0, y);
+    focusBlame(id);
   }).catch(() => {});
   const lastMine = c.reviewedHeads.filter((r) => r.reviewer === me?.id).at(-1)?.head;
   review.lastMine = lastMine && lastMine !== c.head ? lastMine : null;
@@ -3250,6 +3278,24 @@ async function loadReview(id, mode) {
   } else review.since = false;
   if (load !== reviewLoads) return;
   drawReview();
+  focusBlame(id);
+}
+
+/** From the code page's blame: the change that last touched a line, opened at the step that edited the file. */
+let blameFocus = null;
+function focusBlame(id) {
+  if (blameFocus?.change !== id || !review) return;
+  const { path } = blameFocus;
+  if (review.intent && review.mode === "intent") {
+    const act = actsForFile(path).at(-1);
+    const el = act && document.getElementById(actId(act));
+    if (el) { el.scrollIntoView({ block: "center" }); flash(el); }
+    blameFocus = null;
+  } else if (!review.c.traceCount) {
+    // No trace: the file's diff is the closest thing to a reason.
+    document.getElementById(fileId(path))?.scrollIntoView({ block: "start" });
+    blameFocus = null;
+  }
 }
 
 /** A link to one review: scroll to it in the Reviews panel and mark it for a moment. */

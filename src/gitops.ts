@@ -345,6 +345,64 @@ export class Workspace {
     }));
   }
 
+  /** The blob a path names in a commit's tree, or null when it isn't there. Reads only the trees along the path. */
+  async blobAt(commit: string, path: string): Promise<string | null> {
+    let tree = (await git.readCommit({ fs: this.fs, dir: DIR, oid: commit })).commit.tree;
+    const parts = path.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      let entries = this.trees.get(tree);
+      if (!entries) this.trees.set(tree, (entries = (await git.readTree({ fs: this.fs, dir: DIR, oid: tree })).tree));
+      const e = entries.find((x) => x.path === parts[i]);
+      if (!e) return null;
+      if (i === parts.length - 1) return e.type === "blob" ? e.oid : null;
+      if (e.type !== "tree") return null;
+      tree = e.oid;
+    }
+    return null;
+  }
+
+  /**
+   * Which commit last changed each line of a file, walking first parents from `head` (on main, each landing is one
+   * commit there). Lines older than `depth` commits, or than the history this copy has, belong to the oldest version
+   * seen, and `complete` says so. Returns the commit of each line, top to bottom.
+   */
+  async blame(head: string, path: string, depth = 300): Promise<{ lines: string[]; complete: boolean } | null> {
+    const versions: { commit: string; blob: string }[] = [];
+    let at: string | null = head, blob = await this.blobAt(head, path);
+    if (!blob) return null;
+    let complete = false;
+    for (let n = 0; at && n < depth; n++) {
+      let parent: string | null;
+      try { parent = (await git.readCommit({ fs: this.fs, dir: DIR, oid: at })).commit.parent[0] ?? null; } catch { break; }
+      let before: string | null = null;
+      let known = true;
+      if (parent) { try { before = await this.blobAt(parent, path); } catch { known = false; } }
+      if (!known) { versions.push({ commit: at, blob }); break; }
+      if (before !== blob) versions.push({ commit: at, blob });
+      if (!before) { complete = true; break; }
+      at = parent; blob = before;
+    }
+    if (!versions.length || versions.at(-1)!.blob !== blob) versions.push({ commit: at ?? head, blob });
+    // Oldest first: every line starts as the oldest version's, then each newer version keeps the lines it didn't change.
+    versions.reverse();
+    const split = (s: string) => s.replace(/\n$/, "").split("\n");
+    let text = split(await this.readText(versions[0].blob));
+    let owners = text.map(() => versions[0].commit);
+    for (const v of versions.slice(1)) {
+      const next = split(await this.readText(v.blob));
+      const out: string[] = [];
+      let i = 0;
+      for (const c of diffIndices(text, next)) {
+        for (; i < c.buffer1[0]; i++) out.push(owners[i]);
+        for (let k = 0; k < c.buffer2[1]; k++) out.push(v.commit);
+        i = c.buffer1[0] + c.buffer1[1];
+      }
+      for (; i < text.length; i++) out.push(owners[i]);
+      text = next; owners = out;
+    }
+    return { lines: owners, complete };
+  }
+
   async changes(from: string | null, to: string): Promise<FileChange[]> {
     return diffFlat(await this.flatten(from), await this.flatten(to));
   }
