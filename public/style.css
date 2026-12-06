@@ -963,3 +963,15 @@ dialog .set-nav .set-tab.on { background: var(--chip); box-shadow: inset 3px 0 0
 .rv-jump .mono { color: var(--info); }
 .rv-rev.flash, .thr.flash { animation: rv-flash 1.6s ease-out; }
 @keyframes rv-flash { from { background: color-mix(in srgb, var(--warn, #f5c542) 30%, transparent); } to { background: transparent; } }
+
+/* Inbox: what needs you across projects, and a line about each project. */
+.ib-item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 6px 0; background: var(--panel); }
+.ib-item .row { margin-top: 0; }
+.ib-item .opts { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+.ib-item .opts button { margin-top: 0; }
+.ib-item .row + .row { margin-top: 6px; }
+table.ib-projects { width: 100%; border-collapse: collapse; font-size: var(--fs-13); }
+table.ib-projects th { text-align: left; font-weight: 600; color: var(--muted); font-size: var(--fs-12); padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); }
+table.ib-projects td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+#inbox-open .tcount { margin-left: 4px; }
+@media (max-width: 640px) { table.ib-projects th:nth-child(3), table.ib-projects td:nth-child(3), table.ib-projects th:nth-child(5), table.ib-projects td:nth-child(5) { display: none; } }
