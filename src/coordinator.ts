@@ -26,7 +26,7 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, sha256 as digestOf, typeOf } from "./attachments";
-import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, sha256Hex, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
@@ -1223,10 +1223,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "attachments" && b && !c) return json(this.attachmentView(this.attachmentRow(Number(b))));
       // An owner can publish a public project's traces, so anyone can review a change's intent without signing in.
       if (this.tracesPublic) {
-        if (a === "changes" && b && c === "intent") return json(await this.changeIntent(Number(b)));
+        if (a === "changes" && b && c === "intent") return d === "otlp" ? json(await this.changeIntentOtlp(Number(b))) : json(await this.changeIntent(Number(b)));
         if (a === "traces" && !b) return json(await this.listTraces(url.searchParams));
         if (a === "traces" && b && b !== "settings") {
           if (c === "raw") return await this.serveTrace(Number(b));
+          if (c === "otlp") return json(await this.traceOtlp(Number(b)));
           if (c === "verify") return json(await this.verifyTrace(Number(b)));
           if (c === "versions") return json(this.traceVersions(Number(b)));
           if (!c) return json(await this.traceDetail(Number(b), url.searchParams));
@@ -1398,7 +1399,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
     if (a === "changes" && b && c === "intent" && m === "GET") {
       this.assertCanReadTraces(actor);
-      return json(await this.changeIntent(Number(b)));
+      return d === "otlp" ? json(await this.changeIntentOtlp(Number(b))) : json(await this.changeIntent(Number(b)));
     }
     // Asking Mergery about what it holds, the incident view and the factory report: people only, like traces.
     if (a === "ask" && m === "POST") { this.assertCanReadTraces(actor); return json(await this.askLoom(actor, body)); }
@@ -1417,6 +1418,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (b === "settings") { ownerOnly("see trace settings"); return json(this.traceSettings); }
       if (!b) return json(await this.listTraces(url.searchParams));
       if (b && c === "raw") return await this.serveTrace(Number(b));
+      if (b && c === "otlp") return json(await this.traceOtlp(Number(b)));
       if (b && c === "verify") return json(await this.verifyTrace(Number(b)));
       if (b && c === "versions") return json(this.traceVersions(Number(b)));
       if (b && !c) return json(await this.traceDetail(Number(b), url.searchParams));
@@ -7879,6 +7881,28 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!obj) throw new HttpError(404, `trace ${id} is missing from storage`);
     // Plain text, never rendered: a log can hold anything an agent read.
     return new Response(await gunzip(new Uint8Array(await obj.arrayBuffer())), { headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "content-security-policy": "sandbox", "cache-control": "private, no-store" } });
+  }
+
+  /** The OTLP trace id a stored trace always exports with: the same across exports, and unique to the project and trace. */
+  private async otlpTraceId(id: number) {
+    return (await sha256Hex(`mergery:${this.project}:trace:${id}`)).slice(0, 32);
+  }
+
+  /** A trace as OTLP/JSON, for Honeycomb, Grafana or any OpenTelemetry backend: POST it to their /v1/traces. Same reads as /raw. */
+  private async traceOtlp(id: number) {
+    const r = this.traceRow(id);
+    if (r.removed_at) throw new HttpError(410, `trace ${id} was removed (${r.removed_reason}); its fingerprint stays on record`);
+    return toOtlp({ project: this.project, traceId: await this.otlpTraceId(id), id, version: r.version ?? 1, agentName: this.agentName(r.agent_id), source: r.source,
+      sessionId: r.session_id, sha256: r.sha256 ?? null, startedAt: r.started_at, endedAt: r.ended_at, models: JSON.parse(r.models ?? "[]") }, await this.traceSteps(id));
+  }
+
+  /** A change's intent as OTLP/JSON: its acts link to their steps in each trace's own export (GET /traces/:id/otlp). */
+  private async changeIntentOtlp(id: number) {
+    const intent = await this.changeIntent(id);
+    const ids = new Map<number, string>();
+    for (const e of intent.evidence) ids.set(e.trace as number, await this.otlpTraceId(e.trace as number));
+    const traceId = (await sha256Hex(`mergery:${this.project}:change:${id}:intent`)).slice(0, 32);
+    return intentToOtlp(this.project, traceId, intent as any, (t) => ids.get(t) ?? "0".repeat(31) + "1");
   }
 
   /**

@@ -533,21 +533,32 @@ function parseOtel(text: string, keepThoughts: boolean): ParsedTrace {
     b.sessionId ??= at["session.id"] ?? at["gen_ai.conversation.id"] ?? s.traceId ?? null;
     const ts = time(s.startTimeUnixNano);
     b.seen(time(s.endTimeUnixNano));
+    const op = at["gen_ai.operation.name"];
+    // The agent's whole session (Mergery's own export opens with one): its steps are its child spans.
+    if (op === "invoke_agent" || op === "create_agent") continue;
     const model = at["gen_ai.response.model"] ?? at["gen_ai.request.model"];
     if (model) b.models.add(model);
     const tin = Number(at["gen_ai.usage.input_tokens"] ?? 0) || undefined;
     const tout = Number(at["gen_ai.usage.output_tokens"] ?? 0) || undefined;
     if (tin) b.tokensIn += tin;
     if (tout) b.tokensOut += tout;
-    const op = at["gen_ai.operation.name"];
     const failed = s.status?.code === 2 || s.status?.code === "STATUS_CODE_ERROR";
+    // A span Mergery exported (toOtlp) says which kind of step it was, so prompts and thoughts come back as themselves.
+    const kind = at["mergery.step.kind"];
+    if (typeof kind === "string" && STEP_KINDS.has(kind) && kind !== "tool_call") {
+      const files = Array.isArray(at["mergery.files"]) ? at["mergery.files"].filter((f: unknown) => typeof f === "string") : [];
+      b.add({ ts, kind: kind as StepKind, tool: at["gen_ai.tool.name"], loomCall: at["mergery.call"], preview: asText(at["mergery.step.text"] ?? ""), files, model, tokensIn: tin, tokensOut: tout, ...(failed || kind === "error" ? { error: true } : {}) });
+      continue;
+    }
     if (op === "execute_tool" || at["gen_ai.tool.name"]) {
       const name = String(at["gen_ai.tool.name"] ?? s.name ?? "tool");
       let args: any = at["gen_ai.tool.call.arguments"] ?? at["gen_ai.tool.arguments"];
       if (typeof args === "string") { try { args = JSON.parse(args); } catch { /* keep as text */ } }
-      b.add({ ts, kind: failed ? "error" : "tool_call", tool: name, loomCall: loomCallOf(name, args), preview: asText(args ?? s.name), files: filesOf(args), model, error: failed });
+      b.add({ ts, kind: failed ? "error" : "tool_call", tool: name, loomCall: at["mergery.call"] ?? loomCallOf(name, args), preview: asText(args ?? s.name),
+        files: Array.isArray(at["mergery.files"]) ? at["mergery.files"].filter((f: unknown) => typeof f === "string") : filesOf(args), model, error: failed });
       const result = at["gen_ai.tool.call.result"];
       if (result !== undefined) b.add({ ts: time(s.endTimeUnixNano), kind: "tool_result", tool: name, loomCall: loomCallOf(name, null), preview: asText(result) });
+
     } else if (model || op) {
       const out = at["gen_ai.completion"] ?? at["gen_ai.output.messages"] ?? s.name;
       b.add({ ts, kind: failed ? "error" : "message", preview: asText(out), model, tokensIn: tin, tokensOut: tout, error: failed });
@@ -745,4 +756,117 @@ export function intentOf(steps: Step[], scope: { paths: string[]; taskId?: numbe
     }
   }
   return { asks: [...asks.values()], acts };
+}
+
+// ── OTLP export: a trace (or a change's intent) for any OpenTelemetry backend ─
+
+/** One OTLP/JSON attribute; empty values are left out. */
+type OtlpValue = { stringValue: string } | { intValue: string } | { boolValue: boolean } | { arrayValue: { values: OtlpValue[] } };
+const otlpValue = (v: unknown): OtlpValue | null => {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v === "boolean") return { boolValue: v };
+  if (typeof v === "number" && Number.isInteger(v)) return { intValue: String(v) };
+  if (Array.isArray(v)) return v.length ? { arrayValue: { values: v.map(otlpValue).filter((x): x is OtlpValue => !!x) } } : null;
+  return { stringValue: typeof v === "string" ? v : String(v) };
+};
+const otlpAttrs = (o: Record<string, unknown>) =>
+  Object.entries(o).flatMap(([key, v]) => { const value = otlpValue(v); return value ? [{ key, value }] : []; });
+const nanos = (ms: number | null | undefined) => String(BigInt(Math.max(0, Math.round(ms ?? 0))) * 1_000_000n);
+/** Span ids are 16 hex digits and never all zero: the session is 1, step n is n + 1. */
+export const otlpSpanId = (seq: number) => (seq + 1).toString(16).padStart(16, "0");
+const ROOT_SPAN = otlpSpanId(0);
+const OK = { code: 1 }, FAILED = { code: 2 };
+const resourceOf = (project: string) => otlpAttrs({ "service.name": "mergery", "mergery.project": project });
+const SCOPE = { name: "mergery", version: "1" };
+
+/** What toOtlp needs to know about the trace besides its steps. */
+export interface OtlpTraceMeta {
+  project: string;
+  /** 32 hex digits: the same trace always exports with the same id. */
+  traceId: string;
+  id: number;
+  version: number;
+  agentName: string | null;
+  source: string;
+  sessionId: string | null;
+  sha256: string | null;
+  startedAt: number | null;
+  endedAt: number | null;
+  models: string[];
+}
+
+/**
+ * A stored trace as OTLP/JSON (an ExportTraceServiceRequest) that follows the
+ * OpenTelemetry GenAI conventions: one invoke_agent span for the session and
+ * a child span per step (chat for the model's messages, execute_tool for tool
+ * calls with their results). Mergery's own attributes (mergery.step.kind,
+ * mergery.files, mergery.call) carry what the conventions have no name for,
+ * so the export reads back into the same steps. Steps are already redacted.
+ */
+export function toOtlp(meta: OtlpTraceMeta, steps: Step[]) {
+  const spans: any[] = [];
+  const at = (i: number) => steps[i]?.ts ?? null;
+  const startOf = meta.startedAt ?? steps.find((s) => s.ts !== null)?.ts ?? 0;
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    const start = s.ts ?? at(i - 1) ?? startOf;
+    let end = at(i + 1) ?? start;
+    const base = { traceId: meta.traceId, spanId: otlpSpanId(s.seq), parentSpanId: ROOT_SPAN, kind: 1 };
+    if (s.kind === "tool_call") {
+      // A call's result is usually the next step: it becomes the call span's result, as the conventions have it.
+      // A failed result stays a step of its own (an error span), as every reader has it.
+      const next = steps[i + 1];
+      const result = next && next.kind === "tool_result" && (!next.tool || next.tool === s.tool) ? next : null;
+      if (result) { end = result.ts ?? end; i++; }
+      spans.push({ ...base, name: `execute_tool ${s.tool ?? "tool"}`, startTimeUnixNano: nanos(start), endTimeUnixNano: nanos(Math.max(end, start)),
+        attributes: otlpAttrs({ "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": s.tool ?? "tool", "gen_ai.tool.call.arguments": s.preview,
+          "gen_ai.request.model": s.model, "gen_ai.usage.input_tokens": s.tokensIn, "gen_ai.usage.output_tokens": s.tokensOut,
+          "gen_ai.tool.call.result": result?.preview, "mergery.step.seq": s.seq, "mergery.call": s.loomCall, "mergery.files": s.files }),
+        status: OK });
+      continue;
+    }
+    const chat = s.kind === "message" || (s.kind === "thought" && !!s.model);
+    const role = s.kind === "prompt" ? "user" : s.kind === "context" ? "system" : "assistant";
+    spans.push({ ...base, name: chat ? `chat ${s.model ?? ""}`.trim() : `mergery.${s.kind}`, startTimeUnixNano: nanos(start), endTimeUnixNano: nanos(Math.max(end, start)),
+      attributes: otlpAttrs({
+        ...(chat ? { "gen_ai.operation.name": "chat", "gen_ai.request.model": s.model, "gen_ai.usage.input_tokens": s.tokensIn, "gen_ai.usage.output_tokens": s.tokensOut } : {}),
+        [role === "assistant" ? "gen_ai.output.messages" : "gen_ai.input.messages"]: JSON.stringify([{ role, parts: [{ type: s.kind === "thought" ? "reasoning" : "text", content: s.preview }] }]),
+        "gen_ai.tool.name": s.tool, "mergery.step.kind": s.kind, "mergery.step.seq": s.seq, "mergery.step.text": s.preview, "mergery.call": s.loomCall, "mergery.files": s.files,
+      }),
+      status: s.error || s.kind === "error" ? FAILED : OK });
+  }
+  const endOf = Math.max(meta.endedAt ?? 0, ...spans.map((x) => Number(BigInt(x.endTimeUnixNano) / 1_000_000n)), startOf);
+  spans.unshift({ traceId: meta.traceId, spanId: ROOT_SPAN, kind: 1, name: `invoke_agent ${meta.agentName ?? "agent"}`,
+    startTimeUnixNano: nanos(startOf), endTimeUnixNano: nanos(endOf),
+    attributes: otlpAttrs({ "gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": meta.agentName, "gen_ai.conversation.id": meta.sessionId,
+      "gen_ai.request.model": meta.models[0], "mergery.trace.id": meta.id, "mergery.trace.version": meta.version, "mergery.trace.sha256": meta.sha256, "mergery.trace.source": meta.source }),
+    status: OK });
+  return { resourceSpans: [{ resource: { attributes: resourceOf(meta.project) }, scopeSpans: [{ scope: SCOPE, spans }] }] };
+}
+
+/** A change's intent (the coordinator's changeIntent view) as OTLP/JSON: one span per ask, decision, review and act, each act linked to its step's span in its trace's own export. */
+export function intentToOtlp(project: string, traceId: string, intent: {
+  change: number; title: string; paths: string[]; unexplained: string[];
+  task: { id: number; title: string };
+  person: { kind: string; text: string; at: number | null; byName?: string | null; trace?: number; seq?: number }[];
+  agent: (IntentAct & { trace: number; agentName: string | null })[];
+  evidence: { trace: number; sha256: string | null; version: number }[];
+}, traceIdOf: (trace: number) => string) {
+  const spans: any[] = [];
+  const times = [...intent.person.map((p) => p.at), ...intent.agent.map((a) => a.ts)].filter((t): t is number => typeof t === "number");
+  const start = times.length ? Math.min(...times) : 0, end = times.length ? Math.max(...times) : 0;
+  let n = 0;
+  const child = (name: string, ts: number | null, attrs: Record<string, unknown>, links: any[] = [], failed = false) =>
+    spans.push({ traceId, spanId: otlpSpanId(++n), parentSpanId: ROOT_SPAN, kind: 1, name, startTimeUnixNano: nanos(ts ?? start), endTimeUnixNano: nanos(ts ?? start),
+      attributes: otlpAttrs(attrs), links, status: failed ? FAILED : OK });
+  const link = (trace: number | undefined, seq: number | undefined) => (trace != null && seq != null ? [{ traceId: traceIdOf(trace), spanId: otlpSpanId(seq), attributes: otlpAttrs({ "mergery.trace.id": trace, "mergery.step.seq": seq }) }] : []);
+  for (const p of intent.person) child(`mergery.${p.kind}`, p.at, { "mergery.intent.side": "person", "mergery.intent.kind": p.kind, "mergery.intent.text": p.text, "mergery.by": p.byName, "mergery.trace.id": p.trace, "mergery.step.seq": p.seq }, link(p.trace, p.seq));
+  for (const a of intent.agent) child(`mergery.act ${a.kind}`, a.ts, { "mergery.intent.side": "agent", "mergery.intent.kind": a.kind, "mergery.intent.text": a.what, "mergery.intent.why": a.why,
+    "mergery.files": a.files, "gen_ai.agent.name": a.agentName, "mergery.trace.id": a.trace, "mergery.step.seq": a.seq }, link(a.trace, a.seq), a.kind === "failed" || a.kind === "refused");
+  spans.unshift({ traceId, spanId: ROOT_SPAN, kind: 1, name: `mergery.change #${intent.change}`, startTimeUnixNano: nanos(start), endTimeUnixNano: nanos(end),
+    attributes: otlpAttrs({ "mergery.change.id": intent.change, "mergery.change.title": intent.title, "mergery.task.id": intent.task.id, "mergery.task.title": intent.task.title,
+      "mergery.change.paths": intent.paths, "mergery.change.unexplained": intent.unexplained,
+      "mergery.evidence": intent.evidence.map((e) => `#${e.trace} v${e.version} sha256:${e.sha256 ?? "?"}`) }),
+    links: intent.evidence.map((e) => ({ traceId: traceIdOf(e.trace), spanId: ROOT_SPAN, attributes: otlpAttrs({ "mergery.trace.id": e.trace }) })), status: OK });
+  return { resourceSpans: [{ resource: { attributes: resourceOf(project) }, scopeSpans: [{ scope: SCOPE, spans }] }] };
 }

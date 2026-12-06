@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, loomCallOf, parseTrace, promptOf, redact, traceLimits } from "../src/traces.ts";
+import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, otlpSpanId, parseTrace, promptOf, redact, toOtlp, traceLimits } from "../src/traces.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -79,6 +79,49 @@ test("OpenTelemetry GenAI spans become model and tool steps", () => {
   assert.equal(t.steps[1].loomCall, "review_change");
   assert.equal(t.tokensIn, 30);
   assert.equal(t.startedAt, Date.parse("2026-11-11T08:00:00Z"));
+});
+
+test("a trace exports as OTLP GenAI spans and reads back into the same steps", () => {
+  const parsed = parseTrace(claudeCode);
+  const meta = { project: "p", traceId: "ab".repeat(16), id: 7, version: 2, agentName: "builder", source: parsed.source, sessionId: parsed.sessionId,
+    sha256: "f".repeat(64), startedAt: parsed.startedAt, endedAt: parsed.endedAt, models: parsed.models };
+  const otlp = toOtlp(meta, parsed.steps);
+  const spans = otlp.resourceSpans[0].scopeSpans[0].spans;
+  const attr = (s: any, k: string) => s.attributes.find((a: any) => a.key === k)?.value;
+  assert.equal(attr(spans[0], "gen_ai.operation.name").stringValue, "invoke_agent");
+  assert.equal(attr(spans[0], "mergery.trace.sha256").stringValue, "f".repeat(64));
+  assert.ok(spans.every((s: any) => s.traceId === meta.traceId && /^[0-9a-f]{16}$/.test(s.spanId) && s.spanId !== "0".repeat(16)));
+  assert.ok(spans.slice(1).every((s: any) => s.parentSpanId === spans[0].spanId));
+  const intent = spans.find((s: any) => attr(s, "mergery.call")?.stringValue === "declare_intent");
+  assert.equal(intent.name, "execute_tool mcp__loom__declare_intent");
+  assert.equal(attr(intent, "gen_ai.tool.call.result").stringValue, "intent #4 declared", "a call's result rides on its span");
+  const failed = spans.find((s: any) => attr(s, "mergery.step.kind")?.stringValue === "error");
+  assert.equal(failed.status.code, 2);
+  // Round trip: the export reads back as OpenTelemetry with the same kinds, tools, files and tokens.
+  const text = JSON.stringify(otlp);
+  assert.equal(detectSource(text), "otel");
+  const back = parseTrace(text);
+  assert.deepEqual(back.steps.map((s) => s.kind), parsed.steps.map((s) => s.kind));
+  assert.deepEqual(back.steps.map((s) => s.tool ?? null), parsed.steps.map((s) => s.tool ?? null));
+  assert.deepEqual(back.steps.map((s) => s.files), parsed.steps.map((s) => s.files));
+  assert.deepEqual(back.steps.map((s) => s.loomCall ?? null), parsed.steps.map((s) => s.loomCall ?? null));
+  assert.equal(back.tokensOut, parsed.tokensOut);
+  assert.equal(back.startedAt, parsed.startedAt);
+});
+
+test("a change's intent exports as OTLP spans linked to their trace steps", () => {
+  const otlp = intentToOtlp("p", "cd".repeat(16), {
+    change: 3, title: "Due dates", paths: ["src/todo.ts"], unexplained: [], task: { id: 4, title: "Add due dates" },
+    person: [{ kind: "ask", text: "Add due dates to todos", at: 1000, trace: 7, seq: 1 }],
+    agent: [{ seq: 5, ts: 2000, kind: "failed", what: "Edit src/todo.ts", why: "fix the type", files: ["src/todo.ts"], ask: 1, trace: 7, agentName: "builder" }],
+    evidence: [{ trace: 7, sha256: "e".repeat(64), version: 1 }],
+  }, () => "ab".repeat(16));
+  const spans = otlp.resourceSpans[0].scopeSpans[0].spans;
+  assert.equal(spans[0].name, "mergery.change #3");
+  assert.equal(spans.length, 3);
+  const act = spans[2];
+  assert.equal(act.status.code, 2);
+  assert.deepEqual(act.links.map((l: any) => [l.traceId, l.spanId]), [["ab".repeat(16), otlpSpanId(5)]]);
 });
 
 test("anything else is kept as text with no steps", () => {
