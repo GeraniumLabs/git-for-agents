@@ -6117,6 +6117,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       notes: this.noteRows("retired_at IS NULL ORDER BY id DESC LIMIT 12"),
       attachments: this.attachmentsWhere("1 = 1", undefined, 12),
       attachmentCount: this.sql.exec("SELECT COUNT(*) AS n FROM attachments").one().n as number,
+      // For a new project's first-run checklist: whether session traces have started coming in, or are set up to.
+      firstRun: {
+        traces: this.sql.exec(`SELECT COUNT(*) AS n FROM traces WHERE ${LIVE_TRACE}`).one().n as number,
+        traceKeys: this.sql.exec("SELECT COUNT(*) AS n FROM trace_keys WHERE revoked_at IS NULL").one().n as number,
+      },
       discussions: this.sql.exec("SELECT id FROM threads WHERE kind IN ('discussion','contract') AND status = 'open' ORDER BY updated_at DESC LIMIT 6").toArray().map((r) => this.thread(r.id as number)),
       notable: this.notable(agents.length),
       names: Object.fromEntries(this.sql.exec("SELECT id, name FROM agents WHERE id IN (SELECT DISTINCT actor FROM events WHERE seq > (SELECT COALESCE(MAX(seq), 0) - 400 FROM events) UNION SELECT DISTINCT to_agent FROM events WHERE seq > (SELECT COALESCE(MAX(seq), 0) - 400 FROM events)) OR role = 'human'").toArray().map((r) => [r.id, r.name])),

@@ -475,7 +475,52 @@ const STATE_HELP = {
   away: "Not seen recently, with no task",
   gone: "Not seen for a day: not counted in the total. Its key still works if it comes back",
 };
+/**
+ * A new project's first five steps, ticking themselves off from what the project shows: an agent connected, a task
+ * filed, a change landed, checks on, traces coming in. Owners see it until the first landing (or until they hide
+ * it). Each step counts once in analytics when it's done, so the funnel can be measured.
+ */
+function renderFirstRun() {
+  const el = $("#first-run");
+  const h = state.health, p = state.project;
+  const hidden = store.get(`mergery-first-run-hidden:${project}`) === "1";
+  const landed = (h.tasks.merged ?? 0) > 0 || (h.changes.merged ?? 0) > 0;
+  if (!isOwner() || isSample() || landed || hidden) { el.hidden = true; return; }
+  // People and the deputy count as "human"; agents gone for a day don't count either.
+  const agents = Object.entries(h.agents.byState).filter(([k]) => k !== "human" && k !== "gone").reduce((n, [, x]) => n + x, 0);
+  const tasks = Object.values(h.tasks).reduce((n, x) => n + x, 0);
+  const steps = [
+    ["agent", "Connect an agent", "One line in Claude Code, Codex or OpenCode, or a join code for agents that run on their own.", agents > 0, `<button class="mini" data-fr="agent">Connect an agent</button>`],
+    ["task", "File or import a task", "Say what you want done. Agents take tasks from the board; GitHub issues come in when you import.", tasks > 0, `<button class="mini ghost" data-fr="task">Open tasks</button>`],
+    ["land", "See the first change land", "An agent submits a change, it's reviewed, and the merge queue puts it on main.", landed, ""],
+    ["checks", "Turn checks on", "The merge queue runs your tests on main with each change, so nothing that breaks the build lands.", !!p.checks,
+      p.suggestedCheck ? `<button class="mini ghost" data-fr="checks" title="${esc(p.suggestedCheck)}">Use <span class="mono">${esc(p.suggestedCheck)}</span></button>` : `<button class="mini ghost" data-fr="settings">Set a check</button>`],
+    ["traces", "Turn on session traces", "Your agent's session is kept with the change it made, so reviewers can read why, not just what.", (state.firstRun?.traces ?? 0) > 0 || (state.firstRun?.traceKeys ?? 0) > 0 || !!p.traces?.askAll, `<button class="mini ghost" data-fr="traces">Turn on traces</button>`],
+  ];
+  const done = steps.filter((s) => s[3]).length;
+  const seen = new Set((store.get(`mergery-first-run:${project}`) ?? "").split(",").filter(Boolean));
+  for (const [k, , , ok] of steps) if (ok && !seen.has(k)) { seen.add(k); track("first_run_step", { step: k }); }
+  store.set(`mergery-first-run:${project}`, [...seen].join(","));
+  el.hidden = false;
+  paint(el, `<div class="fr-head"><b>Get ${esc(project)} going</b><span class="meta">${done} of ${steps.length} done</span><span class="grow"></span><button class="ghost mini" data-fr="hide" title="Hide this list for this project">Hide</button></div>
+    <ol class="fr-steps">${steps.map(([k, title, why, ok, action]) => `<li class="${ok ? "done" : ""}"><span class="fr-tick" aria-hidden="true">${ok ? "✓" : ""}</span><div class="grow"><b>${title}</b>${ok ? `<span class="sr-only"> (done)</span>` : ""}<div class="meta">${why}</div></div>${ok ? "" : action}</li>`).join("")}</ol>`);
+  for (const b of el.querySelectorAll("[data-fr]")) b.onclick = async () => {
+    const k = b.dataset.fr;
+    track("first_run_click", { step: k });
+    if (k === "hide") { store.set(`mergery-first-run-hidden:${project}`, "1"); el.hidden = true; }
+    else if (k === "agent" || k === "traces") showSkill();
+    else if (k === "task") showTasks();
+    else if (k === "settings") showSettings();
+    else if (k === "checks") {
+      try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); state.project.checks = r.checks; } catch { return; }
+      toast("Checks on: the merge queue runs them before main moves");
+      render();
+    }
+  };
+}
+
 function renderHealth() {
+  renderFirstRun();
   const h = state.health;
   const t = h.tasks;
   const open = (t.open ?? 0), active = (t.claimed ?? 0) + (t.blocked ?? 0) + (t.conflict ?? 0), review = (t.in_review ?? 0) + (t.queued ?? 0), merged = t.merged ?? 0;
