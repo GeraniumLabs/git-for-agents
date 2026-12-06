@@ -265,6 +265,23 @@ export class Workspace {
   }
 
   /**
+   * Put `commit` on a new branch of `remote`, for something outside the
+   * Worker to fetch (a check run). The branch starts at `base`, which the
+   * remote already has, so the push sends only what `commit` adds; a new
+   * branch pushed straight to `commit` sent every object in its tree.
+   */
+  async pushBranch(remote: Remote, commit: string, branch: string, base: string): Promise<void> {
+    if (base !== commit) await this.push(remote, base, branch);
+    await this.push(remote, commit, branch);
+  }
+
+  /** Delete `branch` on a remote. */
+  async deleteBranch(remote: Remote, branch: string): Promise<void> {
+    const res = await git.push({ fs: this.fs, http, dir: DIR, url: remote.url, remoteRef: branch, delete: true, onAuth: auth(remote.token) });
+    if (!res.ok) throw new Error(`delete rejected: ${JSON.stringify(res.refs)}`);
+  }
+
+  /**
    * Where `branch` of an outside repository points (null when it doesn't
    * exist yet), asked the way a push asks: so it also proves the token may
    * push there, without sending anything.

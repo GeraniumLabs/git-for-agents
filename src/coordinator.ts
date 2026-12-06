@@ -18,7 +18,7 @@ import { GONE_MS, RELEASE_MS, byName, canTakeOver, nextRelease, releaseNow, type
 import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
 import { zip } from "./zip";
 import { FilesShapeError, normalizeFiles } from "./files";
-import { runCheck, untar, type CheckResult, type CheckSize } from "./checks";
+import { runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
 import { buildBrief, checkHint, countTests, fileStats, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
@@ -4492,11 +4492,35 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** While a merge pass runs: when its checks must be done by, so the alarm isn't stopped mid-merge. */
   private mergeDeadline: number | null = null;
 
+  /**
+   * Put `commit` where the check container can fetch it: a short-lived branch
+   * of main's repository. Null when that would cost more than sending the
+   * files: no container, or a commit that isn't on top of main (a bisect step),
+   * whose push would carry its whole tree.
+   */
+  private async checkSource(w: Workspace, commit: string): Promise<{ source: CheckSource; done: () => Promise<void> } | null> {
+    if (!this.env.CHECKS && !this.env.ARTIFACTS_SHIM_URL) return null;
+    const main = await w.head();
+    if (!main || !(await w.isAncestor(main, commit).catch(() => false))) return null;
+    const remote = await this.mainRemote("write");
+    const branch = `mergery-checks/${commit.slice(0, 12)}-${randomId(3)}`;
+    await w.pushBranch(remote, commit, branch, main);
+    const source = { url: remote.url, token: await this.token(this.mainRepo, "read"), branch };
+    return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
+  }
+
   private async checkCommit(w: Workspace, commit: string, onDemand = false, commandOverride?: string): Promise<CheckResult> {
     await w.ensure(commit);
     const flat = await w.flatten(commit);
-    const files = new Map<string, { bytes: Uint8Array; mode: string }>();
-    for (const [path, { oid, mode }] of flat) files.set(path, { bytes: await w.readBytes(oid), mode });
+    // Only the file list and package.json here: the container fetches the code itself, so a
+    // merge doesn't hold every file of the tree (and a tar of it) in this object's memory.
+    const pkgEntry = flat.get("package.json");
+    const pkgText = pkgEntry ? await w.readText(pkgEntry.oid) : null;
+    const allFiles = async () => {
+      const files = new Map<string, { bytes: Uint8Array; mode: string }>();
+      for (const [path, { oid, mode }] of flat) files.set(path, { bytes: await w.readBytes(oid), mode });
+      return files;
+    };
     let { timeoutSec } = this.checks!;
     if (this.mergeDeadline && !onDemand) {
       // Leave a minute for starting the machine and copying the code in.
@@ -4504,19 +4528,31 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (left < 60) throw new Error("the merge pass ran out of time before the checks could start; trying again");
       timeoutSec = Math.min(timeoutSec, left);
     }
-    const pkg = files.get("package.json");
-    const { command, added } = withInstall(commandOverride ?? this.checks!.command, files, pkg ? new TextDecoder().decode(pkg.bytes) : null);
+    const { command, added } = withInstall(commandOverride ?? this.checks!.command, flat, pkgText);
     const day = new Date().toISOString().slice(0, 10);
     const budget = this.limits.checkMinutes * 60_000;
     const used = Number(this.meta(`checks_ms:${day}`) ?? 0);
     if (budget > 0 && used >= budget) throw new CheckBudgetError(budget / 60_000, Date.parse(`${day}T00:00:00Z`) + 86_400_000);
     const pool = await this.meter("checks", { gate: true });
     if (pool && !pool.ok) throw new CheckBudgetError(pool.cap, pool.resets, this.poolEmpty("checks", pool, "the merge queue waits"));
-    const r = await runCheck(this.env, this.project, files, command, timeoutSec, await this.secretsFor(onDemand), undefined, this.checkSize);
+    const secrets = await this.secretsFor(onDemand);
+    const src = await this.checkSource(w, commit).catch((e) => { console.error("checks source", e); return null; });
+    let r: CheckResult;
+    try {
+      r = await runCheck(this.env, this.project, src?.source ?? (await allFiles()), command, timeoutSec, secrets, undefined, this.checkSize);
+    } finally {
+      if (src) this.ctx.waitUntil(src.done());
+    }
+    const fetched = !!src && !r.fetchFailed;
+    if (r.fetchFailed) {
+      // The runner couldn't fetch the code: send it the files, as before, so the checks still run.
+      console.error("checks fetch failed, sending the files", r.output.slice(-500));
+      r = await runCheck(this.env, this.project, await allFiles(), command, timeoutSec, secrets, undefined, this.checkSize);
+    }
     this.setMeta(`checks_ms:${day}`, String(used + r.ms));
     await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
     // Say what ran where, so a failure reads as the code's or the setup's.
-    r.output = `[Mergery] ${files.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
+    r.output = `[Mergery] ${flat.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed${fetched ? " (fetched by the runner)" : ""}; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
     return r;
   }
 

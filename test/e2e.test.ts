@@ -1801,6 +1801,37 @@ test("check secrets: the merge queue's checks get them, agents' run_checks only 
   assert.deepEqual((await admin.req("DELETE", "/check-secrets/NPM_TOKEN")).secrets, []);
 });
 
+test("the check runner fetches the code itself, and the branch it fetched is gone afterwards", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery, sleep } = await import("../demo/client.mjs");
+  const name = project("e2e-checks-fetch");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "checks fetch", files: { "src/a.js": "export const a = 1;\n" }, requiredApprovals: 1 });
+  // The fresh copy has the change's files and no .git, as the tar gave.
+  await admin.req("POST", "/settings", { checks: { command: "test -f src/a.js && test -f b.txt && test ! -d .git" } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const t = await ada.createTask("Add b", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "b.txt": "b\n" }, "b");
+  const own = await ada.req("POST", `/tasks/${t.id}/checks`);
+  assert.equal(own.ok, true, own.output);
+  assert.match(own.output, /fetched by the runner/);
+  const ch = await ada.submit(t.id, t.title, "b", {});
+  await admin.review(ch.id, "approve", "ok");
+  for (let i = 0; i < 60 && (await admin.change(ch.id)).status !== "merged"; i++) await sleep(500);
+  const done = await admin.change(ch.id);
+  assert.equal(done.status, "merged", JSON.stringify(done.checks ?? done.status));
+  assert.match(done.checks.output, /fetched by the runner/);
+  // The short-lived branches are deleted once each run is done.
+  const co = await admin.req("POST", "/checkout");
+  let refs = "";
+  for (let i = 0; i < 20; i++) {
+    refs = (await run("git", ["-c", `http.extraHeader=Authorization: Bearer ${co.token}`, "ls-remote", co.remote])).stdout;
+    if (!/mergery-checks\//.test(refs)) break;
+    await sleep(250);
+  }
+  assert.doesNotMatch(refs, /mergery-checks\//);
+});
+
 test("bisect finds the change that broke a command, and one call reverts it through the merge queue", { skip: !url, timeout: 180_000 }, async () => {
   const { Mergery, sleep } = await import("../demo/client.mjs");
   const name = project("e2e-bisect");
