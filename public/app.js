@@ -301,7 +301,7 @@ async function boot() {
     return;
   }
   connect();
-  signIn().then(showNewJoinCode);
+  signIn().then(() => { showNewJoinCode(); routeDialogs(); });
   renderTour(projects, showcase);
 }
 
@@ -543,7 +543,7 @@ function renderHealth() {
     <div class="tile" title="Tasks whose change has landed on main, out of all tasks. The bar shows the rest by stage. Click to list the tasks">
       <a class="tile-link" data-tasks="" href="#tasks"><b>${merged}<small>/${total === 1 && !merged ? 0 : total}</small></b><span>tasks landed</span></a>
       <div class="bar">${seg(merged, "ok", "landed")}${seg(review, "info", "in review or queued")}${seg(active, "warn", "in progress")}${seg(open, "muted", "open")}</div>
-      <div class="meta"><a data-tasks="open" href="#tasks">${open} open</a> · <a data-tasks="active" href="#tasks">${active} in progress</a></div>
+      <div class="meta"><a data-tasks="open" href="#tasks/open">${open} open</a> · <a data-tasks="active" href="#tasks/active">${active} in progress</a></div>
     </div>
     <div class="tile" title="Changes waiting for review (each is a task any agent can take), and approved changes waiting to land on main. ${h.mergedLastHour} landed in the last hour"><b>${inReview} <small>in review</small></b><span>${h.queue.depth ? `${h.queue.depth} approved, waiting to land` : "nothing waiting to land"}${h.reviewTasks?.open ? ` · ${h.reviewTasks.open} nobody has taken` : ""} · ${h.mergedLastHour} landed in the last hour</span></div>
     <div class="tile" title="The commit main points at now. The version goes up by one with each landing"><b class="mono">${(state.project.mainHead ?? "").slice(0, 7)}</b><span>main · v${state.project.mainVersion}</span></div>
@@ -555,7 +555,7 @@ function renderHealth() {
     render();
   };
   for (const b of document.querySelectorAll("[data-state]")) b.onclick = () => showDirectory(b.dataset.state);
-  for (const b of $("#health").querySelectorAll("[data-tasks]")) b.onclick = (e) => { e.preventDefault(); showTasks(b.dataset.tasks); };
+  for (const b of $("#health").querySelectorAll("[data-tasks]")) b.onclick = (e) => { e.preventDefault(); goDialog(`tasks${b.dataset.tasks ? `/${b.dataset.tasks}` : ""}`); };
 }
 
 // ── what needs a person ─────────────────────────────────────────────────
@@ -2713,13 +2713,39 @@ async function showSettings(tab) {
     main.querySelector(".set-title").textContent = q ? `Matching “${settingsQuery.trim()}”` : groups.find(([id]) => id === tab)?.[1] ?? "";
     main.querySelector(".set-none").hidden = !q || any;
   };
-  for (const a of body.querySelectorAll("[data-settings-tab]")) a.addEventListener("click", (e) => { e.preventDefault(); settingsTab = a.dataset.settingsTab; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; });
-  shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; };
+  for (const a of body.querySelectorAll("[data-settings-tab]")) a.addEventListener("click", (e) => { e.preventDefault(); settingsTab = a.dataset.settingsTab; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; dialogLink(`settings/${settingsTab}`); });
+  shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; dialogLink("settings"); };
   $("#settings-search").oninput = (e) => { settingsQuery = e.target.value; show(); };
   show();
   if (!$("#detail").open) $("#detail").showModal();
 }
-$("#settings-open").onclick = () => showSettings(null);
+$("#settings-open").onclick = () => goDialog("settings");
+
+// Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
+// one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
+let dialogRoute = null;
+const DIALOG_ROUTE = /^#(settings|tasks)(?:\/([a-z-]+))?$/;
+function routeDialogs() {
+  const r = DIALOG_ROUTE.exec(location.hash);
+  if (r) {
+    dialogRoute = r[1];
+    if (r[1] === "settings") showSettings(r[2] ?? null); else showTasks(r[2] ?? "");
+  } else if (dialogRoute) {
+    // Back (or any other link) leaves the dialog's link: close it.
+    dialogRoute = null;
+    if ($("#detail").open) $("#detail").close();
+  }
+}
+/** Open Settings or the task list through its link, so the address bar and history follow. */
+function goDialog(h) { if (location.hash === `#${h}`) routeDialogs(); else location.hash = h; }
+/** The link of the section or stage now showing, without a new history entry. */
+function dialogLink(h) { if (dialogRoute) history.replaceState(null, "", `${location.pathname}${location.search}#${h}`); }
+window.addEventListener("hashchange", routeDialogs);
+// Opening something else in the dialog (an agent, a task's form) leaves Settings' or the task list's link behind.
+$("#detail").addEventListener("close", () => {
+  if (dialogRoute && DIALOG_ROUTE.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`);
+  dialogRoute = null;
+});
 
 // ── my work: people claim tasks, push with git, and submit like agents ───
 /** How to clone and push a claimed task's workspace. */
@@ -3667,7 +3693,7 @@ async function showTasks(stage = "", q = "") {
       || `<tr><td colspan="5" class="empty">No tasks here.</td></tr>`}</tbody></table>
     ${rows.length === 200 ? `<p class="meta">Showing the newest 200. Filter or search to find older ones.</p>` : ""}`;
   wire($("#detail-body"));
-  for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => showTasks(b.dataset.stage, $("#tasks-q").value.trim());
+  for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => { showTasks(b.dataset.stage, $("#tasks-q").value.trim()); dialogLink(`tasks${b.dataset.stage ? `/${b.dataset.stage}` : ""}`); };
   $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-sort").onchange = () => { taskPrefs.sort = $("#tasks-sort").value; store.set("loom-tasks-sort", taskPrefs.sort === "priority" ? "priority" : null); showTasks(stage, $("#tasks-q").value.trim()); };
   if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
@@ -4055,7 +4081,7 @@ $("#ask-q").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isCo
 $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").focus(); };
 // A link in an answer opens that change or task: close the dialog so it shows.
 $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) $("#ask").close(); });
-$("#tasks-open").onclick = () => showTasks();
+$("#tasks-open").onclick = () => goDialog("tasks");
 
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };
