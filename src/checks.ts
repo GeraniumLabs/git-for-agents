@@ -21,7 +21,28 @@ export interface CheckResult {
   command: string;
   /** With collect: the folder it named, as a tar, when the command passed. */
   archive?: Uint8Array;
+  /** With a source: getting the code failed, so nothing ran. The caller can send the files instead. */
+  fetchFailed?: boolean;
 }
+
+/**
+ * Where a run gets its code: a branch the runner fetches itself with git.
+ * Shipping the files instead means reading every file into the project's
+ * Durable Object, tarring it and copying it over RPC, tens of megabytes on
+ * top of the merge itself; on Mergery's own project that ran the object out
+ * of memory mid-merge and every page and review waiting on it failed (Dec 6).
+ */
+export interface CheckSource {
+  url: string;
+  /** A read token for the repository, sent as a Bearer header. */
+  token: string;
+  branch: string;
+}
+
+/** Fetch the source's branch into the current directory, with no history and no .git left behind: the same fresh copy a tar gave. */
+export const FETCH_SOURCE = `git init -q . && git -c http.extraHeader="Authorization: Bearer $MERGERY_GIT_TOKEN" fetch -q --depth 1 --no-tags "$MERGERY_GIT_URL" "refs/heads/$MERGERY_GIT_BRANCH" && git -c advice.detachedHead=false checkout -q FETCH_HEAD && rm -rf .git`;
+export const sourceEnv = (s: CheckSource) => ({ MERGERY_GIT_URL: s.url, MERGERY_GIT_TOKEN: s.token, MERGERY_GIT_BRANCH: s.branch });
+const isSource = (x: unknown): x is CheckSource => !!x && !(x instanceof Map) && typeof (x as CheckSource).url === "string";
 
 /**
  * The machine a project's checks run on. basic (1 GiB, 1/4 vCPU) is enough
@@ -37,27 +58,29 @@ const WARM_MS = 2 * 60_000;
 const OUTPUT_TAIL = 8000;
 const tail = (s: string) => (s.length > OUTPUT_TAIL ? `…\n${s.slice(-OUTPUT_TAIL)}` : s);
 
-/** Run `command` over `files` and report. */
 /**
- * Run `command` over `files` and report. `secrets` become environment
- * variables in the run; their values are masked in the output it returns.
+ * Run `command` over `code` (the files, or a branch the runner fetches) and
+ * report. `secrets` become environment variables in the run; their values
+ * are masked in the output it returns.
  */
-export async function runCheck(env: Env, project: string, files: Map<string, { bytes: Uint8Array; mode: string }>, command: string, timeoutSec: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<CheckResult> {
-  const archive = tar(files);
+export async function runCheck(env: Env, project: string, code: Map<string, { bytes: Uint8Array; mode: string }> | CheckSource, command: string, timeoutSec: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<CheckResult> {
+  const source = isSource(code) ? code : null;
+  const archive = source ? null : tar(code as Map<string, { bytes: Uint8Array; mode: string }>);
+  const masked = source ? { ...secrets, MERGERY_GIT_TOKEN: source.token } : secrets;
   const started = Date.now();
   if (env.CHECKS) {
-    const r = await env.CHECKS.getByName(project).run(archive, command, timeoutSec * 1000, secrets, collect, size);
-    return { ...r, output: tail(maskSecrets(r.output, secrets)), ms: Date.now() - started, runner: "container", command };
+    const r = await env.CHECKS.getByName(project).run(archive ?? source!, command, timeoutSec * 1000, secrets, collect, size);
+    return { ...r, output: tail(maskSecrets(r.output, masked)), ms: Date.now() - started, runner: "container", command };
   }
   if (env.ARTIFACTS_SHIM_URL) {
     const res = await fetch(`${env.ARTIFACTS_SHIM_URL}/checks/run`, {
       method: "POST",
-      headers: { "x-command": encodeURIComponent(command), "x-timeout": String(timeoutSec), ...(collect ? { "x-collect": encodeURIComponent(collect) } : {}), ...(Object.keys(secrets).length ? { "x-env": btoa(unescape(encodeURIComponent(JSON.stringify(secrets)))) } : {}) },
-      body: archive,
+      headers: { "x-command": encodeURIComponent(command), "x-timeout": String(timeoutSec), ...(collect ? { "x-collect": encodeURIComponent(collect) } : {}), ...(Object.keys(secrets).length ? { "x-env": btoa(unescape(encodeURIComponent(JSON.stringify(secrets)))) } : {}), ...(source ? { "x-source": btoa(JSON.stringify(sourceEnv(source))) } : {}) },
+      body: archive ?? "",
     });
     if (!res.ok) throw new Error(`local check runner: ${res.status} ${await res.text()}`);
-    const r = (await res.json()) as { exitCode: number; output: string; archive?: string };
-    return { ok: r.exitCode === 0, exitCode: r.exitCode, output: tail(maskSecrets(r.output, secrets)), ms: Date.now() - started, runner: "local", command, ...(r.archive ? { archive: Uint8Array.from(atob(r.archive), (c) => c.charCodeAt(0)) } : {}) };
+    const r = (await res.json()) as { exitCode: number; output: string; archive?: string; fetchFailed?: boolean };
+    return { ok: r.exitCode === 0, exitCode: r.exitCode, output: tail(maskSecrets(r.output, masked)), ms: Date.now() - started, runner: "local", command, ...(r.fetchFailed ? { fetchFailed: true } : {}), ...(r.archive ? { archive: Uint8Array.from(atob(r.archive), (c) => c.charCodeAt(0)) } : {}) };
   }
   throw new Error("no check runner: deploy with the CHECKS container binding, or run the Artifacts shim locally");
 }
@@ -67,7 +90,7 @@ export class CheckRunner extends DurableObject<Env> {
   /** The run in progress, if any. Runs are one at a time, so another one still here was orphaned. */
   private current: string | null = null;
 
-  async run(archive: Uint8Array, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array }> {
+  async run(code: Uint8Array | CheckSource, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array; fetchFailed?: boolean }> {
     const c = this.ctx.container;
     if (!c) throw new Error("the CHECKS Durable Object has no container configured");
     // The project changed its machine size: the running container is the old size, so start over.
@@ -87,25 +110,28 @@ export class CheckRunner extends DurableObject<Env> {
     const id = crypto.randomUUID();
     this.current = id;
     try {
-      return await this.runIn(c, `/work/${id}`, archive, command, timeoutMs, secrets, collect);
+      return await this.runIn(c, `/work/${id}`, code, command, timeoutMs, secrets, collect);
     } finally {
       if (this.current === id) this.current = null;
     }
   }
 
-  private async runIn(c: Container, dir: string, archive: Uint8Array, command: string, timeoutMs: number, secrets: Record<string, string>, collect?: string): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array }> {
+  private async runIn(c: Container, dir: string, code: Uint8Array | CheckSource, command: string, timeoutMs: number, secrets: Record<string, string>, collect?: string): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array; fetchFailed?: boolean }> {
+    const source = code instanceof Uint8Array ? null : code;
     // The container takes a moment to accept commands after it starts.
     let unpacked: ExecOutput | null = null;
     for (let i = 0; i < 30 && !unpacked; i++) {
       try {
-        const p = await c.exec(["sh", "-c", `mkdir -p ${dir} && tar -x -C ${dir}`], { stdin: new Blob([archive]).stream(), stderr: "combined" });
+        const p = source
+          ? await c.exec(["sh", "-c", `mkdir -p ${dir} && cd ${dir} && ${FETCH_SOURCE}`], { stderr: "combined", env: { ...sourceEnv(source), HOME: "/root", GIT_TERMINAL_PROMPT: "0" } })
+          : await c.exec(["sh", "-c", `mkdir -p ${dir} && tar -x -C ${dir}`], { stdin: new Blob([code as Uint8Array]).stream(), stderr: "combined" });
         unpacked = await p.output();
       } catch (e) {
         if (i === 29) throw e;
         await new Promise((r) => setTimeout(r, 1000));
       }
     }
-    if (unpacked!.exitCode !== 0) return { ok: false, exitCode: unpacked!.exitCode, output: `unpacking the code failed:\n${new TextDecoder().decode(unpacked!.stdout)}` };
+    if (unpacked!.exitCode !== 0) return { ok: false, exitCode: unpacked!.exitCode, output: `${source ? "fetching" : "unpacking"} the code failed:\n${new TextDecoder().decode(unpacked!.stdout)}`, ...(source ? { fetchFailed: true } : {}) };
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = { ok: false, exitCode: 124, output: `timed out after ${Math.round(timeoutMs / 1000)}s` };
