@@ -136,7 +136,7 @@ async function signIn(key) {
   }
   renderMe();
   if (state) render();
-  if (location.hash) route();
+  if (location.hash) { route(); routeAgent(); }
 }
 const isHuman = () => me?.role === "human";
 /** The sample project: a recorded story, served read-only (src/sample.ts). */
@@ -729,13 +729,33 @@ function renderDiscussions() {
   wire($("#discussions"));
 }
 
+// Links to an agent, change, task or contest are written as <a data-…> in the templates. Each gets a real href, so
+// it can be reached with Tab, is announced as a link, and opens in a new tab on middle-click or Ctrl/Cmd-click;
+// a plain click still opens it in place (an agent's profile over the page you're on, without leaving it).
+const LINKS = { agent: (v) => `#agent/${encodeURIComponent(v)}`, change: (v) => `#change/${v}`, task: (v) => `#task/${v}`, contest: (v) => `#contest/${v}` };
+const newTabClick = (e) => e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey;
+function linkify(root) {
+  for (const [kind, href] of Object.entries(LINKS)) {
+    for (const a of root.querySelectorAll(`a[data-${kind}]:not([href])`)) a.setAttribute("href", href(a.dataset[kind]));
+  }
+}
+// Links drawn outside wire() get their href too.
+new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1) { if (n.matches("a")) linkify(n.parentNode ?? n); else linkify(n); } })
+  .observe(document.body, { childList: true, subtree: true });
+linkify(document.body);
+// An agent's own link (#agent/<id>, from a new tab or a shared link) opens its profile.
+function routeAgent() { const m = /^#agent\/(.+)$/.exec(location.hash); if (m) showAgent(decodeURIComponent(m[1])); }
+window.addEventListener("hashchange", routeAgent);
+$("#detail").addEventListener("close", () => { if (/^#agent\//.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`); });
+
 // One place to hook up links and buttons inside rendered HTML.
 function wire(root) {
+  linkify(root);
   for (const b of root.querySelectorAll("[data-signin]")) b.onclick = signInNow;
-  for (const a of root.querySelectorAll("[data-agent]")) a.onclick = (e) => { e.preventDefault(); showAgent(a.dataset.agent); };
-  for (const a of root.querySelectorAll("[data-change]")) a.onclick = (e) => { e.preventDefault(); showChange(Number(a.dataset.change)); };
-  for (const a of root.querySelectorAll("[data-contest]")) a.onclick = (e) => { e.preventDefault(); showContest(Number(a.dataset.contest)); };
-  for (const a of root.querySelectorAll("[data-task]")) a.onclick = (e) => { e.preventDefault(); showTask(Number(a.dataset.task)); };
+  for (const a of root.querySelectorAll("[data-agent]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showAgent(a.dataset.agent); };
+  for (const a of root.querySelectorAll("[data-change]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showChange(Number(a.dataset.change)); };
+  for (const a of root.querySelectorAll("[data-contest]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showContest(Number(a.dataset.contest)); };
+  for (const a of root.querySelectorAll("[data-task]")) a.onclick = (e) => { if (newTabClick(e)) return; e.preventDefault(); showTask(Number(a.dataset.task)); };
   for (const b of root.querySelectorAll("[data-send]")) b.onclick = async () => {
     const input = root.querySelector(`[data-reply="${b.dataset.send}"]`);
     if (!input.value.trim()) return;
