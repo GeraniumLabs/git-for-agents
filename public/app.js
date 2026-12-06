@@ -917,7 +917,16 @@ function fileIntentHtml(path) {
  * step of a fingerprinted trace, and the files no trace explains. Every file
  * an act touched links back to its code.
  */
-function intentHtml(it, shown = []) {
+/** Review threads on one step of a session trace, with any comments on it still waiting to go with the review. */
+function stepThreadsHtml(a, canComment) {
+  const threads = (review?.c?.threads ?? []).filter((t) => t.trace_id === a.trace && t.trace_seq === a.seq);
+  const pend = (review?.pending ?? []).filter((p) => p.step?.trace === a.trace && p.step?.seq === a.seq);
+  const add = canComment ? `<button class="ghost mini int-ask" data-step-comment="${a.trace}:${a.seq}" title="Question this decision. The author answers in a thread; marked as must-fix, it holds the merge like a line comment">Comment on this step</button>` : "";
+  return threads.length || pend.length || add ? `<div class="int-thr">${threads.map((t) => threadHtml(t)).join("")}${pend.map(pendingHtml).join("")}${add}</div>` : "";
+}
+const stepLabel = (t) => `trace #${t.trace_id} · step ${t.trace_seq}`;
+
+function intentHtml(it, shown = [], canComment = false) {
   const when = (t) => (t ? `${ago(t)} ago` : "");
   const codeLink = (f) => {
     const p = shown.find((x) => samePathUi(f, x));
@@ -925,7 +934,7 @@ function intentHtml(it, shown = []) {
   };
   const person = it.person.map((p) => `<li class="int-p ${p.kind}"><span class="k">${PERSON_LABEL[p.kind] ?? p.kind}</span>${p.byName ? ` <b>${esc(p.byName)}</b>` : ""} ${p.question ? `<span class="meta">${esc(p.question)} →</span> ` : ""}${esc(p.text)} ${pin(p)} <span class="meta">${when(p.at)}</span></li>`).join("");
   const agent = it.agent.map((a) => `<li class="int-a ${a.kind}" id="${actId(a)}"><span class="k">${ACT_LABEL[a.kind] ?? a.kind}</span> <span class="what">${a.kind === "edit" ? a.files.map(codeLink).join(", ") : esc(a.what)}</span>
-      ${a.why ? `<div class="int-why">“${esc(a.why)}”</div>` : ""}<div>${pin(a)} <span class="meta">${esc(a.agentName ?? "")} ${when(a.at)}</span></div></li>`).join("");
+      ${a.why ? `<div class="int-why">“${esc(a.why)}”</div>` : ""}<div>${pin(a)} <span class="meta">${esc(a.agentName ?? "")} ${when(a.at)}</span></div>${a.trace ? stepThreadsHtml(a, canComment) : ""}</li>`).join("");
   return `<div class="intent">
     <h3>What was asked</h3>
     ${it.task ? `<p class="meta">Task #${it.task.id} “${esc(it.task.title)}”${it.task.byName ? `, filed by ${esc(it.task.byName)}${it.task.byPerson ? "" : " (an agent)"}` : ""}${it.task.description ? `: ${esc(it.task.description)}` : ""}</p>` : ""}
@@ -3241,11 +3250,11 @@ function drawReview() {
           ${review.intent ? `<span class="seg" title="Read the change as code, or as what was asked and what the agent chose (i)"><button data-mode="code" class="${review.mode === "code" ? "on" : ""}">Code</button><button data-mode="intent" class="${review.mode === "intent" ? "on" : ""}">Intent</button></span>` : ""}
           <span class="seg"><button data-view="unified" class="${review.view === "unified" ? "on" : ""}" title="Old and new lines in one column">Unified</button><button data-view="split" class="${review.view === "split" ? "on" : ""}" title="Old on the left, new on the right">Split</button></span>
           ${review.lastMine ? `<span class="seg"><button data-since="0" class="${review.since ? "" : "on"}">All changes</button><button data-since="1" class="${review.since ? "on" : ""}">Since your review</button></span>` : ""}
-          <span class="meta grow">${canReview ? "Click a line to comment on it." : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
+          <span class="meta grow">${canReview ? (review.intent && review.mode === "intent" ? "Comment on a step to question a decision." : "Click a line to comment on it.") : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
           ${open.length ? `<span class="pill changes_requested">${plural(open.length, ["open thread", "open threads"])}</span>` : ""}
         </div>
         ${review.since ? `<p class="meta since">Showing what changed since you reviewed it (${review.lastMine.slice(0, 7)} → ${c.head.slice(0, 7)}).</p>` : ""}
-        ${review.intent && review.mode === "intent" ? intentHtml(review.intent, files.map((f) => f.path)) : `${orphanThreads(c, files)}
+        ${review.intent && review.mode === "intent" ? intentHtml(review.intent, files.map((f) => f.path), canReview) : `${orphanThreads(c, files)}
         ${files.map((f, i) => fileBlock(f, i, briefOf.get(f.path), threadsAt(f.path), canReview)).join("")}`}
         ${canReview ? `<div class="rv-submit panel">
           <textarea id="rv-body" rows="2" placeholder="Review summary (optional)"></textarea>
@@ -3264,8 +3273,11 @@ function drawReview() {
 /** Threads on files or lines this view doesn't show. */
 function orphanThreads(c, files) {
   const shown = new Set(files.map((f) => f.path));
-  const away = c.threads.filter((t) => !shown.has(t.path));
-  return away.length ? `<div class="rv-file"><div class="rv-fhead"><b>Comments on files not shown here</b></div><div class="rv-orphans">${away.map((t) => threadHtml(t, true)).join("")}</div></div>` : "";
+  const steps = c.threads.filter((t) => t.trace_id);
+  const away = c.threads.filter((t) => !t.trace_id && !shown.has(t.path));
+  // Comments on decisions live in the Intent view; the code view lists them too, so nothing open is out of sight.
+  return (steps.length ? `<div class="rv-file"><div class="rv-fhead"><b>Comments on the agent's decisions</b>${review?.intent ? ` <a class="meta" href="#" data-mode-link="intent">see them in the Intent view</a>` : ""}</div><div class="rv-orphans">${steps.map((t) => threadHtml(t, true)).join("")}</div></div>` : "")
+    + (away.length ? `<div class="rv-file"><div class="rv-fhead"><b>Comments on files not shown here</b></div><div class="rv-orphans">${away.map((t) => threadHtml(t, true)).join("")}</div></div>` : "");
 }
 
 function fileBlock(f, i, b, threads, canReview) {
@@ -3329,13 +3341,13 @@ function reviewThreadsOf(c, r) {
 
 function threadHtml(t, located = false) {
   const posts = t.posts.map((p, i) => `<div class="tp${i ? " reply" : ""}">${who(p.author)} <span class="meta">${ago(p.created_at)} ago</span><div class="md">${md(p.body)}</div></div>`).join("");
-  const head = `${t.blocking && t.status === "open" ? `<span class="pill changes_requested" title="Must be resolved before the change merges">blocks merge</span>` : ""}${t.outdated ? `<span class="pill" title="The line changed since this comment">outdated</span>` : ""}${located ? `<span class="mono meta">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span>` : ""}`;
+  const head = `${t.blocking && t.status === "open" ? `<span class="pill changes_requested" title="Must be resolved before the change merges">blocks merge</span>` : ""}${t.outdated ? `<span class="pill" title="The line changed since this comment">outdated</span>` : ""}${located ? `<span class="mono meta">${t.trace_id ? stepLabel(t) : `${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}`}</span>` : ""}`;
   const actions = me ? `<div class="row"><input data-treply="${t.id}" placeholder="Reply…"><button class="mini ghost" data-tsend="${t.id}">Reply</button>${t.status === "open" ? `<button class="mini" data-tresolve="${t.id}">Resolve</button>` : `<button class="mini ghost" data-treopen="${t.id}">Reopen</button>`}</div>` : "";
   if (t.status !== "open") return `<details class="thr resolved" data-thread="${t.id}"><summary>${head} Resolved${t.resolvedByName ? ` by ${esc(t.resolvedByName)}` : ""}: <span class="meta">${esc(t.posts[0]?.body.slice(0, 90))}</span></summary>${posts}${actions}</details>`;
   return `<div class="thr${t.blocking ? " blocking" : ""}" data-thread="${t.id}">${head ? `<div class="thr-head">${head}</div>` : ""}${posts}${actions}</div>`;
 }
 
-const pendingHtml = (p) => `<div class="thr pending"><div class="thr-head"><span class="pill">pending</span>${p.blocking ? `<span class="pill changes_requested">blocks merge</span>` : ""}</div><div class="tp"><b>${esc(me.name)}</b><div>${esc(p.body)}</div></div><div class="row"><button class="ghost mini" data-unpend="${review.pending.indexOf(p)}">Discard</button></div></div>`;
+const pendingHtml = (p) => `<div class="thr pending"><div class="thr-head"><span class="pill">pending</span>${p.step ? `<span class="mono meta">trace #${p.step.trace} · step ${p.step.seq}</span>` : ""}${p.blocking ? `<span class="pill changes_requested">blocks merge</span>` : ""}</div><div class="tp"><b>${esc(me.name)}</b><div>${esc(p.body)}</div></div><div class="row"><button class="ghost mini" data-unpend="${review.pending.indexOf(p)}">Discard</button></div></div>`;
 
 /**
  * What the agent said about its change. Agents send context as an object of
@@ -3375,7 +3387,7 @@ function whyPanel(c, rv) {
   const reviews = c.reviews.filter((r) => !r.vote).map((r) => {
     const [label, cls] = VERDICT[r.verdict] ?? [r.verdict, ""];
     const comments = reviewThreadsOf(c, r);
-    const jump = (t) => `<a class="rv-jump" data-jump-thread="${t.id}" title="Go to this comment in the diff"><span class="mono">${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}</span> <span class="meta">${esc((t.posts[0]?.body ?? "").replace(/\s+/g, " ").slice(0, 90))}</span>${t.status === "open" ? "" : ` <span class="pill">resolved</span>`}</a>`;
+    const jump = (t) => `<a class="rv-jump" data-jump-thread="${t.id}" title="Go to this comment"><span class="mono">${t.trace_id ? stepLabel(t) : `${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}`}</span> <span class="meta">${esc((t.posts[0]?.body ?? "").replace(/\s+/g, " ").slice(0, 90))}</span>${t.status === "open" ? "" : ` <span class="pill">resolved</span>`}</a>`;
     const how = r.mode === "intent" ? ` <span class="pill" title="Given from the Intent view: what was asked and what the agent decided, from its session traces">by intent</span>` : r.mode === "code" ? ` <span class="meta" title="Given from the Code view">read the code</span>` : "";
     return `<div class="rv-rev" id="rev-${r.id}">${who(r.reviewer)} <span class="pill ${cls}">${label}</span>${how}${r.head !== c.head ? ` <span class="meta">on an earlier version</span>` : ""} <a class="meta" href="#change/${c.id}/review/${r.id}" title="Link to this review">${ago(r.created_at)} ago</a>${r.body ? descriptionHtml(r.body, { max: 220, cls: "rv-rev-body", id: `rev-${r.id}`, open: review?.moreOpen?.has(`rev-${r.id}`) }) : ""}${comments.length ? `<div class="rv-jumps"><div class="meta">${plural(comments.length, ["line comment", "line comments"])}</div>${comments.map(jump).join("")}</div>` : ""}</div>`;
   }).join("");
@@ -3471,6 +3483,26 @@ function wireReview(canReview) {
     loadReview(c.id);
   };
   for (const b of root.querySelectorAll("[data-unpend]")) b.onclick = () => { review.pending.splice(Number(b.dataset.unpend), 1); redraw(); };
+  for (const a of root.querySelectorAll("[data-mode-link]")) a.onclick = (e) => { e.preventDefault(); root.querySelector(`[data-mode="${a.dataset.modeLink}"]`)?.click(); };
+  // A comment on a decision: a step of the agent's session trace, in the Intent view.
+  for (const b of root.querySelectorAll("[data-step-comment]")) b.onclick = () => {
+    if (b.nextElementSibling?.classList.contains("dc-new")) return;
+    const [trace, seq] = b.dataset.stepComment.split(":").map(Number);
+    const box = document.createElement("div");
+    box.className = "dc-new thr";
+    box.innerHTML = `<textarea rows="2" placeholder="Question this decision (trace #${trace}, step ${seq}): why this, and not something else?"></textarea>
+      <div class="row"><label class="check meta"><input type="checkbox"> Must be answered before it merges</label><span class="grow"></span><button class="ghost mini">Cancel</button><button class="mini">Add to review</button></div>`;
+    b.after(box);
+    box.querySelector("textarea").focus();
+    const [cancel, add] = box.querySelectorAll("button");
+    cancel.onclick = () => box.remove();
+    add.onclick = () => {
+      const body = box.querySelector("textarea").value.trim();
+      if (!body) return;
+      review.pending.push({ step: { trace, seq }, body, ...(box.querySelector("input").checked ? { blocking: true } : {}) });
+      redraw();
+    };
+  };
 
   // New line comments: click a line, write, add; they go with the review.
   const showPending = () => { if ($("#rv-pending")) $("#rv-pending").textContent = review.pending.length ? `${plural(review.pending.length, ["comment", "comments"])} will go with your review` : ""; };

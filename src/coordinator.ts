@@ -349,6 +349,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE reviews ADD COLUMN vote INTEGER DEFAULT 0",
       // How the reviewer read the change: 'intent' (what was asked and decided, from the traces) or 'code'. Null: not said.
       "ALTER TABLE reviews ADD COLUMN mode TEXT",
+      // A review thread on a step of the agent's session trace (the Intent view) rather than a line of code.
+      "ALTER TABLE threads ADD COLUMN trace_id INTEGER",
+      "ALTER TABLE threads ADD COLUMN trace_seq INTEGER",
       "ALTER TABLE changes ADD COLUMN checks TEXT",
       "ALTER TABLE agents ADD COLUMN joined_via INTEGER",
       "ALTER TABLE tasks ADD COLUMN source TEXT",
@@ -2558,7 +2561,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** Open blocking threads, as an author agent needs them: where, what, and what to call. */
   private openThreadList(changeId: number) {
     return this.reviewThreads(changeId).filter((t) => t.status === "open" && t.blocking)
-      .map((t) => ({ thread: t.id, path: t.path, line: t.line, by: t.createdByName, says: t.posts.at(-1)?.body, outdated: t.outdated, advice: "fix it, then resolve_thread (or reply_thread if you disagree)" }));
+      .map((t) => ({ thread: t.id, path: t.path, line: t.line, ...(t.trace_id ? { step: { trace: t.trace_id, seq: t.trace_seq }, on: "a decision in your session trace: answer why, or change course" } : {}), by: t.createdByName, says: t.posts.at(-1)?.body, outdated: t.outdated, advice: "fix it, then resolve_thread (or reply_thread if you disagree)" }));
   }
 
   /** An agent's id from its id or name (the name itself when nobody has it). */
@@ -2697,7 +2700,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return out.sort((x, y) => Number(y.askedOfYou) - Number(x.askedOfYou) || Number(y.needsPerson) - Number(x.needsPerson) || y.score - x.score);
   }
 
-  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path: string; line?: number; body: string; blocking?: boolean }[] }) {
+  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path?: string; line?: number; step?: { trace: number; seq: number }; body: string; blocking?: boolean }[] }) {
     const ch = this.change(id);
     if (!["approve", "request_changes", "comment"].includes(body.verdict)) throw new HttpError(400, "verdict must be approve, request_changes or comment");
     if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the session traces)");
@@ -2708,7 +2711,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (["merged", "merging", "closed", "abandoned"].includes(ch.status)) {
       throw new HttpError(409, `change ${id} is ${ch.status}, so a review can't change it${ch.status === "merged" ? "; if something in it needs fixing, create_task for the fix" : ""}`);
     }
-    const comments = (body.comments ?? []).filter((x) => x && x.path && x.body);
+    // A comment sits on a line of a file (path, line) or on a step of the agent's session trace (step: {trace, seq}),
+    // to question a decision rather than the code it produced.
+    for (const x of body.comments ?? []) {
+      if (x?.step && !(Number.isInteger(x.step.trace) && Number.isInteger(x.step.seq))) throw new HttpError(400, "a comment's step is {trace, seq}: the trace id and step number the Intent view shows");
+    }
+    const comments = (body.comments ?? []).filter((x) => x && (x.path || x.step) && x.body);
     this.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       id, actor.id, body.verdict, body.body ?? "", JSON.stringify(comments), ch.head, Date.now(), mode);
     // Each line comment opens a thread the author answers. Comments that come
@@ -2716,8 +2724,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const snap = comments.length ? await this.snapshotOf(id, ch.head) : null;
     const threads = comments.map((x) => {
       const t = this.openThread(actor, { silent: true, kind: "review", changeId: id, path: x.path, line: x.line, body: x.body, to: ch.agent_id });
-      const lineText = x.line ? snap?.after[x.path]?.split("\n")[x.line - 1] ?? null : null;
-      this.sql.exec("UPDATE threads SET head = ?, line_text = ?, blocking = ? WHERE id = ?", ch.head, lineText, (x.blocking ?? body.verdict === "request_changes") ? 1 : 0, t.id);
+      const lineText = x.line && x.path ? snap?.after[x.path]?.split("\n")[x.line - 1] ?? null : null;
+      this.sql.exec("UPDATE threads SET head = ?, line_text = ?, blocking = ?, trace_id = ?, trace_seq = ? WHERE id = ?", ch.head, lineText, (x.blocking ?? body.verdict === "request_changes") ? 1 : 0, x.step?.trace ?? null, x.step?.seq ?? null, t.id);
       return t.id as number;
     });
     // Approving settles the approver's own open threads.
@@ -2732,7 +2740,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (body.verdict === "request_changes") {
       this.sql.exec("UPDATE changes SET status = 'changes_requested', updated_at = ? WHERE id = ?", Date.now(), id);
       if (actor.role === "human" && body.body) {
-        const paths = body.comments?.length ? [...new Set(body.comments.map((x) => x.path))] : (ch.files as FileChange[]).map((f) => f.path);
+        const lined = comments.filter((x) => x.path).map((x) => x.path as string);
+        const paths = lined.length ? [...new Set(lined)] : (ch.files as FileChange[]).map((f) => f.path);
         this.recordDecision("review", actor, { question: `Change #${id}: ${ch.title}`, decision: body.body, paths, task: ch.task_id, change: id });
       }
     } else if (ch.status === "review") {
