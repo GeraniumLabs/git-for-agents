@@ -233,7 +233,9 @@ export async function handleAuth(env: Env, req: Request, registry: Registry): Pr
   if (path === "/auth/me") {
     const app = await githubApp(env, registry);
     const me = await sessionUser(env, req);
-    return Response.json({ user: me, github: !!app, githubInstall: installUrl(env, app), repoAccess: !!(me && (await githubGrant(env, req, me))), dev: devLogin(env), showcase: showcase(env), sample: SAMPLE_PROJECT, featured: featuredLink(env), regions: regions(env), analytics: analytics(env, req) }, { headers: { "cache-control": "no-store" } });
+    // siteOwner: the server's owners (LOOM_OWNERS) get an Admin link to /admin in the menu.
+    const siteOwner = !!me && (env.LOOM_OWNERS ?? "").split(",").map((l) => l.trim().toLowerCase()).includes(me.login.toLowerCase());
+    return Response.json({ user: me, siteOwner, github: !!app, githubInstall: installUrl(env, app), repoAccess: !!(me && (await githubGrant(env, req, me))), dev: devLogin(env), showcase: showcase(env), sample: SAMPLE_PROJECT, featured: featuredLink(env), regions: regions(env), analytics: analytics(env, req) }, { headers: { "cache-control": "no-store" } });
   }
 
   if (path === "/auth/logout" && req.method === "POST") {

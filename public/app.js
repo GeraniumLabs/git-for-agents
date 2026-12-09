@@ -123,7 +123,10 @@ function ask({ title, body = "", ok = "OK", cancel = "Cancel", danger = false, i
 let user = null, auth = { github: false, dev: false }, notMember = false;
 async function loadUser() {
   try { auth = await fetch("/auth/me", { cache: "no-store" }).then((r) => r.json()); user = auth.user; } catch { user = null; }
+  // The site's owners get a link to /admin (signups and usage); the server refuses it to anyone else.
+  $("#admin-open").hidden = !auth.siteOwner;
 }
+$("#admin-open").onclick = () => { location.href = "/admin"; };
 async function signIn(key) {
   if (key) store.set(keyName(), key);
   notMember = false;

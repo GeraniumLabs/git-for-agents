@@ -2683,3 +2683,14 @@ test("every agent records the person it works for; agents prefer their own perso
   const agentPage = await admin.req("GET", `/agents/${adaKey.id}`);
   assert.equal(agentPage.agent.person, "mia");
 });
+
+test("the site's owners see an Admin link to /admin; everyone else doesn't", { skip: !url, timeout: 60_000 }, async () => {
+  const meAs = async (login: string | null) => {
+    const cookie = login ? ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0] : "";
+    return (await fetch(`${url}/auth/me`, { headers: cookie ? { cookie } : {} })).json();
+  };
+  assert.equal((await meAs("jonathanherr")).siteOwner, true); // LOOM_OWNERS in wrangler.toml's dev vars
+  assert.equal((await meAs(`not-owner-${Date.now().toString(36)}`)).siteOwner, false);
+  assert.equal((await meAs(null)).siteOwner, false);
+  assert.match(await (await fetch(`${url}/?project=sample`)).text(), /id="admin-open"[^>]*hidden/); // hidden until /auth/me says otherwise
+});
