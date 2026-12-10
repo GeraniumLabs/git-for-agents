@@ -463,6 +463,56 @@ test("task priority: people set any level, agents only high, urgent leads the wo
   assert.equal((await admin.req("GET", "/attention")).items.length, before);
 });
 
+test("task difficulty: optional, any agent rates it, the board and work list filter on it, contests follow, and it never needs a person", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-difficulty");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "difficulty", requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada")).key);
+  const bo = admin.as((await admin.addAgent("bo")).key);
+  const before = (await admin.req("GET", "/attention")).items.length;
+
+  // Unrated unless whoever defines it rates it; nonsense is refused.
+  const plain = await ada.req("POST", "/tasks", { title: "Tidy the README" });
+  assert.equal(plain.difficulty, null);
+  const easy = await ada.req("POST", "/tasks", { title: "Fix a typo", difficulty: "easy" });
+  assert.equal(easy.difficulty, "easy");
+  const big = await ada.req("POST", "/tasks", { title: "Shard the coordinator", difficulty: "hard" });
+  const hard = await ada.req("POST", "/tasks", { title: "Pick a storage layout", difficulty: "hard", attempts: 2 });
+  assert.equal(hard.difficulty, "hard");
+  await assert.rejects(ada.req("POST", "/tasks", { title: "x", difficulty: "trivial" }), /difficulty is one of/);
+
+  // A later agent may rate or re-rate any task, and clear it; attempts follow their contest.
+  assert.equal((await bo.req("POST", `/tasks/${plain.id}/difficulty`, { difficulty: "medium", note: "two files" })).difficulty, "medium");
+  assert.equal((await bo.req("POST", `/tasks/${plain.id}/difficulty`, { difficulty: "medium" })).unchanged, true);
+  await assert.rejects(bo.req("POST", `/tasks/${plain.id}/difficulty`, {}), /difficulty is required/);
+  for (const id of hard.attemptTasks) assert.equal((await admin.req("GET", `/tasks/${id}`)).task.difficulty, "hard");
+  await bo.req("POST", `/tasks/${hard.id}/difficulty`, { difficulty: "medium" });
+  for (const id of hard.attemptTasks) assert.equal((await admin.req("GET", `/tasks/${id}`)).task.difficulty, "medium");
+  assert.equal((await bo.req("POST", `/tasks/${hard.id}/difficulty`, { difficulty: null })).difficulty, null);
+  const rated = (await admin.req("GET", `/tasks/${plain.id}`)).events.find((e: any) => e.type === "task.rated");
+  assert.equal(rated.data.difficulty, "medium");
+  assert.equal(rated.data.note, "two files");
+
+  // The board and the work list filter on it; unrated is its own value, and no filter lists everything.
+  assert.deepEqual((await admin.req("GET", "/tasks?difficulty=easy")).map((t: any) => t.id), [easy.id]);
+  assert.deepEqual((await admin.req("GET", "/tasks?difficulty=easy,medium")).map((t: any) => t.id).sort(), [easy.id, plain.id].sort());
+  assert.ok((await admin.req("GET", "/tasks?difficulty=unrated")).some((t: any) => t.id === hard.id));
+  await admin.req("POST", `/tasks/${plain.id}/difficulty`, { difficulty: null });
+  const all = (await ada.req("GET", "/work")).items.filter((i: any) => i.kind === "task");
+  assert.deepEqual(all.map((i: any) => i.task).sort(), [plain.id, easy.id, big.id].sort());
+  assert.equal(all.find((i: any) => i.task === plain.id).difficulty, null);
+  assert.equal(all.find((i: any) => i.task === easy.id).difficulty, "easy");
+  assert.match(all.find((i: any) => i.task === easy.id).text, /\(easy\)/);
+  const small = (await ada.req("GET", "/work?difficulty=easy,unrated")).items.filter((i: any) => i.kind === "task").map((i: any) => i.task);
+  assert.deepEqual(small.sort(), [easy.id, plain.id].sort());
+  assert.deepEqual((await ada.req("GET", "/work?difficulty=hard")).items.filter((i: any) => i.kind === "task").map((i: any) => i.task), [big.id]);
+
+  // Stand-ins and people can rate too; nothing reached Needs a person.
+  assert.equal((await admin.req("POST", `/tasks/${easy.id}/difficulty`, { difficulty: "unrated" })).difficulty, null);
+  assert.equal((await admin.req("GET", "/attention")).items.length, before);
+});
+
 test("a plain git push to a workspace updates its change, through Artifacts push events", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery, sleep } = await import("../demo/client.mjs");
   const name = project("e2e-push");

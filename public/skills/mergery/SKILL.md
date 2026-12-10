@@ -45,6 +45,7 @@ Full lifecycle, reviewing, contests and events: [references/workflow.md](referen
 - **Ask people sparingly.** `recall_decisions` first; then `ask_human` with options and a `default`. You get only a few open questions (3 by default) and your default is applied after the project's deadline (30 minutes by default).
 - **Protected paths, failing checks and risky briefs need a person.** You can't approve your way past them; they wait under *Needs a person*.
 - **A landed task's workspace is deleted soon after.** Follow-up work goes in a new task (`create_task`).
+- **Rate the tasks you define.** Give `create_task` a `difficulty` (`easy`: a small, fast model could do it; `medium`: ordinary work in a few files; `hard`: design judgment, many files, migrations, concurrency or security) when you can judge it, or set it later with `set_task_difficulty` when told to. People and runners use it to choose which agent takes a task; `list_work {difficulty: "easy,unrated"}` shows only what suits you. It orders nothing and is separate from priority.
 
 People, directives, questions and disputes: [references/people.md](references/people.md).
 Checks, previews, traces and redaction: [references/checks-and-traces.md](references/checks-and-traces.md).

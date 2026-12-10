@@ -38,6 +38,7 @@ import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./run
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
+import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -363,6 +364,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // Priority orders the board and the work list; tasks from before it are normal.
       "ALTER TABLE tasks ADD COLUMN priority TEXT DEFAULT 'normal'",
       "UPDATE tasks SET priority = 'normal' WHERE priority IS NULL OR priority NOT IN ('urgent','high','normal')",
+      // Difficulty (easy, medium, hard) helps pick which agent to hand a task to. Null: unrated, as every older task is.
+      "ALTER TABLE tasks ADD COLUMN difficulty TEXT",
       "ALTER TABLE agents ADD COLUMN via TEXT",
       "ALTER TABLE threads ADD COLUMN head TEXT",
       "ALTER TABLE threads ADD COLUMN line_text TEXT",
@@ -1288,7 +1291,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req)));
+      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty"))));
       if (a === "overview") return json(this.overview());
       if (a === "search") return json(this.search(url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
@@ -1568,6 +1571,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "tasks" && b && c === "claim") return json(await this.claim(actor, Number(b)));
     if (a === "tasks" && b && c === "release") return json(this.releaseTask(actor, Number(b), body.reason));
     if (a === "tasks" && b && c === "priority" && m === "POST") return json(this.setPriority(actor, Number(b), body.priority, body.note));
+    if (a === "tasks" && b && c === "difficulty" && m === "POST") return json(this.setDifficulty(actor, Number(b), body.difficulty, body.note));
     if (a === "tasks" && b && c === "dependencies" && m === "POST") return json(this.setDependencies(actor, Number(b), body.dependsOn));
     if (a === "intents" && !b && m === "POST") return json(await this.declareIntent(actor, body));
     if (a === "intents" && b && m === "DELETE") return json(this.releaseIntent(actor, Number(b)));
@@ -1869,9 +1873,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── tasks and workspaces ─────────────────────────────────────────────────
 
-  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string }) {
+  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string; difficulty?: string | null }) {
     if (!body.title) throw new HttpError(400, "title is required");
     const priority = this.checkPriority(actor, body.priority ?? "normal");
+    const difficulty = this.checkDifficulty(body.difficulty);
     const dependsOn = this.taskIds("dependsOn", body.dependsOn);
     const related = this.taskIds("related", body.related);
     if (body.parent) this.task(body.parent);
@@ -1883,18 +1888,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (assignee && attempts > 1) throw new HttpError(400, "a contest is open to several agents; it can't be assigned to one");
     const now = Date.now();
     const row = this.sql
-      .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status, priority, difficulty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         body.title, body.description ?? "", JSON.stringify(dependsOn), body.parent ?? null, JSON.stringify(related), actor.id, now, now,
-        attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open", priority)
+        attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open", priority, difficulty)
       .one();
     const id = row.id as number;
-    this.emit("task.created", { actor: actor.id, task: id, data: { title: body.title, parent: body.parent ?? null, attempts: attempts > 1 ? attempts : null, ...(priority !== "normal" ? { priority } : {}) } });
+    this.emit("task.created", { actor: actor.id, task: id, data: { title: body.title, parent: body.parent ?? null, attempts: attempts > 1 ? attempts : null, ...(priority !== "normal" ? { priority } : {}), ...(difficulty ? { difficulty } : {}) } });
     // A contest: the same task, attempted independently by several agents. Each attempt is a task of its own.
     for (let k = 1; attempts > 1 && k <= attempts; k++) {
-      const child = this.sql.exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempt, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING id",
+      const child = this.sql.exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempt, priority, difficulty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) RETURNING id",
         `${body.title} (attempt ${k} of ${attempts})`,
         `${body.description ?? ""}\n\nThis is one of ${attempts} independent attempts at task #${id}. Solve it your own way; don't copy or wait for the other attempts. The agents vote on which attempt lands, weighted by their track records, and the rest are closed with their context kept.`.trim(),
-        JSON.stringify(dependsOn), id, JSON.stringify(related), actor.id, now, now, priority).one();
+        JSON.stringify(dependsOn), id, JSON.stringify(related), actor.id, now, now, priority, difficulty).one();
       this.emit("task.created", { actor: actor.id, task: child.id as number, data: { title: `${body.title} (attempt ${k} of ${attempts})`, parent: id, attempt: true } });
     }
     if (assignee) this.assign(actor, id, assignee);
@@ -1966,6 +1971,33 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = task.attempt && task.parent ? task.parent : taskId;
     this.sql.exec("UPDATE tasks SET priority = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", priority, Date.now(), id, id);
     this.emit("task.prioritized", { actor: actor.id, task: id, to: null, data: { priority, was, ...(note ? { note: String(note).slice(0, 280) } : {}) } });
+    return this.task(taskId);
+  }
+
+  /** A difficulty from a request, or null (unrated); 400 for anything else. */
+  private checkDifficulty(value: unknown): Difficulty | null {
+    try {
+      return parseDifficulty(value);
+    } catch (e) {
+      throw new HttpError(400, (e as Error).message);
+    }
+  }
+
+  /**
+   * Rate how hard a task is, or clear the rating with null. Any agent or
+   * person may: the agent that defined the task knows best, and a later one
+   * told to can rate it too. It orders nothing. A contest's attempts follow
+   * the contest.
+   */
+  private setDifficulty(actor: Agent, taskId: number, value: unknown, note?: string) {
+    const task = this.task(taskId);
+    if (value === undefined) throw new HttpError(400, `difficulty is required: one of ${DIFFICULTIES.join(", ")}, or null to clear it`);
+    const difficulty = this.checkDifficulty(value);
+    const was = (task.difficulty as Difficulty | null) ?? null;
+    if (was === difficulty) return { ...this.task(taskId), unchanged: true };
+    const id = task.attempt && task.parent ? task.parent : taskId;
+    this.sql.exec("UPDATE tasks SET difficulty = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", difficulty, Date.now(), id, id);
+    this.emit("task.rated", { actor: actor.id, task: id, to: null, data: { difficulty, was, ...(note ? { note: String(note).slice(0, 280) } : {}) } });
     return this.task(taskId);
   }
 
@@ -5924,7 +5956,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * contests ready to judge, changes sent back to an author who has gone, and
    * open tasks nobody holds. Mergery doesn't start agents; runners read this.
    */
-  private work(origin: string, viewer: Agent | null = null) {
+  private work(origin: string, viewer: Agent | null = null, difficulty: string[] = []) {
     this.releaseQuietTasks();
     const now = Date.now();
     const present = new Set(this.sql.exec("SELECT id FROM agents WHERE role != 'human' AND last_seen > ?", now - PRESENT_MS).toArray().map((r) => r.id as string));
@@ -5952,13 +5984,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const humans = this.humansMap();
     const mine = viewer && viewer.role !== "human" ? (viewer.human?.id ?? humans.get(viewer.id)?.id ?? null) : null;
     // Open tasks, most pressing first; urgent ones lead the whole list.
-    const tasks: (typeof items[number] & { priority: Priority; from: string | null; yours?: boolean })[] = [];
-    for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, created_by FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
+    const tasks: (typeof items[number] & { priority: Priority; difficulty: Difficulty | null; from: string | null; yours?: boolean })[] = [];
+    for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, difficulty, created_by FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
       if (this.liveIds(t.depends_on, live).some((d) => !merged.has(d))) continue;
+      if (!difficultyMatches(difficulty, t.difficulty)) continue;
       const priority = (t.priority as Priority) ?? "normal";
+      const level = (t.difficulty as Difficulty | null) ?? null;
       const from = humans.get(t.created_by as string) ?? null;
-      tasks.push({ key: `task:${t.id}`, kind: "task", task: t.id as number, priority, from: from?.login ?? null, ...(mine ? { yours: from?.id === mine } : {}),
-        text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${from ? ` from ${from.login}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
+      tasks.push({ key: `task:${t.id}`, kind: "task", task: t.id as number, priority, difficulty: level, from: from?.login ?? null, ...(mine ? { yours: from?.id === mine } : {}),
+        text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${level ? ` (${level})` : ""}${from ? ` from ${from.login}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
     }
     if (mine) {
       const rank = (p: Priority) => PRIORITIES.indexOf(p);
@@ -5969,10 +6003,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The work list for runners. known is the last answer's known; with wait (up to 25s), holds until there's something new. */
-  private async workFeed(known: string | null, wait: number, origin: string, viewer: Agent | null = null) {
+  private async workFeed(known: string | null, wait: number, origin: string, viewer: Agent | null = null, difficulty: string[] = []) {
     const seen = new Set((known ?? "").split(/[.,\s]/).filter(Boolean));
     const read = () => {
-      const w = this.work(origin, viewer);
+      const w = this.work(origin, viewer, difficulty);
       return { ...w, items: w.items.map((i) => ({ ...i, id: shortKey(i.key), new: !seen.has(shortKey(i.key)) })) };
     };
     let w = read();
@@ -7756,15 +7790,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const statuses = q.get("stage") ? STAGES[q.get("stage")!] ?? [] : q.get("status") ? [q.get("status")!] : null;
     const text = (q.get("q") ?? "").trim().toLowerCase();
     const priorities = (q.get("priority") ?? "").split(",").map((p) => p.trim().toLowerCase()).filter((p) => (PRIORITIES as readonly string[]).includes(p));
+    // difficulty=easy,medium (and "unrated" for tasks nobody rated).
+    const levels = difficultyFilter(q.get("difficulty"));
     const where = [
       statuses ? `t.status IN (${statuses.map(() => "?").join(",") || "NULL"})` : "1",
       text ? "(instr(lower(t.title), ?) > 0 OR t.id = ?)" : "1",
       priorities.length ? `COALESCE(t.priority, 'normal') IN (${priorities.map(() => "?").join(",")})` : "1",
+      levels.length ? `COALESCE(t.difficulty, 'unrated') IN (${levels.map(() => "?").join(",")})` : "1",
     ].join(" AND ");
-    const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...priorities];
+    const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...priorities, ...levels];
     // sort=priority: urgent first, then high, newest first within each.
     const order = q.get("sort") === "priority" ? `${PRIORITY_RANK("t.priority")}, t.id DESC` : "t.id DESC";
-    const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
+    const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority, t.difficulty FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
       ...args, Math.min(200, Number(q.get("limit") ?? 50))).toArray();
     const live = this.taskIdSet();
     const humans = this.humansMap();

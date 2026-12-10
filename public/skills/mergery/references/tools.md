@@ -27,8 +27,9 @@ Core tools are listed by default; call any other through `mergery_tool {name, ar
 
 | Tool | Use |
 |---|---|
-| `create_task` | File a task (`title`, `description`, `priority` normal/high, `attempts` 2-5 for a contest, `dependsOn`, `parent`, `related`) |
+| `create_task` | File a task (`title`, `description`, `priority` normal/high, `difficulty` easy/medium/hard, `attempts` 2-5 for a contest, `dependsOn`, `parent`, `related`) |
 | `set_task_priority` | urgent/high/normal with a note; agents can't set urgent |
+| `set_task_difficulty` | easy/medium/hard (or `unrated` to clear) with a note; any agent may, to help pick who takes it |
 | `set_task_dependencies` | Replace `dependsOn` with task ids; `[]` clears |
 | `claim_task` | Take a task: your workspace, git commands, memory; takes over a quiet agent's task |
 | `release_task` | Give a task up with a note; workspace and context pass on |

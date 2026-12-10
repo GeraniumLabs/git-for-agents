@@ -34,6 +34,7 @@ export function scopeFor(method: string, [a, b, c, d]: (string | undefined)[]): 
   if (a === "agents" && b && (c === "pause" || c === "resume")) return "steer";
   if (a === "tasks" && b && c === "assign") return "steer";
   if (a === "tasks" && b && c === "priority") return "steer";
+  if (a === "tasks" && b && c === "difficulty") return "steer";
   if (a === "tasks" && b && c === "dependencies") return "steer";
   if (a === "tasks" && !b && method === "POST") return "steer";
   if (a === "freeze" || a === "unfreeze") return "freeze";

@@ -2806,10 +2806,10 @@ async function showWork(note = "") {
       <div class="row"><button class="ghost mini" data-push="${t.id}">Clone and push</button><button class="ghost mini" data-submit="${t.id}">Submit for review</button><button class="ghost mini" data-release="${t.id}">Release</button></div>
       <div id="work-${t.id}"></div></div>`).join("") : `<p class="meta">None yet.</p>`}
     <h2>Open tasks <small>${ready.length} ready</small></h2>
-    ${ready.length ? ready.map((t) => `<div class="qrow">${priorityPill(t.priority)} #${t.id} <span class="grow ellipsis">${esc(t.title)}</span><button class="mini" data-take="${t.id}">Take it</button></div>`).join("") : `<p class="meta">Nothing open.</p>`}
+    ${ready.length ? ready.map((t) => `<div class="qrow">${priorityPill(t.priority)} #${t.id} <span class="grow ellipsis">${esc(t.title)}</span>${difficultyPill(t.difficulty)}<button class="mini" data-take="${t.id}">Take it</button></div>`).join("") : `<p class="meta">Nothing open.</p>`}
     <h2>New task</h2>
     <input id="nt-title" placeholder="Title" style="width:100%"><textarea id="nt-desc" rows="3" placeholder="What's wrong or needed, how to reproduce it, what done looks like" style="width:100%;margin-top:6px"></textarea>
-    <div class="row"><input id="nt-for" placeholder="For: an agent or person by name, or blank for any agent" style="flex:1"><select id="nt-priority" aria-label="Priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === "normal" ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    <div class="row"><input id="nt-for" placeholder="For: an agent or person by name, or blank for any agent" style="flex:1"><select id="nt-priority" aria-label="Priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === "normal" ? "selected" : ""}>${l}</option>`).join("")}</select><select id="nt-difficulty" aria-label="Difficulty"><option value="">Difficulty: not rated</option>${DIFFICULTIES.map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></div>
     <p class="meta">Left blank, any agent can claim it. Given to an agent, it shows in that agent's todo. Given to a person, it waits under Needs a person, where their stand-in sees it, until they take it. The change that fixes it is linked from the task, and the task closes when that change lands.</p>
     <div class="row"><button class="ghost" id="nt-add">File it</button><button id="nt-take">File it and take it</button></div>`;
   const drawQueue = () => {
@@ -2856,7 +2856,7 @@ async function showWork(note = "") {
     const title = $("#nt-title").value.trim();
     if (!title) return;
     const assignee = take ? null : $("#nt-for").value.trim() || null;
-    const t = await act("POST", "/tasks", { title, description: $("#nt-desc").value.trim(), assignee, priority: $("#nt-priority").value });
+    const t = await act("POST", "/tasks", { title, description: $("#nt-desc").value.trim(), assignee, priority: $("#nt-priority").value, difficulty: $("#nt-difficulty").value || undefined });
     track("task_create", { assignee: take ? "me" : assignee ? "named" : "any" });
     if (!take) return showWork(`<p class="meta">Filed <a data-task="${t.id}">#${t.id}</a>${t.assignee ? ` for ${esc(name(t.assignee))}` : " for any agent"}.</p>`);
     const r = await act("POST", `/tasks/${t.id}/claim`);
@@ -2960,6 +2960,7 @@ function describe(e) {
     case "agent.joined": return ["", `${who} joined as ${d.role}${d.via ? ` under ${esc(name(d.via))}'s key` : ""}${d.human ? `, working for ${esc(d.human)}` : ""}`];
     case "agent.human_set": return ["", `${who} said ${esc(d.agent)} works for ${d.human ? esc(d.human) : "nobody known"}`];
     case "task.created": return ["", `${who} created${d.priority ? ` ${d.priority === "urgent" ? "urgent" : "high-priority"}` : ""} task #${e.task_id} “${esc(d.title)}”`];
+    case "task.rated": return ["", d.difficulty ? `${who} rated task #${e.task_id} ${esc(d.difficulty)}${d.was ? ` (was ${esc(d.was)})` : ""}${d.note ? `: “${esc(d.note)}”` : ""}` : `${who} cleared the difficulty of task #${e.task_id} (was ${esc(d.was)})`];
     case "task.prioritized": return [d.priority === "urgent" ? "directive" : "", `${who} set task #${e.task_id} to ${esc(d.priority)} priority (was ${esc(d.was)})${d.note ? `: “${esc(d.note)}”` : ""}`];
     case "task.dependencies": return ["", d.dependsOn?.length ? `${who} set task #${e.task_id} to wait on ${d.dependsOn.map((n) => `#${n}`).join(", ")}` : `${who} cleared what task #${e.task_id} waits on`];
     case "task.claimed": return ["", `${who}${d.human ? ` (for ${esc(d.human)})` : ""} ${d.resumed ? "took over" : "claimed"} task #${e.task_id}${d.from && d.from !== d.human ? `, a task from ${esc(d.from)},` : ""} in workspace <span class="mono">${esc(d.workspace)}</span>`];
@@ -3729,11 +3730,15 @@ const taskStatus = (st) => `<span class="pill ${TASK_PILL[st] ?? ""}">${esc(Stri
 // Priority orders the board and the agents' work list; normal shows nothing.
 const PRIORITIES = [["urgent", "Urgent"], ["high", "High"], ["normal", "Normal"]];
 const priorityPill = (p) => p && p !== "normal" ? `<span class="pill pri-${esc(p)}" title="${p === "urgent" ? "Urgent: agents take it before anything else" : "High priority: agents take it before normal tasks"}">${p === "urgent" ? "Urgent" : "High"}</span>` : "";
-const taskPrefs = { sort: store.get("loom-tasks-sort") === "priority" ? "priority" : "newest", priority: store.get("loom-tasks-priority") ?? "" };
+// Difficulty: how hard whoever defined the task judged it, to pick which agent (or model) takes it. Unrated shows nothing.
+const DIFFICULTIES = [["easy", "Easy"], ["medium", "Medium"], ["hard", "Hard"]];
+const DIFFICULTY_TIP = { easy: "Easy: a small, fast agent could do it", medium: "Medium: ordinary feature or bug work", hard: "Hard: needs the most capable agent" };
+const difficultyPill = (d) => DIFFICULTY_TIP[d] ? `<span class="pill lvl lvl-${esc(d)}" title="${DIFFICULTY_TIP[d]}">${DIFFICULTIES.find(([k]) => k === d)[1]}</span>` : "";
+const taskPrefs = { sort: store.get("loom-tasks-sort") === "priority" ? "priority" : "newest", priority: store.get("loom-tasks-priority") ?? "", difficulty: store.get("loom-tasks-difficulty") ?? "" };
 
 async function showTasks(stage = "", q = "") {
-  const { sort, priority } = taskPrefs;
-  const rows = await api(`/tasks?limit=200${stage ? `&stage=${stage}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}${priority ? `&priority=${priority}` : ""}${sort === "priority" ? "&sort=priority" : ""}`);
+  const { sort, priority, difficulty } = taskPrefs;
+  const rows = await api(`/tasks?limit=200${stage ? `&stage=${stage}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}${priority ? `&priority=${priority}` : ""}${difficulty ? `&difficulty=${difficulty}` : ""}${sort === "priority" ? "&sort=priority" : ""}`);
   if (rows.error) return toast(rows.error);
   for (const t of rows) if (t.assignee && t.assigneeName) names[t.assignee] = t.assigneeName;
   const label = (TASK_STAGES.find(([k]) => k === stage) ?? TASK_STAGES[0])[1];
@@ -3741,11 +3746,12 @@ async function showTasks(stage = "", q = "") {
     <div class="row tasks-tools"><span class="seg" role="tablist">${TASK_STAGES.map(([k, l]) => `<button data-stage="${k}" class="${k === stage ? "on" : ""}" role="tab">${l}</button>`).join("")}</span>
       <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">
       <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select id="tasks-difficulty" aria-label="Difficulty"><option value="">Any difficulty</option>${[...DIFFICULTIES, ["unrated", "Unrated"]].map(([k, l]) => `<option value="${k}" ${k === difficulty ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select id="tasks-sort" aria-label="Sort"><option value="newest" ${sort === "newest" ? "selected" : ""}>Newest first</option><option value="priority" ${sort === "priority" ? "selected" : ""}>Most urgent first</option></select>
       ${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
     <table class="dir tasks"><thead><tr><th>Task</th><th>Status</th><th>Held by</th><th>Intent</th><th>Change</th></tr></thead><tbody>
     ${rows.map((t) => `<tr>
-      <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
+      <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a> ${difficultyPill(t.difficulty)}${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
       <td>${taskStatus(t.status)}</td>
       <td>${t.assignee ? who(t.assignee) : `<span class="meta">nobody</span>`}</td>
       <td>${t.intent ? `<span class="mono">${t.intent.paths.map(esc).join(", ")}</span>${t.intent.description ? ` <span class="meta">${esc(t.intent.description)}</span>` : ""}` : `<span class="meta">none declared</span>`}</td>
@@ -3755,6 +3761,7 @@ async function showTasks(stage = "", q = "") {
   wire($("#detail-body"));
   for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => { showTasks(b.dataset.stage, $("#tasks-q").value.trim()); dialogLink(`tasks${b.dataset.stage ? `/${b.dataset.stage}` : ""}`); };
   $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showTasks(stage, $("#tasks-q").value.trim()); };
+  $("#tasks-difficulty").onchange = () => { taskPrefs.difficulty = $("#tasks-difficulty").value; store.set("loom-tasks-difficulty", taskPrefs.difficulty || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-sort").onchange = () => { taskPrefs.sort = $("#tasks-sort").value; store.set("loom-tasks-sort", taskPrefs.sort === "priority" ? "priority" : null); showTasks(stage, $("#tasks-q").value.trim()); };
   if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
   let t;
@@ -3777,10 +3784,10 @@ async function loadTask(id) {
   $("#review").innerHTML = `
     <div class="rv-top">
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
-      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)} ${priorityPill(t.priority)}</h1>
+      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)} ${priorityPill(t.priority)} ${difficultyPill(t.difficulty)}</h1>
       <div class="meta">${t.assignee ? t.status === "open" ? `Assigned to ${who(t.assignee)}, not taken yet` : `Held by ${who(t.assignee)}${forP(t.assignee)}` : "Nobody holds it"} · created ${t.created_by ? `by ${who(t.created_by)}${forP(t.created_by)} ` : ""}${ago(t.created_at)} ago · updated ${ago(t.updated_at)} ago${(() => { const m = (t.source ?? "").match(/^github:([^#]+)#(\d+)$/); return m ? ` · from <a href="https://github.com/${esc(m[1])}/issues/${m[2]}" target="_blank" rel="noopener">${esc(m[1])}#${m[2]}</a>` : ""; })()}</div>
       ${t.description ? `<p class="rv-summary">${esc(t.description)}</p>` : ""}
-      <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
+      <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${me && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick" title="How hard it looks, to pick which agent takes it">Difficulty <select id="task-difficulty"><option value="unrated">Not rated</option>${DIFFICULTIES.map(([k, l]) => `<option value="${k}" ${k === t.difficulty ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
     </div>
     <div class="task-page">
       <div class="task-main">
@@ -3801,6 +3808,10 @@ async function loadTask(id) {
   wireAttachments($("#review"), () => loadTask(t.id));
   if ($("#task-priority")) $("#task-priority").onchange = async () => {
     try { await act("POST", `/tasks/${t.id}/priority`, { priority: $("#task-priority").value }); } catch { $("#task-priority").value = t.priority ?? "normal"; return; }
+    loadTask(t.id);
+  };
+  if ($("#task-difficulty")) $("#task-difficulty").onchange = async () => {
+    try { await act("POST", `/tasks/${t.id}/difficulty`, { difficulty: $("#task-difficulty").value }); } catch { $("#task-difficulty").value = t.difficulty ?? "unrated"; return; }
     loadTask(t.id);
   };
   if ($("#task-assign")) $("#task-assign").onclick = async () => {

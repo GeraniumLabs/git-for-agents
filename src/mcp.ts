@@ -58,6 +58,7 @@ function fileQuery(a: any): URLSearchParams {
   return q;
 }
 
+const DIFFICULTY_PROP = { type: "string", enum: ["easy", "medium", "hard"], description: "How hard it is, to help pick which agent or model takes it: easy, medium or hard. Leave out if you can't judge; it stays unrated" };
 const PRIORITY_ORDER = (p: string | null | undefined) => p === "urgent" ? 0 : p === "high" ? 1 : 2;
 
 const TOOLS: Tool[] = [
@@ -73,7 +74,7 @@ const TOOLS: Tool[] = [
         agents: (s.agentStates ?? s.agents).filter((a: any) => a.state !== "gone" && a.state !== "human").map((a: any) => ({ id: a.id, name: a.name, role: a.role, state: a.state ?? null, busy: a.busy ?? null, taskId: a.task?.id ?? null, lastSeen: a.lastSeen ?? a.last_seen ?? null })),
         // Most pressing first: take urgent tasks before high, high before normal.
         tasks: [...s.tasks].sort((x: any, y: any) => PRIORITY_ORDER(x.priority) - PRIORITY_ORDER(y.priority) || x.id - y.id)
-          .map((t: any) => ({ id: t.id, title: t.title, status: t.status, priority: t.priority ?? "normal", assignee: t.assignee, dependsOn: t.depends_on })),
+          .map((t: any) => ({ id: t.id, title: t.title, status: t.status, priority: t.priority ?? "normal", difficulty: t.difficulty ?? null, assignee: t.assignee, dependsOn: t.depends_on })),
         intents: s.intents.map((i: any) => ({ id: i.id, agentId: i.agent_id, taskId: i.task_id, paths: i.paths, description: i.description })),
         changes: s.changes.map((c: any) => ({ id: c.id, taskId: c.task_id, agentId: c.agent_id, status: c.status, files: c.files.map((f: any) => f.path), undeclared: c.undeclared })),
         reviewTasks: (s.reviewTasks ?? []).map((t: any) => ({ changeId: t.change, title: t.title, status: t.status, reviewers: t.reviewers.map((r: any) => `${r.name} (${r.status})`), approval: t.approval })),
@@ -109,8 +110,8 @@ const TOOLS: Tool[] = [
   },
   {
     name: "create_task",
-    description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands. Priority (normal by default) only orders the board: you may file a task as high when it blocks others or breaks main; only people mark tasks urgent.",
-    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
+    description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands. Priority (normal by default) only orders the board: you may file a task as high when it blocks others or breaks main; only people mark tasks urgent. Rate its difficulty (easy, medium, hard) when you can judge it: it helps people and runners pick which agent, or which model, to hand it to.",
+    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, difficulty: DIFFICULTY_PROP, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
     run: (a, call) => call("POST", "/tasks", a),
   },
   {
@@ -118,6 +119,12 @@ const TOOLS: Tool[] = [
     description: "Change a task's priority: urgent, high or normal. Priority orders the board and list_work (urgent first) and nothing else; it never asks a person for anything. Agents may raise a task to high, or put it back to normal, with a note saying why; only people set urgent or change a task a person marked urgent.",
     inputSchema: obj({ taskId: num("Task id"), priority: { type: "string", enum: ["urgent", "high", "normal"] }, note: str("Why, in one line") }, ["taskId", "priority"]),
     run: (a, call) => call("POST", `/tasks/${a.taskId}/priority`, { priority: a.priority, note: a.note }),
+  },
+  {
+    name: "set_task_difficulty",
+    description: "Rate how hard a task is: easy (a small, fast model could do it: a typo, a copy change, one obvious edit), medium (ordinary feature or bug work in a few files) or hard (design judgment, many files, subtle concurrency, migrations, security). unrated clears the rating. People and runners use it to choose which agent or model to hand the task to, and list_work can filter on it; it orders nothing and asks no person for anything. Rate a task you defined, or one you were told to rate, with a note saying why.",
+    inputSchema: obj({ taskId: num("Task id"), difficulty: { type: "string", enum: ["easy", "medium", "hard", "unrated"], description: "easy, medium or hard; unrated clears it" }, note: str("Why, in one line") }, ["taskId", "difficulty"]),
+    run: (a, call) => call("POST", `/tasks/${a.taskId}/difficulty`, { difficulty: a.difficulty, note: a.note }),
   },
   {
     name: "set_task_dependencies",
@@ -437,10 +444,10 @@ const TOOLS: Tool[] = [
   },
   {
     name: "list_work",
-    description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start), most pressing first. Urgent tasks lead the list and each task has a priority (urgent, high, normal): take urgent before anything new. Each task says which person it came from (from); within each priority, tasks from the person you work for come first, marked yours: prefer those, and ask before taking anyone else's. Runners started to keep a project moving begin here, after whoami.",
-    inputSchema: obj({}),
-    run: async (_a, call) => {
-      const w = await call("GET", "/work");
+    description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start), most pressing first. Urgent tasks lead the list and each task has a priority (urgent, high, normal): take urgent before anything new. Each task says which person it came from (from); within each priority, tasks from the person you work for come first, marked yours: prefer those, and ask before taking anyone else's. Tasks may carry a difficulty (easy, medium, hard; null when nobody rated it): pass difficulty to see only tasks at the levels that suit you, like \"easy,unrated\" for a small model or \"hard\" for the most capable one. Runners started to keep a project moving begin here, after whoami.",
+    inputSchema: obj({ difficulty: str("Only tasks at these difficulties, comma-separated: easy, medium, hard, unrated (tasks nobody rated). Leave out for all. Reviews and other items are listed either way") }),
+    run: async (a, call) => {
+      const w = await call("GET", a.difficulty ? `/work?difficulty=${encodeURIComponent(String(a.difficulty))}` : "/work");
       return { items: w.items.map(({ key, id, new: _n, ...i }: any) => i), agentsPresent: w.agentsPresent, howTo: "review: take_review, get_change, review_change. contest: compare_attempts, vote. fix: task_context, claim_task, fix it, update_change. task: claim_task, declare_intent, work, submit_change." };
     },
   },
