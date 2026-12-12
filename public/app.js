@@ -273,15 +273,25 @@ async function boot() {
   }
   const projects = await fetch(`/api/projects${user ? "?mine=1" : ""}`).then((r) => r.json());
   const showcase = (auth.showcase ?? []).filter((n) => projects.some((p) => p.name === n && !p.private));
-  // Signed in, open one of your own projects; with none yet, the empty page says how to start one, rather than
-  // dropping you into a stranger's project as "not a member". Signed out, the showcase.
-  if (!project) project = user ? projects.filter((p) => p.mine).at(-1)?.name : showcase[0] ?? projects.at(-1)?.name;
+  // Signed in with one project of your own, open it; with several, land on the projects home (what needs you in
+  // each); with none yet, the empty page says how to start one, rather than dropping you into a stranger's project
+  // as "not a member". Signed out, the showcase.
+  const mine = user ? projects.filter((p) => p.mine) : [];
+  if (!project) project = user ? (mine.length === 1 ? mine[0].name : undefined) : showcase[0] ?? projects.at(-1)?.name;
   if (!location.hash) setTitle();
   if (project && !projects.some((p) => p.name === project)) projects.push({ name: project });
   // Signed out, the picker offers the showcase projects rather than everyone's.
   const listed = !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
-  $("#project").innerHTML = (project ? "" : `<option value="" selected disabled>${listed.length ? "Open a project…" : "No projects"}</option>`) + listed.map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${p.private ? "🔒 " : ""}${esc(p.name)}</option>`).join("");
-  $("#project").onchange = (e) => (location.search = `?project=${e.target.value}`);
+  // With several projects of your own, the picker leads back to the projects home.
+  const home = mine.length > 1 ? `<option value="" ${project ? "" : "selected"}>All your projects</option>` : "";
+  $("#project").innerHTML = (home || (project ? "" : `<option value="" selected disabled>${listed.length ? "Open a project…" : "No projects"}</option>`)) + listed.map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${p.private ? "🔒 " : ""}${esc(p.name)}</option>`).join("");
+  $("#project").onchange = (e) => { if (e.target.value) location.search = `?project=${e.target.value}`; else location.href = "/"; };
+  if (!project && mine.length > 1) {
+    renderProjectsHome();
+    renderMe();
+    if (location.hash) route();
+    return;
+  }
   if (!project) {
     $("main").innerHTML = `<div class="empty"><p>You don't have a project yet. Bring a repository you already have, and connect your agents to it in one line.</p>
       <form id="empty-import" class="row"><input id="empty-url" class="grow" placeholder="https://github.com/owner/repo"><button>Bring it to Mergery</button></form>
@@ -2069,6 +2079,7 @@ async function refreshInbox() {
   $("#inbox-count").textContent = inbox.needsYou;
   $("#inbox-open").title = inbox.needsYou ? `${plural(inbox.needsYou, ["thing needs", "things need"])} you across your projects` : "Nothing needs you right now";
   if ($("#detail").open && location.hash === "#inbox") drawInbox();
+  if ($("#projects-home")) drawProjectsHome();
 }
 $("#inbox-open").onclick = () => { if (location.hash === "#inbox") showInbox(); else location.hash = "inbox"; };
 window.addEventListener("hashchange", () => { if (location.hash === "#inbox") showInbox(); });
@@ -2091,8 +2102,8 @@ function inboxItemHtml(p, i) {
 }
 const INBOX_KIND = { question: "question", dispute: "dispute", approval: "approve", brief: "look at", contest: "pick one", review: "review", task: "task for you", stuck: "stuck" };
 
-function drawInbox() {
-  if (!inbox) { openDetail(`<h3>Inbox</h3><p class="empty">Couldn't reach your projects. Try again in a moment.</p>`); return; }
+/** The projects table and each project's waiting items, for the Inbox dialog and the projects home. */
+function inboxParts() {
   const ps = inbox.projects.slice().sort((a, b) => b.summary.needsYou - a.summary.needsYou || (b.summary.lastLanding?.at ?? 0) - (a.summary.lastLanding?.at ?? 0));
   const checks = (c) => !c ? `<span class="meta" title="No check command: main isn't tested before it moves">no checks</span>` : c.lastOk === false ? `<span class="pill conflict" title="${esc(c.command)}">failing</span>` : c.lastOk ? `<span class="pill merged" title="${esc(c.command)}">passing</span>` : `<span class="meta" title="${esc(c.command)}">not run yet</span>`;
   const rows = ps.map((p) => `<tr><td>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</td>
@@ -2100,26 +2111,68 @@ function drawInbox() {
       <td>${p.summary.agentsActive || `<span class="meta">0</span>`}</td>
       <td>${p.summary.lastLanding ? `<a href="/?project=${encodeURIComponent(p.name)}#change/${p.summary.lastLanding.change}">#${p.summary.lastLanding.change} ${esc(p.summary.lastLanding.title)}</a> <span class="meta">${ago(p.summary.lastLanding.at)} ago</span>` : `<span class="meta">nothing yet</span>`}</td>
       <td>${checks(p.summary.checks)}</td></tr>`).join("");
-  const waiting = ps.filter((p) => p.items.length);
+  const table = ps.length ? `<table class="ib-projects"><thead><tr><th>Project</th><th>Needs you</th><th>Agents at work</th><th>Last landing</th><th>Checks</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="meta">You aren't in any project yet.</p>`;
+  const waiting = ps.filter((p) => p.items.length).map((p) => `<h2>${projectLink(p.name)} <small class="meta">${plural(p.items.length, ["item", "items"])}</small></h2>${p.items.map((i) => inboxItemHtml(p, i)).join("")}`).join("");
+  const lead = `What needs you in every project you belong to${inbox.needsYou ? `: ${plural(inbox.needsYou, ["thing", "things"])}` : ". Nothing does right now"}.`;
+  return { table, waiting, lead };
+}
+
+function drawInbox() {
+  if (!inbox) { openDetail(`<h3>Inbox</h3><p class="empty">Couldn't reach your projects. Try again in a moment.</p>`); return; }
+  const { table, waiting, lead } = inboxParts();
   openDetail(`<h3>Inbox</h3>
-    <p class="meta">What needs you in every project you belong to${inbox.needsYou ? `: ${plural(inbox.needsYou, ["thing", "things"])}` : ". Nothing does right now"}.</p>
-    ${waiting.map((p) => `<h2>${projectLink(p.name)} <small class="meta">${plural(p.items.length, ["item", "items"])}</small></h2>${p.items.map((i) => inboxItemHtml(p, i)).join("")}`).join("")}
+    <p class="meta">${lead}</p>
+    ${waiting}
     <h2>Your projects</h2>
-    ${ps.length ? `<table class="ib-projects"><thead><tr><th>Project</th><th>Needs you</th><th>Agents at work</th><th>Last landing</th><th>Checks</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="meta">You aren't in any project yet.</p>`}`);
+    ${table}`);
+  wireInboxAnswers($("#detail-body"));
+}
+
+/**
+ * Signed in with several projects and none picked: the page to land on. Each project's needs-you count, agents at
+ * work, last landing and checks, then what's waiting in each, answerable in place.
+ */
+async function renderProjectsHome() {
+  $("#more").hidden = true;
+  setTitle("Your projects");
+  $("main").innerHTML = `<section id="projects-home" class="projects-home"><h1>Your projects</h1>${loadingHtml("Asking each of your projects…")}</section>`;
+  if (!inbox) await refreshInbox();
+  drawProjectsHome();
+}
+
+function drawProjectsHome() {
+  const root = $("#projects-home");
+  if (!root) return;
+  if (!inbox) { root.innerHTML = `<h1>Your projects</h1><p class="empty">Couldn't reach your projects. Try again in a moment.</p>`; return; }
+  // A redraw shouldn't throw away an answer being typed.
+  if (root.contains(document.activeElement) && document.activeElement.matches("input") && document.activeElement.value) return;
+  const { table, waiting, lead } = inboxParts();
+  root.innerHTML = `<h1>Your projects</h1>
+    <p class="meta">${lead}</p>
+    ${table}
+    ${waiting ? `<h2 class="ph-needs">Needs you</h2>${waiting}` : ""}
+    <p class="meta ph-new"><a href="#" id="ph-new">New project</a></p>`;
+  $("#ph-new").onclick = (e) => { e.preventDefault(); showNewProject(); };
+  wireInboxAnswers(root);
+}
+
+/** Answer a question from the inbox or the projects home, by option or in your own words. */
+function wireInboxAnswers(root) {
   const answer = async (name, threads, body) => {
     const res = await fetch(`/api/projects/${encodeURIComponent(name)}/questions/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ threads: threads.split(",").map(Number), body }) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) return toast(data.error ?? `HTTP ${res.status}`);
-    track("question_answer", { how: "inbox" });
+    track("question_answer", { how: root.id === "projects-home" ? "projects_home" : "inbox" });
     toast("Answered");
+    if (document.activeElement && root.contains(document.activeElement)) document.activeElement.blur();
     refreshInbox();
   };
-  const root = $("#detail-body");
   for (const b of root.querySelectorAll("[data-ib-answer]")) b.onclick = () => answer(b.dataset.ibAnswer, b.dataset.threads, `Go with “${b.dataset.opt}”.`);
   for (const b of root.querySelectorAll("[data-ib-send]")) b.onclick = () => {
     const [name, threads] = b.dataset.ibSend.split(":");
-    const v = root.querySelector(`[data-ib-text="${b.dataset.ibSend}"]`).value.trim();
-    if (v) answer(name, threads, v);
+    const input = root.querySelector(`[data-ib-text="${b.dataset.ibSend}"]`);
+    const v = input.value.trim();
+    if (v) { input.value = ""; answer(name, threads, v); }
   };
 }
 
