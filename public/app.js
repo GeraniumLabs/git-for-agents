@@ -293,6 +293,7 @@ async function boot() {
     return;
   }
   if (!project) {
+    noProjectChrome();
     $("main").innerHTML = `<div class="empty"><p>You don't have a project yet. Bring a repository you already have, and connect your agents to it in one line.</p>
       <form id="empty-import" class="row"><input id="empty-url" class="grow" placeholder="https://github.com/owner/repo"><button>Bring it to Mergery</button></form>
       <p class="meta">Or <a href="#" id="np-empty">start an empty project</a>.</p></div>`;
@@ -2129,11 +2130,22 @@ function drawInbox() {
 }
 
 /**
+ * With no project on screen (the projects home, or no project yet), Tasks, Code and Settings have nothing to open:
+ * hide them, and drop a project page's link (#settings after a sign-in, say) so it can't draw an empty frame or ask
+ * to sign in to nothing. The Inbox, account and org links still open.
+ */
+function noProjectChrome() {
+  for (const id of ["#tasks-open", "#code-open", "#settings-open", "#work-open"]) $(id).hidden = true;
+  if (location.hash && !/^#(inbox|account|org\/[a-z0-9-]+)$/.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`);
+}
+
+/**
  * Signed in with several projects and none picked: the page to land on. Each project's needs-you count, agents at
  * work, last landing and checks, then what's waiting in each, answerable in place.
  */
 async function renderProjectsHome() {
   $("#more").hidden = true;
+  noProjectChrome();
   setTitle("Your projects");
   $("main").innerHTML = `<section id="projects-home" class="projects-home"><h1>Your projects</h1>${loadingHtml("Asking each of your projects…")}</section>`;
   if (!inbox) await refreshInbox();
@@ -2392,6 +2404,7 @@ const SETTINGS_GROUPS = [
 let settingsTab = null, settingsQuery = "";
 async function showSettings(tab) {
   // Settings is a page of its own: from anywhere else, go to its link, whose route draws it.
+  if (!project) return;
   // A refresh after a save that finishes once you've gone elsewhere draws nothing.
   if (!/^#settings(\/|$)/.test(location.hash)) { if (tab !== undefined) location.hash = `settings${tab ? `/${tab}` : ""}`; return; }
   if (tab !== undefined) { settingsTab = tab; settingsQuery = ""; }
@@ -3300,7 +3313,7 @@ function route() {
     setTitle(ana[1] ? `Incident · ${ana[1] === "bisect" ? "bisect" : "change"} #${ana[2]}` : ana[3] === "report" ? "Factory report" : "Scorecards");
     ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return;
   }
-  const pg = DIALOG_ROUTE.exec(location.hash);
+  const pg = project ? DIALOG_ROUTE.exec(location.hash) : null;
   if (pg) {
     setTitle(pg[1] === "settings" ? "Settings" : "Tasks");
     review = null; code = null;
@@ -3813,6 +3826,7 @@ const difficultyPill = (d) => DIFFICULTY_TIP[d] ? `<span class="pill lvl lvl-${e
 const taskPrefs = { sort: store.get("loom-tasks-sort") === "priority" ? "priority" : "newest", priority: store.get("loom-tasks-priority") ?? "", difficulty: store.get("loom-tasks-difficulty") ?? "" };
 
 async function showTasks(stage = "", q = "") {
+  if (!project) return;
   // The task list is a page of its own: from anywhere else, go to its link, whose route draws it.
   if (!/^#tasks(\/|$)/.test(location.hash)) { location.hash = `tasks${stage ? `/${stage}` : ""}`; return; }
   const { sort, priority, difficulty } = taskPrefs;
