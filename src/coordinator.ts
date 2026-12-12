@@ -150,6 +150,8 @@ const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 const MERGE_BATCH = 4;
+/** How long one push to the mirror may take before it counts as stuck and is tried again. */
+const MIRROR_PUSH_MS = 120_000;
 /** How long a passing check run stands for the same files: long enough for retries and queue order, short enough that a dependency that moved underneath gets tested again. */
 const CHECK_PASS_TTL_MS = 24 * 3_600_000;
 /** Past this many bytes of objects, the next main checkout starts fresh instead of from the last one. */
@@ -3259,6 +3261,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     } finally {
       this.merging = false;
     }
+    const mirrorAgain = await this.mirrorCatchUp().catch((e) => { console.error("mirror catch-up", e); return null; });
     // Retries wait a little; make sure someone comes back for them. A change
     // whose task waits on another task isn't due until that one merges, and
     // the merge that unblocks it picks it up in the loop above. Counting it
@@ -3268,7 +3271,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
-    const next = Math.min(retry ?? Infinity, deadline ?? Infinity, asked ?? Infinity, this.agentReviewDue() ?? Infinity, this.agentEvalDue() ?? Infinity, nextRelease(this.holdings(), Date.now()) ?? Infinity, done != null ? done + WORKSPACE_GRACE_MS : Infinity);
+    const next = Math.min(mirrorAgain ?? Infinity, retry ?? Infinity, deadline ?? Infinity, asked ?? Infinity, this.agentReviewDue() ?? Infinity, this.agentEvalDue() ?? Infinity, nextRelease(this.holdings(), Date.now()) ?? Infinity, done != null ? done + WORKSPACE_GRACE_MS : Infinity);
     if (next < Infinity) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 100));
   }
 
@@ -3481,6 +3484,38 @@ export class ProjectCoordinator extends DurableObject<Env> {
       return this.pushMain(now.url, now.branch, token, false, null);
     });
     this.ctx.waitUntil(run.catch((e) => console.error("mirror", e)));
+  }
+
+  /**
+   * The mirror behind main: a push that was cut off, or never started, because the object was stopped once the merge
+   * pass ended (Dec 12: #27 landed at 19:51Z and never reached GitHub; pushes for #24 and #26 did, but neither was
+   * recorded, so no failure ever showed). Runs at the end of every alarm, awaited so the object stays up for it, with
+   * a time limit, and says when to come back if it didn't take. A diverged copy waits for a person.
+   */
+  private async mirrorCatchUp(): Promise<number | null> {
+    const c = this.mirrorConfig;
+    const head = this.meta("main_head");
+    const last = this.mirrorLast;
+    if (!c?.auto || !head || last?.diverged || (last?.ok && last.commit === head)) { this.setMeta("mirror_catchup_tries", null); return null; }
+    const tries = Number(this.meta("mirror_catchup_tries") ?? 0);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), MIRROR_PUSH_MS); });
+    const push = this.serialMirror(async () => {
+      const token = await this.mirrorToken();
+      return token ? this.pushMain(c.url, c.branch, token, false, null) : null;
+    });
+    const run = await Promise.race([push, timedOut]).catch(() => null);
+    if (timer !== undefined) clearTimeout(timer);
+    if (run === "timeout") {
+      // A push that hangs would hold every later one behind it: start the queue afresh.
+      this.mirrorChain = Promise.resolve();
+      this.mirrorQueued = false;
+      this.recordMirror({ url: c.url, branch: c.branch, commit: head, before: null, ok: false, by: null, at: Date.now(), error: `the push to ${mirrorName(c.url)} took longer than ${MIRROR_PUSH_MS / 1000}s; trying again` });
+    }
+    const now = this.mirrorLast;
+    if (now?.ok && now.commit === head) { this.setMeta("mirror_catchup_tries", null); return null; }
+    this.setMeta("mirror_catchup_tries", String(tries + 1));
+    return Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(tries, 5));
   }
 
   /** One push at a time, in order, so two never race to move the copy. */
