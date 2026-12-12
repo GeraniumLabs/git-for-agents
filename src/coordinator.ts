@@ -150,6 +150,8 @@ const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 const MERGE_BATCH = 4;
+/** How long a passing check run stands for the same files: long enough for retries and queue order, short enough that a dependency that moved underneath gets tested again. */
+const CHECK_PASS_TTL_MS = 24 * 3_600_000;
 /** Past this many bytes of objects, the next main checkout starts fresh instead of from the last one. */
 const SEED_BYTES = 64 * 1024 * 1024;
 /** Failed merge attempts before a change goes back to its author with merge.failed, instead of retrying forever. */
@@ -508,6 +510,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS traces_change ON traces (change_id);
       CREATE INDEX IF NOT EXISTS traces_session ON traces (agent_id, session_id);
       CREATE INDEX IF NOT EXISTS traces_expiry ON traces (expires_at);
+      CREATE TABLE IF NOT EXISTS check_passes (
+        key TEXT PRIMARY KEY, tree TEXT, commit_oid TEXT, command TEXT, ms INTEGER, at INTEGER);
       CREATE TABLE IF NOT EXISTS directive_acks (
         seq INTEGER, agent TEXT, note TEXT, acked_at INTEGER, PRIMARY KEY (seq, agent));
       CREATE INDEX IF NOT EXISTS review_requests_open ON review_requests (status, reviewer);
@@ -4667,7 +4671,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
   }
 
-  private async checkCommit(w: Workspace, commit: string, onDemand = false, commandOverride?: string): Promise<CheckResult> {
+  private async checkCommit(w: Workspace, commit: string, onDemand = false, commandOverride?: string, reusePass = false): Promise<CheckResult> {
     await w.ensure(commit);
     const flat = await w.flatten(commit);
     // Only the file list and package.json here: the container fetches the code itself, so a
@@ -4687,13 +4691,25 @@ export class ProjectCoordinator extends DurableObject<Env> {
       timeoutSec = Math.min(timeoutSec, left);
     }
     const { command, added } = withInstall(commandOverride ?? this.checks!.command, flat, pkgText);
+    const secrets = await this.secretsFor(onDemand);
+    // The same files, command, machine and secrets already passed: say so instead of running them again (a cut-off
+    // merge retried, a batch that passed then lands one by one, run_checks on what the queue then merges). Only the
+    // project's own check command, and only passes: a failure always runs again. Not for evals, which read their own
+    // output, or bisects, which are looking for what changed since things passed.
+    const key = reusePass && !commandOverride ? await sha256(JSON.stringify([await w.treeOf(commit), command, this.checkSize, Object.entries(secrets).sort()])) : null;
+    if (key) {
+      const hit = this.sql.exec("SELECT * FROM check_passes WHERE key = ? AND at > ?", key, Date.now() - CHECK_PASS_TTL_MS).toArray()[0];
+      if (hit) {
+        return { ok: true, exitCode: 0, ms: 0, runner: "reused", command,
+          output: `[Mergery] These exact files already passed \`${command}\` at ${String(hit.commit_oid).slice(0, 7)} ${Math.max(1, Math.round((Date.now() - (hit.at as number)) / 60_000))} min ago (${Math.round((hit.ms as number) / 1000)}s then), on the same machine with the same secrets: not run again.` };
+      }
+    }
     const day = new Date().toISOString().slice(0, 10);
     const budget = this.limits.checkMinutes * 60_000;
     const used = Number(this.meta(`checks_ms:${day}`) ?? 0);
     if (budget > 0 && used >= budget) throw new CheckBudgetError(budget / 60_000, Date.parse(`${day}T00:00:00Z`) + 86_400_000);
     const pool = await this.meter("checks", { gate: true });
     if (pool && !pool.ok) throw new CheckBudgetError(pool.cap, pool.resets, this.poolEmpty("checks", pool, "the merge queue waits"));
-    const secrets = await this.secretsFor(onDemand);
     const src = await this.checkSource(w, commit).catch((e) => { console.error("checks source", e); return null; });
     let r: CheckResult;
     try {
@@ -4709,6 +4725,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     this.setMeta(`checks_ms:${day}`, String(used + r.ms));
     await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
+    if (key && r.ok) {
+      this.sql.exec("INSERT OR REPLACE INTO check_passes (key, tree, commit_oid, command, ms, at) VALUES (?, ?, ?, ?, ?, ?)", key, await w.treeOf(commit), commit, command, r.ms, Date.now());
+      this.sql.exec("DELETE FROM check_passes WHERE at <= ?", Date.now() - CHECK_PASS_TTL_MS);
+    }
     // Say what ran where, so a failure reads as the code's or the setup's.
     r.output = `[Mergery] ${flat.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed${fetched ? " (fetched by the runner)" : ""}; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
     return r;
@@ -4723,7 +4743,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async checkBatch(w: Workspace, main: string, landed: { ch: any; before: string; commit: string }[]) {
     const ids = landed.map((l) => l.ch.id as number);
     this.emit("checks.started", { data: { changes: ids, command: this.checks!.command } });
-    const whole = await this.checkCommit(w, landed[landed.length - 1].commit);
+    const whole = await this.checkCommit(w, landed[landed.length - 1].commit, false, undefined, true);
     this.chargeChecks(landed.map((l) => l.ch.agent_id as string), whole.ms);
     if (whole.ok) {
       for (const l of landed) this.recordChecks(l.ch, whole, l.commit);
@@ -4744,7 +4764,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!result.tree) { this.recordConflict(ch, result.conflicts); continue; }
         commit = await w.commit(result.tree, [tip, ch.head], this.mergeMessage(ch), MERGE_IDENTITY);
       }
-      const r = await this.checkCommit(w, commit);
+      const r = await this.checkCommit(w, commit, false, undefined, true);
       this.chargeChecks([ch.agent_id as string], r.ms);
       if (!r.ok) { this.checksFailed(ch, r, kept.map((k) => k.ch.id as number)); continue; }
       this.recordChecks(ch, r, commit);
@@ -4756,7 +4776,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private recordChecks(ch: any, r: CheckResult, commit: string) {
     this.sql.exec("UPDATE changes SET checks = ? WHERE id = ?", JSON.stringify({ ...r, commit, at: Date.now() }), ch.id);
-    this.emit("checks.passed", { change: ch.id, task: ch.task_id, data: { command: r.command, ms: r.ms } });
+    this.emit("checks.passed", { change: ch.id, task: ch.task_id, data: { command: r.command, ms: r.ms, ...(r.runner === "reused" ? { reused: true } : {}) } });
     this.setMeta("checks_misconfigured", null);
   }
 
@@ -4799,7 +4819,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       note = "Ran on main with your workspace merged in: what would land.";
     } else if (merged) note = "Your workspace conflicts with main, so this ran on your workspace alone; sync_workspace before you submit.";
     this.assertCheckQuota(actor);
-    const r = await this.checkCommit(w, commit, true).catch((e) => { throw e instanceof CheckBudgetError ? new HttpError(429, e.message) : e; });
+    const r = await this.checkCommit(w, commit, true, undefined, true).catch((e) => { throw e instanceof CheckBudgetError ? new HttpError(429, e.message) : e; });
     this.chargeChecks([actor.id], r.ms);
     this.emit("checks.ran", { actor: actor.id, task: taskId, data: { ok: r.ok, command: r.command, ms: r.ms } });
     return { ...r, note };

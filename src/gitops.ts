@@ -184,6 +184,11 @@ export class Workspace {
     return (await git.findMergeBase({ fs: this.fs, dir: DIR, oids: [a, b] }))[0] ?? null;
   }
 
+  /** The tree a commit points at: equal trees are the same files, whatever the history. */
+  async treeOf(commit: string): Promise<string> {
+    return (await git.readCommit({ fs: this.fs, dir: DIR, oid: commit })).commit.tree;
+  }
+
   async flatten(commit: string | null): Promise<FlatTree> {
     if (!commit) return new Map();
     const { commit: c } = await git.readCommit({ fs: this.fs, dir: DIR, oid: commit });

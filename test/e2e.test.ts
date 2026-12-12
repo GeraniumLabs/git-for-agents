@@ -1851,6 +1851,41 @@ test("check secrets: the merge queue's checks get them, agents' run_checks only 
   assert.deepEqual((await admin.req("DELETE", "/check-secrets/NPM_TOKEN")).secrets, []);
 });
 
+test("checks that passed on the same files aren't run again; a different tree or a failure runs", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery, sleep } = await import("../demo/client.mjs");
+  const name = project("e2e-checks-reuse");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "checks reuse", files: { "a.txt": "a\n" }, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { checks: { command: "test ! -f fail.txt" } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const t = await ada.createTask("Add b", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "b.txt": "b\n" }, "b");
+  const first = await ada.req("POST", `/tasks/${t.id}/checks`);
+  assert.equal(first.ok, true, first.output);
+  assert.doesNotMatch(first.output, /already passed/);
+  const again = await ada.req("POST", `/tasks/${t.id}/checks`);
+  assert.equal(again.ok, true);
+  assert.equal(again.ms, 0);
+  assert.match(again.output, /already passed/);
+  // Different files: they run.
+  await ada.write(ws, { "fail.txt": "x\n" }, "fail");
+  const failing = await ada.req("POST", `/tasks/${t.id}/checks`);
+  assert.equal(failing.ok, false);
+  // A failure is never reused.
+  const failingAgain = await ada.req("POST", `/tasks/${t.id}/checks`);
+  assert.equal(failingAgain.ok, false);
+  assert.doesNotMatch(failingAgain.output, /already passed/);
+  // Back to the files that passed: the merge queue reuses that pass and lands it.
+  await ada.write(ws, { "fail.txt": null }, "unfail");
+  const ch = await ada.submit(t.id, t.title, "b", {});
+  await admin.review(ch.id, "approve", "ok");
+  for (let i = 0; i < 60 && (await admin.change(ch.id)).status !== "merged"; i++) await sleep(500);
+  const done = await admin.change(ch.id);
+  assert.equal(done.status, "merged", JSON.stringify(done.checks ?? done.status));
+  assert.match(done.checks.output, /already passed/);
+});
+
 test("the check runner fetches the code itself, and the branch it fetched is gone afterwards", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery, sleep } = await import("../demo/client.mjs");
   const name = project("e2e-checks-fetch");
@@ -1865,6 +1900,8 @@ test("the check runner fetches the code itself, and the branch it fetched is gon
   const own = await ada.req("POST", `/tasks/${t.id}/checks`);
   assert.equal(own.ok, true, own.output);
   assert.match(own.output, /fetched by the runner/);
+  // Different files from the run above, so the merge queue runs them rather than reusing that pass.
+  await ada.write(ws, { "c.txt": "c\n" }, "c");
   const ch = await ada.submit(t.id, t.title, "b", {});
   await admin.review(ch.id, "approve", "ok");
   for (let i = 0; i < 60 && (await admin.change(ch.id)).status !== "merged"; i++) await sleep(500);

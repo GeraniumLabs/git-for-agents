@@ -3077,7 +3077,7 @@ function describe(e) {
     case "checks.budget": return ["conflict", esc(d.advice ?? `The checks are out of minutes; the merge queue waits until ${new Date(d.until).toLocaleString()}`)];
     case "plan.usage": return ["stale", esc(d.advice)];
     case "checks.started": return ["", `Running the checks on main with ${d.changes.map((x) => `#${x}`).join(", ")}: <span class="mono">${esc(d.command)}</span>`];
-    case "checks.passed": return ["merged", `Checks passed with #${e.change_id} (${Math.round(d.ms / 100) / 10}s)`];
+    case "checks.passed": return ["merged", d.reused ? `Checks passed with #${e.change_id}: the same files had already passed, so they weren't run again` : `Checks passed with #${e.change_id} (${Math.round(d.ms / 100) / 10}s)`];
     case "checks.failed": return ["conflict", d.blame === "project" ? `The checks couldn't run on #${e.change_id}: ${esc(d.hint)}` : `#${e.change_id} fails the checks on main${d.alongside ? ` after ${esc(d.alongside.join(", "))}` : ""} (exit ${d.exitCode})${d.hint ? `: ${esc(d.hint)}` : ""}. Sent back to ${to}.`];
     case "checks.misconfigured": return ["conflict", `The check command <span class="mono">${esc(d.command)}</span> can't run: ${esc(d.hint)}`];
     case "checks.ran": return ["", `${who} ran the checks on task #${e.task_id}: ${d.ok ? "pass" : "fail"}`];
