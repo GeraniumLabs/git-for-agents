@@ -993,8 +993,19 @@ function intentHtml(it, shown = [], canComment = false) {
     return p ? `<a class="mono" data-tocode="${esc(p)}" title="Jump to this file's code">${esc(p)} ↗</a>` : `<span class="mono">${esc(f)}</span>`;
   };
   const person = it.person.map((p) => `<li class="int-p ${p.kind}"><span class="k">${PERSON_LABEL[p.kind] ?? p.kind}</span>${p.byName ? ` <b>${esc(p.byName)}</b>` : ""} ${p.question ? `<span class="meta">${esc(p.question)} →</span> ` : ""}${esc(p.text)} ${pin(p)} <span class="meta">${when(p.at)}</span></li>`).join("");
-  const agent = it.agent.map((a) => `<li class="int-a ${a.kind}" id="${actId(a)}"><span class="k">${ACT_LABEL[a.kind] ?? a.kind}</span> <span class="what">${a.kind === "edit" ? a.files.map(codeLink).join(", ") : esc(a.what)}</span>
-      ${a.why ? `<div class="int-why">“${esc(a.why)}”</div>` : ""}<div>${pin(a)} <span class="meta">${esc(a.agentName ?? "")} ${when(a.at)}</span></div>${a.trace ? stepThreadsHtml(a, canComment) : ""}</li>`).join("");
+  const act = (a, n) => `<li class="int-a ${a.kind}${a.bookkeeping ? " book" : ""}" id="${actId(a)}"${n ? ` value="${n}"` : ""}><span class="k">${ACT_LABEL[a.kind] ?? a.kind}</span> <span class="what">${a.kind === "edit" ? a.files.map(codeLink).join(", ") : esc(a.what)}</span>
+      ${a.why ? `<div class="int-why">“${esc(a.why)}”</div>` : ""}<div>${pin(a)} <span class="meta">${esc(a.agentName ?? "")} ${when(a.at)}</span></div>${a.trace ? stepThreadsHtml(a, canComment) : ""}</li>`;
+  // Mergery's bookkeeping (claimed, said it would touch, wrote, submitted) folds into one line between the steps
+  // that matter, so the edits, commands and decisions read first. A step someone commented on stays open.
+  const runs = [];
+  for (const a of it.agent) {
+    const last = runs.at(-1);
+    if (a.bookkeeping && Array.isArray(last)) last.push(a); else runs.push(a.bookkeeping ? [a] : a);
+  }
+  // The folded lines aren't numbered, so the steps that matter count 1, 2, 3.
+  let n = 0;
+  const agent = runs.map((r) => !Array.isArray(r) ? act(r, ++n)
+    : `<li class="int-book"><details${r.some((a) => a.trace && ((review?.c?.threads ?? []).some((t) => t.trace_id === a.trace && t.trace_seq === a.seq) || (review?.pending ?? []).some((p) => p.step?.trace === a.trace && p.step?.seq === a.seq))) ? " open" : ""}><summary><span class="k">Mergery</span> <span class="meta">${r.map((a) => esc(a.what.split(":")[0])).join(" · ")}</span></summary><ul class="int-list">${r.map((a) => act(a)).join("")}</ul></details></li>`).join("");
   return `<div class="intent">
     <h3>What was asked</h3>
     ${it.task ? `<p class="meta">Task #${it.task.id} “${esc(it.task.title)}”${it.task.byName ? `, filed by ${esc(it.task.byName)}${it.task.byPerson ? "" : it.task.from ? ` (an agent, for ${esc(it.task.from)})` : " (an agent)"}` : ""}${it.task.description ? `: ${esc(it.task.description)}` : ""}</p>` : ""}
@@ -3410,7 +3421,7 @@ function focusBlame(id) {
   if (review.intent && review.mode === "intent") {
     const act = actsForFile(path).at(-1);
     const el = act && document.getElementById(actId(act));
-    if (el) { el.scrollIntoView({ block: "center" }); flash(el); }
+    if (el) { el.closest("details")?.setAttribute("open", ""); el.scrollIntoView({ block: "center" }); flash(el); }
     blameFocus = null;
   } else if (!review.c.traceCount) {
     // No trace: the file's diff is the closest thing to a reason.
@@ -3481,7 +3492,7 @@ function drawReview() {
     <div class="rv-top">
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
       <h1>${esc(c.title)} <span class="meta">#${c.id}</span> <span class="pill ${c.status}">${c.status.replace("_", " ")}</span></h1>
-      <div class="meta">${who(c.agent_id)}${c.human ? ` <span title="The person ${esc(name(c.agent_id))} works for">(for ${esc(c.human.login)})</span>` : ""} wants to land this for <a href="#task/${c.task.id}">task #${c.task.id} “${esc(c.task.title)}”</a> · updated ${ago(c.updated_at)} ago · <span class="add">+${added}</span> <span class="del">−${removed}</span> in ${plural(c.brief.files.length, ["file", "files"])}</div>
+      <div class="meta">${who(c.agent_id)}${c.human ? ` <span title="The person ${esc(name(c.agent_id))} works for">(for ${esc(c.human.login)})</span>` : ""} ${c.status === "merged" ? "landed this" : "wants to land this"} for <a href="#task/${c.task.id}">task #${c.task.id} “${esc(c.task.title)}”</a> · updated ${ago(c.updated_at)} ago · <span class="add">+${added}</span> <span class="del">−${removed}</span> in ${plural(c.brief.files.length, ["file", "files"])}</div>
       ${changeShapeHtml(c.brief.files)}
       ${c.summary ? descriptionHtml(c.summary, { open: review.descOpen }) : ""}
       ${c.evals?.length ? `<div class="evals">${c.evals.map((e) => `<span class="pill ${e.passed === false ? "checks_failed" : e.passed ? "merged" : ""}" title="${esc(`${e.kind === "command" ? "Run by Mergery" : e.byName ? `Scored by ${e.byName}` : "Waiting for an agent to score it"}${e.notes ? `: ${e.notes.slice(-300)}` : ""}${e.rubric ? `\nRubric: ${e.rubric}` : ""}`)}">${esc(e.eval)} ${e.score != null ? e.score.toFixed(2) : e.status === "failed" ? "didn't run" : "…"}${e.previous != null && e.score != null && e.previous !== e.score ? ` <small>${e.score > e.previous ? "↑" : "↓"} from ${e.previous.toFixed(2)}</small>` : ""}${e.blocking ? " ·" : ""}</span>`).join(" ")}</div>` : ""}
@@ -3701,6 +3712,7 @@ function wireReview(canReview) {
   for (const a of root.querySelectorAll("[data-toact]")) a.onclick = () => setMode("intent", () => {
     const el = document.getElementById(a.dataset.toact);
     if (!el) return;
+    el.closest("details")?.setAttribute("open", "");
     el.scrollIntoView({ block: "center" });
     el.classList.add("flash");
     setTimeout(() => el.classList.remove("flash"), 1600);

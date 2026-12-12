@@ -1018,3 +1018,11 @@ main > .projects-home { grid-column: 1 / -1; width: 100%; max-width: 960px; marg
 .projects-home table.ib-projects { margin-top: 12px; font-size: var(--fs-14); }
 .projects-home .ph-needs { margin-top: 24px; }
 .projects-home .ph-new { margin-top: 18px; }
+/* Intent: Mergery's bookkeeping folds into one line; its own lines read as sentences, not code. */
+.int-a.loom .what { font-family: inherit; font-size: inherit; }
+.int-book > details > summary { cursor: pointer; }
+.int-book > details > summary .meta { font-size: var(--fs-12_5); }
+.int-book > details[open] > summary { margin-bottom: 2px; }
+.int-book .int-list { padding-left: 18px; }
+.int-list > li.int-book { list-style: none; }
+.int-book > details > summary { list-style-position: inside; margin-left: -14px; }

@@ -674,6 +674,8 @@ export interface IntentAct {
   files: string[];
   /** The prompt this act answers (its seq), so a reviewer can see what it was asked. */
   ask?: number;
+  /** A Mergery call that only keeps the books (claimed, wrote, submitted): folded away under the decisions. */
+  bookkeeping?: boolean;
 }
 
 export interface Intent {
@@ -685,6 +687,48 @@ const EDIT_TOOLS = /^(Edit|MultiEdit|Write|NotebookEdit|apply_patch|patch|str_re
 const SHELL_TOOLS = /^(Bash|shell|local_shell|exec_command|run_terminal_cmd|terminal)$/i;
 /** Commands whose effects outlive the session: what a reviewer needs to see the agent chose. */
 const WEIGHTY = /\bgit\s+(push|commit|merge|rebase|reset|revert|tag|cherry-pick)\b|\bwrangler\s+(deploy|delete|secret|r2|d1)\b|\bnpm\s+publish\b|\brm\s+-[a-z]*r[a-z]*f?\b|\bcurl\b[^\n]*-X\s*(POST|PUT|PATCH|DELETE)\b|\bgh\s+(pr|release|repo)\b|\bkubectl\s+(apply|delete)\b|\bterraform\s+(apply|destroy)\b|\bdocker\s+push\b|\bpsql\b|\bDROP\s+TABLE\b/i;
+/** Mergery calls that record the work rather than decide anything. */
+const LOOM_BOOKKEEPING = new Set(["claim_task", "release_task", "create_task", "declare_intent", "release_intent", "write_files", "submit_change", "update_change", "run_checks"]);
+
+/**
+ * A Mergery call as a plain line ("Claimed task #3", "Said it would touch 3 files: …") rather than its JSON. The
+ * preview can be cut short, so fields are picked out of the text, not parsed.
+ */
+export function loomLine(call: string, preview: string): string {
+  const str = (k: string) => { const m = new RegExp(`"${k}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(preview); return m ? oneLine(m[1].replace(/\\"/g, '"').replace(/\\n/g, " "), 160) : ""; };
+  const num = (k: string) => { const m = new RegExp(`"${k}"\\s*:\\s*(\\d+)`).exec(preview); return m ? Number(m[1]) : null; };
+  const list = (k: string) => { const m = new RegExp(`"${k}"\\s*:\\s*\\[([^\\]]*)`).exec(preview); return m ? [...m[1].matchAll(/"((?:[^"\\\\]|\\\\.)*)"/g)].map((x) => x[1]) : []; };
+  const quote = (t: string) => (t ? ` “${t}”` : "");
+  const task = num("taskId"), change = num("changeId");
+  const files = (k: string) => { const f = list(k); return f.length ? `${f.length} file${f.length === 1 ? "" : "s"}: ${f.slice(0, 4).join(", ")}${f.length > 4 ? ", …" : ""}` : ""; };
+  switch (call) {
+    case "claim_task": return task ? `Claimed task #${task}` : "Claimed a task";
+    case "release_task": return task ? `Let go of task #${task}` : "Let go of its task";
+    case "create_task": return `Filed a task${quote(str("title"))}`;
+    case "declare_intent": { const f = files("paths"); return f ? `Said it would touch ${f}` : "Declared what it would touch"; }
+    case "release_intent": return "Released what it said it would touch";
+    case "write_files": { const f = files("files"); return f ? `Wrote ${f}` : "Wrote files to its workspace"; }
+    case "submit_change": return `Submitted the change${quote(str("title"))}`;
+    case "update_change": return change ? `Updated change #${change}` : "Updated its change";
+    case "run_checks": return "Ran the project's checks";
+    case "review_change": { const v = str("verdict"); return `Reviewed ${change ? `change #${change}` : "a change"}${v ? `: ${v.replace(/_/g, " ")}` : ""}`; }
+    case "vote": return `Voted${change ? ` for change #${change}` : ""}${str("reason") ? `: ${str("reason")}` : ""}`;
+    case "ask_human": return `Asked a person:${quote(str("question")) || " a question"}`;
+    case "propose": return `Proposed${quote(str("summary") || str("proposal") || str("text"))}`;
+    case "answer_proposal": return `Answered a proposal${str("answer") ? `: ${str("answer")}` : ""}`;
+    case "open_dispute": return `Opened a dispute${quote(str("title") || str("question"))}`;
+    case "state_position": return `Stated its position${quote(str("position") || str("text"))}`;
+    case "publish_contract": return `Published a contract${quote(str("title") || str("name"))}`;
+    default: return `${call} ${oneLine(preview, 160)}`;
+  }
+}
+
+/** An act recorded before Mergery's calls read as lines (the sample's recording): "claim_task {…}" made plain. */
+export function plainLoomAct<T extends { kind: string; what: string; bookkeeping?: boolean }>(a: T): T {
+  const m = a.kind === "loom" ? /^([a-z_]+) (\{[\s\S]*)$/.exec(a.what) : null;
+  return m ? { ...a, what: loomLine(m[1], m[2]), ...(LOOM_BOOKKEEPING.has(m[1]) ? { bookkeeping: true } : {}) } : a;
+}
+
 const LOOM_ACTS = new Set(["declare_intent", "release_intent", "submit_change", "update_change", "write_files", "review_change", "vote", "ask_human", "propose", "answer_proposal", "open_dispute", "state_position", "run_checks", "claim_task", "release_task", "create_task", "publish_contract"]);
 const REFUSED = /permission (for this [a-z ]+ )?(was )?denied|not permitted|refused|forbidden|\b403\b/i;
 
@@ -739,7 +783,10 @@ export function intentOf(steps: Step[], scope: { paths: string[]; taskId?: numbe
     };
     if (s.kind === "tool_call") {
       const tool = s.tool ?? "tool";
-      if (s.loomCall && LOOM_ACTS.has(s.loomCall)) add("loom", `${s.loomCall} ${oneLine(s.preview, 160)}`, s.files);
+      if (s.loomCall && LOOM_ACTS.has(s.loomCall)) {
+        add("loom", loomLine(s.loomCall, s.preview), s.files);
+        if (LOOM_BOOKKEEPING.has(s.loomCall)) acts[acts.length - 1].bookkeeping = true;
+      }
       else if (EDIT_TOOLS.test(tool) && touches(s)) {
         const fresh = s.files.filter((f) => !editedOnce.has(f));
         if (!fresh.length) continue; // later edits to the same file add nothing a reviewer needs here

@@ -10,6 +10,7 @@
  * "gone", and nobody has to keep it running. See docs/sample.md.
  */
 import data from "./sample-data.json";
+import { plainLoomAct } from "./traces";
 
 export const SAMPLE_PROJECT = "ratekeeper";
 
@@ -135,6 +136,8 @@ export function handleSample(req: Request, rest: string): Response {
   // An agent's page asks for its activity in ranges the recording may not have opened; the whole of it will do.
   if (!hit && rest === "activity") hit = lookup(rest, new URLSearchParams(url.searchParams.get("agent") ? { agent: url.searchParams.get("agent")! } : {}));
   if (!hit) return Response.json({ error: "That isn't part of the sample project." }, { status: 404, headers });
+  // Recorded before Mergery's own calls read as plain lines in the Intent view.
+  if (/^changes\/\d+\/intent$/.test(rest) && Array.isArray((hit.body as any)?.agent)) hit = { ...hit, body: { ...(hit.body as any), agent: (hit.body as any).agent.map(plainLoomAct) } };
   if (hit.body !== undefined) return Response.json(retime(hit.body, now, anchors), { status: hit.status, headers });
   return new Response(retime(hit.text ?? "", now, anchors), { status: hit.status, headers: { ...headers, "content-type": hit.type || "text/plain; charset=utf-8" } });
 }

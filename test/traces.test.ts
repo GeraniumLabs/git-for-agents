@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, otlpSpanId, parseTrace, promptOf, redact, toOtlp, traceLimits } from "../src/traces.ts";
+import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, otlpSpanId, parseTrace, promptOf, redact, toOtlp, traceLimits } from "../src/traces.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -317,4 +317,14 @@ test("Mergery's step lines: any harness can write them, and thoughts can be drop
 
 test("a summary written as prose stays plain text", () => {
   assert.equal(detectSource("## What I did\n- built the daemon\n- ran 145 tests\nses_e234aea74ffeC9SWwzuLeHBVPR"), "text");
+});
+
+test("intent: Mergery's own calls read as plain lines, even when the preview was cut short", () => {
+  assert.equal(loomLine("claim_task", '{"taskId":3}'), "Claimed task #3");
+  assert.equal(loomLine("declare_intent", '{"taskId":3,"paths":["src/a.ts","src/b.ts"],"description":"x"}'), "Said it would touch 2 files: src/a.ts, src/b.ts");
+  assert.equal(loomLine("write_files", '{"workspace":"w","files":["a","b","c","d","e"],"message":"m"}'), "Wrote 5 files: a, b, c, d, …");
+  assert.equal(loomLine("submit_change", '{"taskId":3,"title":"Add a \\"sliding\\" limiter","summary":"Adds…'), "Submitted the change “Add a \"sliding\" limiter”");
+  assert.equal(loomLine("ask_human", '{"taskId":3,"question":"Must it be exact? Sliding log or…'), "Asked a person: “Must it be exact? Sliding log or…”");
+  assert.equal(loomLine("review_change", '{"changeId":4,"verdict":"request_changes"}'), "Reviewed change #4: request changes");
+  assert.equal(loomLine("run_checks", "{}"), "Ran the project's checks");
 });
