@@ -513,8 +513,8 @@ function renderFirstRun() {
     track("first_run_click", { step: k });
     if (k === "hide") { store.set(`mergery-first-run-hidden:${project}`, "1"); el.hidden = true; }
     else if (k === "agent" || k === "traces") showSkill();
-    else if (k === "task") showTasks();
-    else if (k === "settings") showSettings();
+    else if (k === "task") goDialog("tasks");
+    else if (k === "settings") goDialog("settings");
     else if (k === "checks") {
       try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); state.project.checks = r.checks; } catch { return; }
       toast("Checks on: the merge queue runs them before main moves");
@@ -2338,6 +2338,9 @@ const SETTINGS_GROUPS = [
 ];
 let settingsTab = null, settingsQuery = "";
 async function showSettings(tab) {
+  // Settings is a page of its own: from anywhere else, go to its link, whose route draws it.
+  // A refresh after a save that finishes once you've gone elsewhere draws nothing.
+  if (!/^#settings(\/|$)/.test(location.hash)) { if (tab !== undefined) location.hash = `settings${tab ? `/${tab}` : ""}`; return; }
   if (tab !== undefined) { settingsTab = tab; settingsQuery = ""; }
   if (!isHuman()) return showSignIn("Settings hold this project's people and keys, so only its members can see them.");
   let s, people, si;
@@ -2349,7 +2352,9 @@ async function showSettings(tab) {
   const moveTo = (account?.orgs ?? []).filter((o) => o.role === "owner" && o.slug !== org);
   const vis = state?.project?.visibility ?? "public";
   const when = (t) => new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-  $("#detail-body").innerHTML = `
+  const host = openPage("settings");
+  if (!host) return;
+  host.innerHTML = `
     <h2 data-sec="visibility">Visibility</h2>
     <p class="meta">${vis === "private" ? "<b>Private.</b> Only members, owners and the project's agents can see it; to everyone else it doesn't exist." : "<b>Public.</b> Anyone can see the work. Only members can act on it."}</p>
     ${isOwner() ? `<div class="row"><button class="ghost" id="vis-toggle">Make it ${vis === "private" ? "public" : "private"}</button></div>` : ""}
@@ -2473,7 +2478,7 @@ async function showSettings(tab) {
     try { sessionStorage.setItem("loom-toast", `Deleted ${project}`); } catch {}
     location.href = "/";
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-key-save]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-key-save]")) b.onclick = async () => {
     const input = $(`[data-key-input="${b.dataset.keySave}"]`);
     if (!input.value.trim()) return;
     try { await act("PUT", `/settings/keys/${b.dataset.keySave}`, { value: input.value.trim() }); } catch { return; }
@@ -2483,7 +2488,7 @@ async function showSettings(tab) {
   $("#si-go").onclick = async () => {
     const name = $("#si-name").value.trim();
     if (!name) return toast("Name the agent that will hold the key");
-    const scopes = [...$("#detail-body").querySelectorAll("[data-si-scope]")].filter((c) => c.checked).map((c) => c.dataset.siScope);
+    const scopes = [...host.querySelectorAll("[data-si-scope]")].filter((c) => c.checked).map((c) => c.dataset.siScope);
     let k;
     try { k = await act("POST", "/standins", { name, scopes, webhook: $("#si-hook").value.trim() || null }); } catch { return; }
     const install = `mkdir -p .claude/skills/mergery-${project}-standin && curl -fsS -H \"Authorization: Bearer $MERGERY_STANDIN_KEY\" "${k.skill}" > .claude/skills/mergery-${project}-standin/SKILL.md`;
@@ -2502,18 +2507,18 @@ async function showSettings(tab) {
     $("#hook-out").innerHTML = `<p class="meta">Added. Signing secret, shown once: deliveries carry <span class="mono">x-loom-signature: sha256=&lt;HMAC of the body&gt;</span>. ${esc(h.howTo.replace(/^Shown once\. Check deliveries with it: x-loom-signature is sha256=<hex HMAC-SHA256 of the body>\. ?/, ""))}</p><pre class="diff copy">${esc(h.secret)}</pre><div class="row"><button class="ghost mini" data-copy="${esc(h.secret)}">Copy secret</button></div>`;
     wireCopy($("#hook-out"));
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-hook-test]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-hook-test]")) b.onclick = async () => {
     try { const r = await act("POST", `/hooks/${b.dataset.hookTest}/test`); toast(r.status && r.status < 300 ? `Webhook answered ${r.status}` : `Webhook failed: ${r.error || r.status}`); } catch {}
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-hook-delete]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-hook-delete]")) b.onclick = async () => {
     if (!await ask({ title: "Delete this webhook?", body: "Mergery stops posting to it.", ok: "Delete", danger: true })) return;
     try { await act("DELETE", `/hooks/${b.dataset.hookDelete}`); } catch { return; }
     showSettings();
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-si-test]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-si-test]")) b.onclick = async () => {
     try { const r = await act("POST", `/standins/${b.dataset.siTest}/test`); toast(r.status && r.status < 300 ? `Webhook answered ${r.status}` : `Webhook failed: ${r.error || r.status}`); } catch {}
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-si-revoke]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-si-revoke]")) b.onclick = async () => {
     if (!await ask({ title: "Revoke this stand-in key?", body: "Your agent can no longer act for you or read what needs you here.", ok: "Revoke", danger: true })) return;
     try { await act("DELETE", `/standins/${b.dataset.siRevoke}`); } catch { return; }
     showSettings();
@@ -2632,7 +2637,7 @@ async function showSettings(tab) {
       toast("Trace settings saved");
     };
   }
-  wireBilling($("#detail-body"));
+  wireBilling(host);
   if ($("#mail-on")) $("#mail-on").onclick = async () => {
     try { await act("POST", "/me/email", { email: $("#mail-on").dataset.to }); } catch { return; }
     toast("Email on");
@@ -2679,18 +2684,18 @@ async function showSettings(tab) {
     }
     showSettings();
   };
-  wireCopy($("#detail-body"));
-  for (const b of $("#detail-body").querySelectorAll("[data-email-revoke]")) b.onclick = async () => {
+  wireCopy(host);
+  for (const b of host.querySelectorAll("[data-email-revoke]")) b.onclick = async () => {
     try { await site("DELETE", `/projects/${project}/invites/${b.dataset.emailRevoke}`); } catch { return; }
     toast("Invite withdrawn");
     showSettings();
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-member-remove]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-member-remove]")) b.onclick = async () => {
     if (!await ask({ title: "Remove this person?", body: "They lose access to the project. You can invite them again later.", ok: "Remove", danger: true })) return;
     try { await act("DELETE", `/members/${b.dataset.memberRemove}`); } catch { return; }
     showSettings();
   };
-  for (const b of $("#detail-body").querySelectorAll("[data-key-remove]")) b.onclick = async () => {
+  for (const b of host.querySelectorAll("[data-key-remove]")) b.onclick = async () => {
     if (!await ask({ title: "Remove this key?", body: "The deputy falls back to the server's key, or to Clef.", ok: "Remove key", danger: true })) return;
     try { await act("DELETE", `/settings/keys/${b.dataset.keyRemove}`); } catch { return; }
     toast("Key removed");
@@ -2698,7 +2703,7 @@ async function showSettings(tab) {
   };
   // Wrap each <h2 data-sec> and what follows it in a section, then lay the
   // sections out as one page per group, with a nav that says each group's state.
-  const body = $("#detail-body"), secs = {};
+  const body = host, secs = {};
   let cur = null;
   for (const el of [...body.childNodes]) {
     if (el.nodeType === 1 && el.matches("h2[data-sec]")) { cur = document.createElement("section"); cur.className = "set-sec"; cur.dataset.sec = el.dataset.sec; secs[el.dataset.sec] = cur; }
@@ -2722,7 +2727,6 @@ async function showSettings(tab) {
   const shell = document.createElement("div");
   shell.className = "settings";
   shell.innerHTML = `<nav class="set-nav" aria-label="Settings sections">
-      <h3>Settings <small>${esc(project)}</small></h3>
       <input id="settings-search" type="search" placeholder="Search settings" autocomplete="off" value="${esc(settingsQuery)}">
       ${groups.map(([id, label]) => `<button type="button" class="set-tab" data-settings-tab="${id}"><span>${esc(label)}</span><small>${esc(status[id] ?? "")}</small></button>`).join("")}
     </nav>
@@ -2751,39 +2755,48 @@ async function showSettings(tab) {
     main.querySelector(".set-title").textContent = q ? `Matching “${settingsQuery.trim()}”` : groups.find(([id]) => id === tab)?.[1] ?? "";
     main.querySelector(".set-none").hidden = !q || any;
   };
-  for (const a of body.querySelectorAll("[data-settings-tab]")) a.addEventListener("click", (e) => { e.preventDefault(); settingsTab = a.dataset.settingsTab; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; dialogLink(`settings/${settingsTab}`); });
-  shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); $("#detail").scrollTop = 0; dialogLink("settings"); };
+  for (const a of body.querySelectorAll("[data-settings-tab]")) a.addEventListener("click", (e) => { e.preventDefault(); settingsTab = a.dataset.settingsTab; settingsQuery = ""; $("#settings-search").value = ""; show(); window.scrollTo(0, 0); dialogLink(`settings/${settingsTab}`); });
+  shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); window.scrollTo(0, 0); dialogLink("settings"); };
   $("#settings-search").oninput = (e) => { settingsQuery = e.target.value; show(); };
   show();
-  if (!$("#detail").open) $("#detail").showModal();
 }
 $("#settings-open").onclick = () => goDialog("settings");
 
 // Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
 // one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
-let dialogRoute = null;
 const DIALOG_ROUTE = /^#(settings|tasks)(?:\/([a-z-]+))?$/;
+// Settings and the task list need to know who's signed in; until then their route draws only the page's frame.
+let pagesReady = false;
 function routeDialogs() {
+  pagesReady = true;
   const r = DIALOG_ROUTE.exec(location.hash);
-  if (r) {
-    dialogRoute = r[1];
-    if (r[1] === "settings") showSettings(r[2] ?? null); else showTasks(r[2] ?? "");
-  } else if (dialogRoute) {
-    // Back (or any other link) leaves the dialog's link: close it.
-    dialogRoute = null;
-    if ($("#detail").open) $("#detail").close();
-  }
+  if (!r) return;
+  if (r[1] === "settings") showSettings(r[2] ?? null); else showTasks(r[2] ?? "");
 }
 /** Open Settings or the task list through its link, so the address bar and history follow. */
 function goDialog(h) { if (location.hash === `#${h}`) routeDialogs(); else location.hash = h; }
 /** The link of the section or stage now showing, without a new history entry. */
-function dialogLink(h) { if (dialogRoute) history.replaceState(null, "", `${location.pathname}${location.search}#${h}`); }
-window.addEventListener("hashchange", routeDialogs);
-// Opening something else in the dialog (an agent, a task's form) leaves Settings' or the task list's link behind.
-$("#detail").addEventListener("close", () => {
-  if (dialogRoute && DIALOG_ROUTE.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`);
-  dialogRoute = null;
-});
+function dialogLink(h) { if (DIALOG_ROUTE.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}#${h}`); }
+window.addEventListener("hashchange", () => { if (pagesReady && DIALOG_ROUTE.test(location.hash)) routeDialogs(); });
+
+/**
+ * Settings and the task list are full pages, like a change or the code (#settings/<group>, #tasks/<stage>), so a
+ * dialog opened from them (an agent, a task's form) sits on top instead of replacing them. The frame: a way back,
+ * the title, and the body each one draws into. Null when its link isn't the address any more.
+ */
+function openPage(kind) {
+  if (!new RegExp(`^#${kind}(\\/|$)`).test(location.hash)) return null;
+  const page = $("#review");
+  if (page.dataset.page !== kind || !$("#page-body")) {
+    page.dataset.page = kind;
+    // Opened from a dialog (Connect an agent's "Settings" link): the page replaces it.
+    if ($("#detail").open) $("#detail").close();
+    page.innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Dashboard</a><h1>${kind === "settings" ? "Settings" : "Tasks"}</h1></div><div id="page-body" class="page-body ${kind}-page"></div>`;
+  }
+  page.hidden = false;
+  document.body.classList.add("reviewing");
+  return $("#page-body");
+}
 
 // ── my work: people claim tasks, push with git, and submit like agents ───
 /** How to clone and push a claimed task's workspace. */
@@ -3234,6 +3247,16 @@ function route() {
     setTitle(ana[1] ? `Incident · ${ana[1] === "bisect" ? "bisect" : "change"} #${ana[2]}` : ana[3] === "report" ? "Factory report" : "Scorecards");
     ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return;
   }
+  const pg = DIALOG_ROUTE.exec(location.hash);
+  if (pg) {
+    setTitle(pg[1] === "settings" ? "Settings" : "Tasks");
+    review = null; code = null;
+    window.scrollTo(0, 0);
+    // The frame now; what's in it once sign-in has been checked (routeDialogs, also on every link change).
+    if (openPage(pg[1]) && !pagesReady) $("#page-body").innerHTML = loadingHtml(pg[1] === "settings" ? "Loading settings…" : "Loading tasks…");
+    return;
+  }
+  delete $("#review").dataset.page;
   const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
   const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
   // A first guess from the link; the change, task or contest page puts its title in once it has loaded.
@@ -3737,12 +3760,16 @@ const difficultyPill = (d) => DIFFICULTY_TIP[d] ? `<span class="pill lvl lvl-${e
 const taskPrefs = { sort: store.get("loom-tasks-sort") === "priority" ? "priority" : "newest", priority: store.get("loom-tasks-priority") ?? "", difficulty: store.get("loom-tasks-difficulty") ?? "" };
 
 async function showTasks(stage = "", q = "") {
+  // The task list is a page of its own: from anywhere else, go to its link, whose route draws it.
+  if (!/^#tasks(\/|$)/.test(location.hash)) { location.hash = `tasks${stage ? `/${stage}` : ""}`; return; }
   const { sort, priority, difficulty } = taskPrefs;
   const rows = await api(`/tasks?limit=200${stage ? `&stage=${stage}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}${priority ? `&priority=${priority}` : ""}${difficulty ? `&difficulty=${difficulty}` : ""}${sort === "priority" ? "&sort=priority" : ""}`);
   if (rows.error) return toast(rows.error);
   for (const t of rows) if (t.assignee && t.assigneeName) names[t.assignee] = t.assigneeName;
   const label = (TASK_STAGES.find(([k]) => k === stage) ?? TASK_STAGES[0])[1];
-  $("#detail-body").innerHTML = `<h3>${rows.length === 200 ? "Latest 200" : rows.length} ${stage ? label.toLowerCase() + " " : ""}task${rows.length === 1 ? "" : "s"}${q ? ` matching “${esc(q)}”` : ""}</h3>
+  const host = openPage("tasks");
+  if (!host) return;
+  host.innerHTML = `<h3>${rows.length === 200 ? "Latest 200" : rows.length} ${stage ? label.toLowerCase() + " " : ""}task${rows.length === 1 ? "" : "s"}${q ? ` matching “${esc(q)}”` : ""}</h3>
     <div class="row tasks-tools"><span class="seg" role="tablist">${TASK_STAGES.map(([k, l]) => `<button data-stage="${k}" class="${k === stage ? "on" : ""}" role="tab">${l}</button>`).join("")}</span>
       <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">
       <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
@@ -3758,15 +3785,14 @@ async function showTasks(stage = "", q = "") {
       <td>${t.change ? `<a data-change="${t.change.id}">#${t.change.id}</a> ${taskStatus(t.change.status)}` : `<span class="meta">none yet</span>`}</td></tr>`).join("")
       || `<tr><td colspan="5" class="empty">No tasks here.</td></tr>`}</tbody></table>
     ${rows.length === 200 ? `<p class="meta">Showing the newest 200. Filter or search to find older ones.</p>` : ""}`;
-  wire($("#detail-body"));
-  for (const b of $("#detail-body").querySelectorAll("[data-stage]")) b.onclick = () => { showTasks(b.dataset.stage, $("#tasks-q").value.trim()); dialogLink(`tasks${b.dataset.stage ? `/${b.dataset.stage}` : ""}`); };
+  wire(host);
+  for (const b of host.querySelectorAll("[data-stage]")) b.onclick = () => { showTasks(b.dataset.stage, $("#tasks-q").value.trim()); dialogLink(`tasks${b.dataset.stage ? `/${b.dataset.stage}` : ""}`); };
   $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-difficulty").onchange = () => { taskPrefs.difficulty = $("#tasks-difficulty").value; store.set("loom-tasks-difficulty", taskPrefs.difficulty || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-sort").onchange = () => { taskPrefs.sort = $("#tasks-sort").value; store.set("loom-tasks-sort", taskPrefs.sort === "priority" ? "priority" : null); showTasks(stage, $("#tasks-q").value.trim()); };
   if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
   let t;
   $("#tasks-q").oninput = () => { clearTimeout(t); t = setTimeout(async () => { const v = $("#tasks-q").value.trim(); await showTasks(stage, v); const i = $("#tasks-q"); i.focus(); i.setSelectionRange(v.length, v.length); }, 250); };
-  if (!$("#detail").open) $("#detail").showModal();
 }
 
 async function loadTask(id) {
