@@ -1011,3 +1011,10 @@ table.ib-projects td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--li
 @media (max-width: 700px) { .settings-page .set-nav .set-tab.on { background: transparent; } }
 /* In the phone layout the body is a flex column, where auto margins would shrink a narrow page to its content. */
 .rv-page { width: 100%; box-sizing: border-box; }
+/* The projects home: signed in with several projects and none picked. */
+main > .projects-home { grid-column: 1 / -1; width: 100%; max-width: 960px; margin: 8px auto 0; box-sizing: border-box; }
+@media (max-width: 760px) { main > .projects-home { order: 5; padding: 12px; } }
+.projects-home h1 { font-size: var(--fs-22); margin: 0 0 4px; }
+.projects-home table.ib-projects { margin-top: 12px; font-size: var(--fs-14); }
+.projects-home .ph-needs { margin-top: 24px; }
+.projects-home .ph-new { margin-top: 18px; }
