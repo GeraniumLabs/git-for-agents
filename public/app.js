@@ -3364,13 +3364,15 @@ async function loadReview(id, mode) {
   setTitle(`#${id} ${c.title}`);
   const prev = review?.id === id ? review : null;
   review = { id, c, rv, pending: prev?.pending ?? [], view: store.get("loom-diff-view") ?? "unified", since: prev?.since ?? null, inter: null, file: prev?.file ?? 0,
-    intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code", descOpen: prev?.descOpen ?? false, moreOpen: prev?.moreOpen ?? new Set() };
+    intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code", modeChosen: !!mode || !!prev?.modeChosen, descOpen: prev?.descOpen ?? false, moreOpen: prev?.moreOpen ?? new Set() };
+  intentFirst();
   // Intent comes from the session traces, which only the project's people read unless an owner published them:
   // fetched alongside (the overview saying whether they're published may not have arrived yet), drawn when it arrives.
   if (c.traceCount && (canReadTraces() || !state)) traceFetch(`/changes/${id}/intent`).then((it) => {
     if (review?.id !== id) return;
     review.intent = it;
-    const y = window.scrollY; drawReview(); window.scrollTo(0, y);
+    const first = intentFirst();
+    const y = window.scrollY; drawReview(); window.scrollTo(0, first ? 0 : y);
     focusBlame(id);
   }).catch(() => {});
   const lastMine = c.reviewedHeads.filter((r) => r.reviewer === me?.id).at(-1)?.head;
@@ -3383,6 +3385,21 @@ async function loadReview(id, mode) {
   if (load !== reviewLoads) return;
   drawReview();
   focusBlame(id);
+}
+
+/**
+ * A change whose every file is accounted for in a trace opens on Intent: what was asked and what the agent chose,
+ * with Code one click (or "i") away. Not when a link asked for Code, the person already picked a view, or they've
+ * started a comment on the code. True when it switched.
+ */
+function intentFirst() {
+  const it = review?.intent;
+  if (!it || review.modeChosen || review.mode === "intent") return false;
+  if (it.unexplained?.length || !it.agent?.length) return false;
+  if (review.pending.length || [...$("#review").querySelectorAll("textarea")].some((x) => x.value.trim())) return false;
+  review.mode = "intent";
+  track("intent_first");
+  return true;
 }
 
 /** From the code page's blame: the change that last touched a line, opened at the step that edited the file. */
@@ -3414,7 +3431,7 @@ const flash = (el) => { el.classList.remove("flash"); void el.offsetWidth; el.cl
 /** From a review's list of line comments to the comment in the diff, in code mode. */
 function jumpToThread(id) {
   const find = () => document.querySelector(`#review .rv-diff [data-thread="${id}"]`);
-  if (!find() && review?.mode !== "code") { review.mode = "code"; drawReview(); }
+  if (!find() && review?.mode !== "code") { review.mode = "code"; review.modeChosen = true; drawReview(); }
   const el = find();
   if (!el) { toast("That comment is on a line this version no longer shows"); return; }
   if (el.tagName === "DETAILS") el.open = true;
@@ -3679,7 +3696,7 @@ function wireReview(canReview) {
   const tb = root.querySelector("[data-traces]");
   if (tb) tb.onclick = () => showTraces($("#traces-box"), c.id);
   // Code ⇄ intent: the toggle, a file's reasons to the act in the intent view, and an act back to its file's code.
-  const setMode = (mode, then) => { review.mode = mode; drawReview(); then?.(); };
+  const setMode = (mode, then) => { review.mode = mode; review.modeChosen = true; drawReview(); then?.(); };
   for (const b of root.querySelectorAll("[data-mode]")) b.onclick = () => setMode(b.dataset.mode, () => window.scrollTo(0, root.querySelector(".rv-diff").offsetTop - 60));
   for (const a of root.querySelectorAll("[data-toact]")) a.onclick = () => setMode("intent", () => {
     const el = document.getElementById(a.dataset.toact);
