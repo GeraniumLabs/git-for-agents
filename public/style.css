@@ -1026,3 +1026,6 @@ main > .projects-home { grid-column: 1 / -1; width: 100%; max-width: 960px; marg
 .int-book .int-list { padding-left: 18px; }
 .int-list > li.int-book { list-style: none; }
 .int-book > details > summary { list-style-position: inside; margin-left: -14px; }
+/* Sessions: every trace in the project. */
+.sessions-tools { flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
+.sessions-tools select { max-width: 240px; }

@@ -917,18 +917,17 @@ async function traceFetch(path) {
   return body;
 }
 
-/** The traces on a change, each with its steps a click away. People only, unless an owner lets agents read them. */
-async function showTraces(box, changeId) {
-  if (box.dataset.open) { box.innerHTML = ""; delete box.dataset.open; return; }
-  box.dataset.open = "1";
-  box.innerHTML = `<p class="meta">Loading…</p>`;
-  let r;
-  try { r = await traceFetch(`/traces?change=${changeId}`); } catch (e) { box.innerHTML = `<p class="meta">${esc(e.message)}</p>`; return; }
-  box.innerHTML = r.traces.length ? `<ul class="traces">${r.traces.map((t) => `<li data-trace="${t.id}">
-      <div><b>${who(t.agent)}</b> · ${esc(t.source)}${t.models.length ? ` · ${t.models.map(esc).join(", ")}` : ""}
+/** One session per line: who, what model, how big, and, on the Sessions page, what it went into. Steps a click away. */
+function traceItemsHtml(list, linked = false) {
+  return `<ul class="traces">${list.map((t) => `<li data-trace="${t.id}">
+      <div><b>${who(t.agent)}</b>${t.person ? ` <span class="meta">for ${esc(t.person)}</span>` : ""} · ${esc(t.source)}${t.models.length ? ` · ${t.models.map(esc).join(", ")}` : ""}
         <span class="meta">· ${plural(t.steps, ["step", "steps"])}, ${t.loomCalls} Mergery call${t.loomCalls === 1 ? "" : "s"} · ${tokens(t.tokensIn)} in / ${tokens(t.tokensOut)} out${t.costUsd != null ? ` · $${t.costUsd.toFixed(2)}` : ""}${t.startedAt ? ` · ${ago(t.startedAt)} ago` : ""}${t.redactions ? ` · ${t.redactions} secret${t.redactions === 1 ? "" : "s"} removed` : ""}${t.version > 1 ? ` · version ${t.version}` : ""}${t.sha256 ? ` · <span title="SHA-256 of the stored log: ${esc(t.sha256)}">sha256 ${esc(t.sha256.slice(0, 12))}</span>` : ""}</span></div>
+      ${linked ? `<div class="meta">${[...new Set([t.change, ...(t.changes ?? [])].filter(Boolean))].map((c) => `<a data-change="${c}">change #${c}</a>`).join(", ") || `<span class="pill stale" title="No change links to this session: an abandoned attempt, research, or work that stopped">no change</span>`}${t.task ? ` · <a data-task="${t.task}">task #${t.task}${t.taskTitle ? ` “${esc(t.taskTitle)}”` : ""}</a>` : ""}</div>` : ""}
       <div class="row"><button class="ghost mini" data-steps="${t.id}">Steps</button><button class="ghost mini" data-raw="${t.id}">Full log</button></div>
-      <ol class="steps" id="steps-${t.id}"></ol></li>`).join("")}</ul>` : `<p class="meta">No traces yet.</p>`;
+      <ol class="steps" id="steps-${t.id}"></ol></li>`).join("")}</ul>`;
+}
+
+function wireTraceItems(box) {
   wire(box);
   box.querySelectorAll("[data-steps]").forEach((b) => (b.onclick = async () => {
     const ol = box.querySelector(`#steps-${b.dataset.steps}`);
@@ -946,6 +945,59 @@ async function showTraces(box, changeId) {
     const url = URL.createObjectURL(new Blob([await r.text()], { type: "text/plain" }));
     window.open(url, "_blank", "noopener");
   }));
+}
+
+/** The traces on a change, each with its steps a click away. People only, unless an owner lets agents read them. */
+async function showTraces(box, changeId) {
+  if (box.dataset.open) { box.innerHTML = ""; delete box.dataset.open; return; }
+  box.dataset.open = "1";
+  box.innerHTML = `<p class="meta">Loading…</p>`;
+  let r;
+  try { r = await traceFetch(`/traces?change=${changeId}`); } catch (e) { box.innerHTML = `<p class="meta">${esc(e.message)}</p>`; return; }
+  box.innerHTML = r.traces.length ? traceItemsHtml(r.traces) : `<p class="meta">No traces yet.</p>`;
+  wireTraceItems(box);
+}
+
+/**
+ * Every session in the project, not only the ones a change links to: an abandoned attempt, a research session or one
+ * that hit a refusal is often where a bad decision was made. Filter by agent, model, person, or "no change".
+ */
+const sessionFilters = { agent: "", model: "", person: "", unlinked: false };
+let sessionList = [];
+async function showSessions(more = false) {
+  if (!project) return;
+  const host = openPage("sessions");
+  if (!host) return;
+  if (!canReadTraces()) { host.innerHTML = `<p class="empty">Session traces are for this project's people${user ? "" : ": sign in to see them"}.</p>`; return; }
+  const f = sessionFilters;
+  const q = new URLSearchParams({ limit: "50" });
+  for (const k of ["agent", "model", "person"]) if (f[k]) q.set(k, f[k]);
+  if (f.unlinked) q.set("unlinked", "1");
+  if (more && sessionList.length) q.set("before", String(sessionList.at(-1).id));
+  if (!more) host.innerHTML = loadingHtml("Loading sessions…");
+  let r;
+  try { r = await traceFetch(`/traces?${q}`); } catch (e) { host.innerHTML = `<p class="empty">${esc(e.message)}</p>`; return; }
+  if (!/^#sessions/.test(location.hash)) return;
+  sessionList = more ? sessionList.concat(r.traces) : r.traces;
+  const fc = r.facets ?? { agents: [], models: [], people: [], unlinked: 0 };
+  const opts = (list, cur, any) => `<option value="">${any}</option>${list.map((o) => `<option value="${esc(o.value)}" ${o.value === cur ? "selected" : ""}>${esc(o.label ?? o.value)} (${o.count})</option>`).join("")}`;
+  host.innerHTML = `<h3>${plural(r.total ?? sessionList.length, ["session", "sessions"])}${fc.unlinked ? ` <small class="meta">${fc.unlinked} with no change</small>` : ""}</h3>
+    <p class="meta">Every agent session uploaded to this project, newest first: the ones behind a change, and the ones that never made one, where an abandoned attempt or a refusal shows what was tried.</p>
+    <div class="row sessions-tools">
+      <select id="ss-agent" aria-label="Agent">${opts(fc.agents, f.agent, "Any agent")}</select>
+      <select id="ss-model" aria-label="Model">${opts(fc.models, f.model, "Any model")}</select>
+      <select id="ss-person" aria-label="Person">${opts(fc.people, f.person, "Anyone's agents")}</select>
+      <label class="check"><input type="checkbox" id="ss-unlinked" ${f.unlinked ? "checked" : ""}> Not linked to a change</label>
+    </div>
+    ${sessionList.length ? traceItemsHtml(sessionList, true) : `<p class="empty">${r.total ? "No session matches these filters." : "No sessions yet. Agents upload them when a session ends, once traces are on (Connect an agent › session traces)."}</p>`}
+    ${r.more ? `<div class="row"><button class="ghost" id="ss-more">Older sessions</button></div>` : ""}`;
+  wireTraceItems(host);
+  const set = (k, v) => { sessionFilters[k] = v; track("sessions_filter", { by: k }); showSessions(); };
+  $("#ss-agent").onchange = (e) => set("agent", e.target.value);
+  $("#ss-model").onchange = (e) => set("model", e.target.value);
+  $("#ss-person").onchange = (e) => set("person", e.target.value);
+  $("#ss-unlinked").onchange = (e) => set("unlinked", e.target.checked);
+  if ($("#ss-more")) $("#ss-more").onclick = () => showSessions(true);
 }
 
 const ACT_LABEL = { edit: "Edited", loom: "Mergery", command: "Ran", refused: "Refused", failed: "Failed" };
@@ -2146,7 +2198,7 @@ function drawInbox() {
  * to sign in to nothing. The Inbox, account and org links still open.
  */
 function noProjectChrome() {
-  for (const id of ["#tasks-open", "#code-open", "#settings-open", "#work-open"]) $(id).hidden = true;
+  for (const id of ["#tasks-open", "#sessions-open", "#code-open", "#settings-open", "#work-open"]) $(id).hidden = true;
   if (location.hash && !/^#(inbox|account|org\/[a-z0-9-]+)$/.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`);
 }
 
@@ -2847,14 +2899,14 @@ $("#settings-open").onclick = () => goDialog("settings");
 
 // Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
 // one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
-const DIALOG_ROUTE = /^#(settings|tasks)(?:\/([a-z-]+))?$/;
+const DIALOG_ROUTE = /^#(settings|tasks|sessions)(?:\/([a-z-]+))?$/;
 // Settings and the task list need to know who's signed in; until then their route draws only the page's frame.
 let pagesReady = false;
 function routeDialogs() {
   pagesReady = true;
   const r = DIALOG_ROUTE.exec(location.hash);
   if (!r) return;
-  if (r[1] === "settings") showSettings(r[2] ?? null); else showTasks(r[2] ?? "");
+  if (r[1] === "settings") showSettings(r[2] ?? null); else if (r[1] === "sessions") showSessions(); else showTasks(r[2] ?? "");
 }
 /** Open Settings or the task list through its link, so the address bar and history follow. */
 function goDialog(h) { if (location.hash === `#${h}`) routeDialogs(); else location.hash = h; }
@@ -2867,6 +2919,7 @@ window.addEventListener("hashchange", () => { if (pagesReady && DIALOG_ROUTE.tes
  * dialog opened from them (an agent, a task's form) sits on top instead of replacing them. The frame: a way back,
  * the title, and the body each one draws into. Null when its link isn't the address any more.
  */
+const PAGE_TITLE = { settings: "Settings", tasks: "Tasks", sessions: "Sessions" };
 function openPage(kind) {
   if (!new RegExp(`^#${kind}(\\/|$)`).test(location.hash)) return null;
   const page = $("#review");
@@ -2874,7 +2927,7 @@ function openPage(kind) {
     page.dataset.page = kind;
     // Opened from a dialog (Connect an agent's "Settings" link): the page replaces it.
     if ($("#detail").open) $("#detail").close();
-    page.innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Dashboard</a><h1>${kind === "settings" ? "Settings" : "Tasks"}</h1></div><div id="page-body" class="page-body ${kind}-page"></div>`;
+    page.innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Dashboard</a><h1>${PAGE_TITLE[kind] ?? kind}</h1></div><div id="page-body" class="page-body ${kind}-page"></div>`;
   }
   page.hidden = false;
   document.body.classList.add("reviewing");
@@ -3332,11 +3385,11 @@ function route() {
   }
   const pg = project ? DIALOG_ROUTE.exec(location.hash) : null;
   if (pg) {
-    setTitle(pg[1] === "settings" ? "Settings" : "Tasks");
+    setTitle(PAGE_TITLE[pg[1]]);
     review = null; code = null;
     window.scrollTo(0, 0);
     // The frame now; what's in it once sign-in has been checked (routeDialogs, also on every link change).
-    if (openPage(pg[1]) && !pagesReady) $("#page-body").innerHTML = loadingHtml(pg[1] === "settings" ? "Loading settings…" : "Loading tasks…");
+    if (openPage(pg[1]) && !pagesReady) $("#page-body").innerHTML = loadingHtml(`Loading ${PAGE_TITLE[pg[1]].toLowerCase()}…`);
     return;
   }
   delete $("#review").dataset.page;
@@ -4283,6 +4336,7 @@ $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").foc
 // A link in an answer opens that change or task: close the dialog so it shows.
 $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) $("#ask").close(); });
 $("#tasks-open").onclick = () => goDialog("tasks");
+$("#sessions-open").onclick = () => goDialog("sessions");
 
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };

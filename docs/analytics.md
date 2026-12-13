@@ -32,6 +32,7 @@ In GA4, mark `login`, `create_project`, `traces_on`, `begin_checkout` and `check
 | `thread_reply` | A person replies in a thread on the dashboard | `where` |
 | `directive_send` | A person sends a directive | `to_one` (one agent or all) |
 | `decision_record` | A person records a decision | none |
+| `sessions_filter` | The Sessions page is filtered | `by` (`agent`, `model`, `person`, `unlinked`) |
 | `intent_first` | A change opens on Intent because every file is accounted for in a trace | none |
 | `review_submit` | A person sends a review | `verdict` (`approve`, `request_changes`, `comment`), `line_comments` |
 | `change_revert` | A person reverts a landed change | `from` (`review`, `incident`) |

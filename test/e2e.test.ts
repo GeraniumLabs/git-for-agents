@@ -66,6 +66,42 @@ test("a project that asks every agent for its session trace asks agents with the
   assert.ok(((await ada.me()).todo as string[]).some((t) => t.includes("attach_trace") && t.includes(`change ${asked.id}`)), "whoami asks for it too");
 });
 
+test("the Sessions list: every trace, with the ones no change links to, filtered by agent and model", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-sessions");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "sessions", files: SEED, requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bex = admin.as((await admin.addAgent("bex", "builder")).key);
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trimmed\n" }, "trim");
+  const ch = await ada.submit(t.id, t.title, "Trim", { plan: ["trim"] });
+  const log = (sid: string, model: string, ask: string) => [
+    JSON.stringify({ type: "user", sessionId: sid, timestamp: new Date().toISOString(), message: { role: "user", content: ask } }),
+    JSON.stringify({ type: "assistant", sessionId: sid, timestamp: new Date().toISOString(), message: { role: "assistant", model, content: [{ type: "text", text: "On it." }] } }),
+  ].join("\n");
+  await ada.req("POST", "/traces", { text: log("s-ada", "model-a", "Trim titles"), change: ch.id });
+  await bex.req("POST", "/traces", { text: log("s-bex", "model-b", "Look into a sliding log, then stop") });
+
+  const all = await admin.req("GET", "/traces");
+  assert.equal(all.total, 2);
+  assert.equal(all.facets.unlinked, 1);
+  assert.deepEqual(all.facets.agents.map((a: any) => a.label).sort(), ["ada", "bex"]);
+  assert.deepEqual(all.facets.models.map((m: any) => m.value).sort(), ["model-a", "model-b"]);
+  const loose = await admin.req("GET", "/traces?unlinked=1");
+  assert.deepEqual(loose.traces.map((x: any) => x.agentName), ["bex"]);
+  assert.deepEqual((await admin.req("GET", "/traces?model=model-a")).traces.map((x: any) => x.agentName), ["ada"]);
+  assert.deepEqual((await admin.req("GET", "/traces?agent=bex&unlinked=1")).traces.length, 1);
+  const page = await admin.req("GET", "/traces?limit=1");
+  assert.equal(page.traces.length, 1);
+  assert.equal(page.more, true);
+  const next = await admin.req("GET", `/traces?limit=1&before=${page.traces[0].id}`);
+  assert.equal(next.traces.length, 1);
+  assert.notEqual(next.traces[0].id, page.traces[0].id);
+});
+
 test("an owner can publish a public project's traces, so anyone reads them signed out", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");

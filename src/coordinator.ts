@@ -8005,10 +8005,49 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let rows;
     if (change) rows = this.sql.exec(`SELECT * FROM traces WHERE ${live} AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id DESC LIMIT ?`, Number(change), Number(change), limit);
     else if (task) rows = this.sql.exec(`SELECT * FROM traces WHERE ${live} AND task_id = ? ORDER BY id DESC LIMIT ?`, Number(task), limit);
-    else if (agent) rows = this.sql.exec(`SELECT * FROM traces WHERE ${live} AND agent_id = ? ORDER BY id DESC LIMIT ?`, this.profile(agent).agent.id, limit);
-    else rows = this.sql.exec(`SELECT * FROM traces WHERE ${live} ORDER BY id DESC LIMIT ?`, limit);
+    else if (agent && !q.has("model") && !q.has("person") && !q.has("unlinked") && !q.has("before")) rows = this.sql.exec(`SELECT * FROM traces WHERE ${live} AND agent_id = ? ORDER BY id DESC LIMIT ?`, this.profile(agent).agent.id, limit);
+    else return this.listSessions(q, live, limit);
     const used = this.storedTraceBytes();
     return { traces: rows.toArray().map((r) => this.traceView(r)), used, limits: this.traceLimits };
+  }
+
+  /**
+   * The project's sessions, for the Sessions page: every trace, also those no change links to (an abandoned attempt,
+   * a research session, one that hit a refusal), filtered by agent, model, the person the agent works for, and
+   * "not linked to a change". Pages with ?before=<id>. Facets list who and what there is to filter by.
+   */
+  private listSessions(q: URLSearchParams, live: string, limit: number) {
+    const where = [live], args: unknown[] = [];
+    const humans = this.humansMap();
+    if (q.get("agent")) { where.push("agent_id = ?"); args.push(this.profile(q.get("agent")!).agent.id); }
+    if (q.get("model")) { where.push("EXISTS (SELECT 1 FROM json_each(traces.models) WHERE value = ?)"); args.push(q.get("model")); }
+    if (q.get("person")) {
+      const ids = [...humans].filter(([, h]) => h.login === q.get("person")).map(([id]) => id);
+      if (!ids.length) where.push("0");
+      else { where.push(`agent_id IN (${ids.map(() => "?").join(",")})`); args.push(...ids); }
+    }
+    if (q.get("unlinked") === "1") where.push("change_id IS NULL AND (links IS NULL OR links = '[]')");
+    if (Number(q.get("before"))) { where.push("id < ?"); args.push(Number(q.get("before"))); }
+    const rows = this.sql.exec(`SELECT * FROM traces WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...args, limit + 1).toArray();
+    const more = rows.length > limit;
+    const traces = rows.slice(0, limit).map((r: any) => ({ ...this.traceView(r), person: humans.get(r.agent_id)?.login ?? null, taskTitle: r.task_id ? this.sql.exec("SELECT title FROM tasks WHERE id = ?", r.task_id).toArray()[0]?.title ?? null : null }));
+    // What there is to filter by, across every live session.
+    const all = this.sql.exec(`SELECT agent_id, models, change_id, links FROM traces WHERE ${LIVE_TRACE}`).toArray();
+    const agents = new Map<string, number>(), models = new Map<string, number>(), people = new Map<string, number>();
+    let unlinked = 0;
+    for (const r of all) {
+      agents.set(r.agent_id as string, (agents.get(r.agent_id as string) ?? 0) + 1);
+      for (const m of JSON.parse((r.models as string) ?? "[]") as string[]) models.set(m, (models.get(m) ?? 0) + 1);
+      const h = humans.get(r.agent_id as string)?.login;
+      if (h) people.set(h, (people.get(h) ?? 0) + 1);
+      if (r.change_id == null && (!r.links || r.links === "[]")) unlinked++;
+    }
+    const facet = (m: Map<string, number>, label?: (k: string) => string) => [...m].sort((a, b) => b[1] - a[1]).map(([k, n]) => ({ value: k, ...(label ? { label: label(k) } : {}), count: n }));
+    return {
+      traces, more, total: all.length,
+      facets: { agents: facet(agents, (id) => this.agentName(id) ?? id), models: facet(models), people: facet(people), unlinked },
+      used: this.storedTraceBytes(), limits: this.traceLimits,
+    };
   }
 
   private storedTraceBytes(): number {
