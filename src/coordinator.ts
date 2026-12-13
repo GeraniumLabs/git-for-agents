@@ -3570,7 +3570,51 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private get trustStatus() {
     const mirrored = (this.sql.exec("SELECT COUNT(*) AS n FROM trust_links").one().n as number) ?? 0;
     const lastMerge = this.meta("trust_last_merge");
-    return { available: this.trustAvailable, newSpace: this.env.TRUST_URL ? `${this.env.TRUST_URL.replace(/\/$/, "")}/new/` : null, on: this.trustOn, own: this.meta("trust_url"), space: this.meta("trust_space"), mirrored, lastMerge: lastMerge ? JSON.parse(lastMerge) : null, lastError: this.meta("trust_error") };
+    return { available: this.trustAvailable, newSpace: this.env.TRUST_URL ? `${this.env.TRUST_URL.replace(/\/$/, "")}/new/` : null, on: this.trustOn, own: this.meta("trust_url"), space: this.meta("trust_space"), mirrored, waiting: this.trustWaiting().length, lastMerge: lastMerge ? JSON.parse(lastMerge) : null, lastError: this.meta("trust_error") };
+  }
+  /** Live notes and decisions Trust hasn't been sent yet: written before it was on, or whose copy failed. */
+  private trustWaiting(): string[] {
+    return this.sql.exec(
+      `SELECT local FROM (
+         SELECT 'note:' || id AS local, created_at FROM notes WHERE retired_at IS NULL
+         UNION ALL SELECT 'decision:' || id, created_at FROM decisions WHERE retired_at IS NULL)
+       WHERE local NOT IN (SELECT local FROM trust_links) ORDER BY created_at`,
+    ).toArray().map((r) => r.local as string);
+  }
+  /** What Trust is sent for a note. */
+  private trustNote(n: { id: number; by: string; kind: string; text: string; paths: string[] }, role?: string) {
+    const r = role ?? (this.sql.exec("SELECT role FROM agents WHERE id = ?", n.by).toArray()[0]?.role as string | undefined);
+    return { title: titleFor(n.text), body: n.text, kind: n.kind, sources: sourcesFor(n.paths, this.meta("main_head")), derivation: (r === "human" ? "stated" : "observed") as "stated" | "observed" };
+  }
+  /** What Trust is sent for a decision. */
+  private trustDecision(d: { question: string | null; decision: string; paths: string[] }) {
+    const q = d.question?.trim();
+    return { title: titleFor(q || d.decision), body: q ? `${q}\n\n${d.decision}` : d.decision, kind: "decision", sources: sourcesFor(d.paths, this.meta("main_head")), derivation: "stated" as const };
+  }
+  /**
+   * Copy the notes and decisions Trust doesn't have yet, oldest first: the ones written before
+   * Trust was on, and any whose copy failed. Runs when Trust is turned on or a space connected.
+   * Sources are pinned to main as it is now, since that's what the note stands on today.
+   */
+  private static TRUST_BACKFILL_MAX = 500;
+  private trustBackfill(): number {
+    if (!this.trustOn) return 0;
+    const waiting = this.trustWaiting().slice(0, ProjectCoordinator.TRUST_BACKFILL_MAX);
+    for (const local of waiting) {
+      const [kind, raw] = local.split(":"), id = Number(raw);
+      if (kind === "note") {
+        const n = this.sql.exec("SELECT id, by, kind, text, paths FROM notes WHERE id = ?", id).toArray()[0];
+        if (!n) continue;
+        const note = { id, by: n.by as string, kind: n.kind as string, text: n.text as string, paths: JSON.parse((n.paths as string) || "[]") };
+        this.trust(`earlier note ${id}`, (t) => t.remember(local, note.by, this.trustNote(note)));
+      } else {
+        const d = this.sql.exec("SELECT question, decision, by, paths FROM decisions WHERE id = ?", id).toArray()[0];
+        if (!d) continue;
+        const dec = { question: d.question as string | null, decision: d.decision as string, paths: JSON.parse((d.paths as string) || "[]") };
+        this.trust(`earlier decision ${id}`, (t) => t.remember(local, (d.by as string) || "mergery", this.trustDecision(dec)));
+      }
+    }
+    return waiting.length;
   }
   /**
    * true / false turns the add-on on or off (writing to the project's own space if one is
@@ -3601,12 +3645,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.setMeta("trust_admin", JSON.stringify({ ct, iv, sealed_by: by }));
       this.setMeta("trust", "on");
       this.trustLink = null;
+      this.trustBackfill();
       return;
     }
     const on = !!v;
     if (on && !this.meta("trust_url") && !this.trustAvailable) throw new HttpError(400, "connect a Trust space first (its URL and admin key), or set TRUST_URL on the Worker");
     if (on && !sealer(this.env)) throw new HttpError(400, "set LOOM_SECRET_KEY on the Worker first, so Trust's admin token can be kept encrypted");
     this.setMeta("trust", on ? "on" : "off");
+    // Turning it on (or on again) copies what Trust is missing.
+    if (on) this.trustBackfill();
   }
   /** Drop the connected space: its key, and which notes were copied there. */
   private forgetTrustSpace() {
@@ -7244,11 +7291,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       kind, d.question, d.decision, actor.id, JSON.stringify(paths), d.task ?? null, d.change ?? null, d.thread ?? null, Date.now()).one();
     const id = row.id as number;
     this.emit("decision.recorded", { actor: actor.id, task: d.task ?? null, change: d.change ?? null, data: { decision: id, kind, question: d.question, text: d.decision, paths } });
-    const head = this.meta("main_head");
-    this.trust(`decision ${id}`, (t) => t.remember(`decision:${id}`, actor.id, {
-      title: titleFor(d.question?.trim() || d.decision), body: d.question?.trim() ? `${d.question.trim()}\n\n${d.decision}` : d.decision,
-      kind: "decision", sources: sourcesFor(paths, head), derivation: "stated",
-    }));
+    const sent = this.trustDecision({ question: d.question, decision: d.decision, paths });
+    this.trust(`decision ${id}`, (t) => t.remember(`decision:${id}`, actor.id, sent));
     return this.decisionRows("id = ?", id)[0];
   }
 
@@ -7391,10 +7435,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       actor.id, kind, text, JSON.stringify(paths), body.taskId ?? null, body.changeId ?? null, Date.now()).one();
     const id = row.id as number;
     if (!quiet) this.emit("note.added", { actor: actor.id, task: body.taskId ?? null, change: body.changeId ?? null, data: { note: id, kind, text, paths } });
-    const head = this.meta("main_head");
-    this.trust(`note ${id}`, (t) => t.remember(`note:${id}`, actor.id, {
-      title: titleFor(text), body: text, kind, sources: sourcesFor(paths, head), derivation: actor.role === "human" ? "stated" : "observed",
-    }));
+    const sent = this.trustNote({ id, by: actor.id, kind, text, paths }, actor.role);
+    this.trust(`note ${id}`, (t) => t.remember(`note:${id}`, actor.id, sent));
     return this.noteRows("id = ?", id)[0];
   }
 

@@ -2460,9 +2460,9 @@ async function showSettings(tab) {
       const tr = state?.project?.trust ?? {};
       const where = tr.own ? `your Trust space at <span class="mono">${esc(tr.own)}</span>` : "this server's Trust";
       return `<h2 data-sec="trust">Trust</h2>
-    <p class="meta">${tr.on ? `<b>Trust is on.</b> New notes and decisions are copied to ${where} with the files they cite, and each merge marks the memories on files it changed as stale. Mergery's own notes stay the record. ${tr.mirrored ?? 0} copied so far${tr.lastMerge ? `; the last merge (#${tr.lastMerge.change}) marked ${tr.lastMerge.stale} stale` : ""}.` : `<b>Trust is off.</b> <a href="https://github.com/GeraniumLabs/Trust" target="_blank" rel="noopener">Trust</a> keeps where each note came from and marks it stale when those files change. Turn it on to copy new notes and decisions there; earlier ones aren't copied.`}</p>
+    <p class="meta">${tr.on ? `<b>Trust is on.</b> Notes and decisions are copied to ${where} with the files they cite. A merge adds no memory there: it records the change and marks memories on the files it changed as stale. So Trust fills up only when agents leave notes (<span class="mono">remember</span>, or notes in <span class="mono">submit_change</span>) or decisions are made. Mergery's own notes stay the record. ${tr.mirrored ?? 0} copied so far${tr.waiting ? `, ${tr.waiting} not copied yet` : ""}${tr.lastMerge ? `; the last merge (#${tr.lastMerge.change}) marked ${tr.lastMerge.stale} stale` : ""}.` : `<b>Trust is off.</b> <a href="https://github.com/GeraniumLabs/Trust" target="_blank" rel="noopener">Trust</a> keeps where each note came from and marks it stale when those files change. Turn it on to copy notes and decisions there, earlier ones included.`}</p>
     ${tr.on && tr.lastError ? `<p class="meta"><b>Trust's last call failed:</b> ${esc(tr.lastError)}. Mergery carries on without it; this clears on the next call that works.</p>` : ""}
-    ${isOwner() ? `${tr.own || tr.available ? `<div class="row"><button class="ghost" id="trust-toggle">${tr.on ? "Turn Trust off" : tr.own ? "Turn Trust on" : "Use this server's Trust"}</button>${tr.own ? `<button class="ghost" id="trust-forget">Disconnect your space</button>` : ""}</div>` : ""}
+    ${isOwner() ? `${tr.own || tr.available ? `<div class="row"><button class="ghost" id="trust-toggle">${tr.on ? "Turn Trust off" : tr.own ? "Turn Trust on" : "Use this server's Trust"}</button>${tr.on && tr.waiting ? `<button class="ghost" id="trust-backfill">Copy the ${tr.waiting} not copied yet</button>` : ""}${tr.own ? `<button class="ghost" id="trust-forget">Disconnect your space</button>` : ""}</div>` : ""}
     <p class="meta">${tr.own ? "Connect a different space:" : (tr.newSpace ? `Or use a space of your own: <a href="${esc(tr.newSpace)}" target="_blank" rel="noopener">make one on Trust</a> (no account needed) and paste its URL and admin key here.` : "Or use a space of your own: make one on any Trust server's <span class=\"mono\">/new</span> page and paste its URL and admin key here.")}</p>
     <div class="row"><input id="trust-url" class="mono grow" placeholder="https://trust.example.dev/api/spaces/… or …/v1/spaces/…" autocomplete="off"><input id="trust-key" class="grow" type="password" placeholder="Admin key" autocomplete="off"><button class="ghost" id="trust-connect">Connect</button></div>` : ""}`;
     })() : ""}
@@ -2661,6 +2661,12 @@ async function showSettings(tab) {
   };
   if ($("#trust-toggle")) $("#trust-toggle").onclick = async () => {
     try { const r = await act("POST", "/settings", { trust: !state.project.trust.on }); state.project.trust = r.trust; } catch { return; }
+    showSettings();
+  };
+  if ($("#trust-backfill")) $("#trust-backfill").onclick = async () => {
+    // Turning Trust on again sends whatever it's missing.
+    try { const r = await act("POST", "/settings", { trust: true }); state.project.trust = r.trust; } catch { return; }
+    toast("Copying to Trust; the count updates as each one lands");
     showSettings();
   };
   if ($("#trust-connect")) $("#trust-connect").onclick = async () => {

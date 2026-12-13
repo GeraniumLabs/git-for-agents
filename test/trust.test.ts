@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { TrustLink, sourcesFor, titleFor, type TrustStore } from "../src/trust.ts";
+import { MERGE_PATHS_MAX, TrustLink, sourcesFor, titleFor, type TrustStore } from "../src/trust.ts";
 
 // A stand-in for Trust's HTTP API: just enough to check what the add-on sends.
 function fakeTrust() {
@@ -143,4 +143,30 @@ test("checking a space refuses a wrong key and adds the project scope when it's 
   assert.equal(seen.at(-1), "POST /api/spaces/s1/scopes");
   await checkSpace("https://t/v1", "s1", "good", "demo", f);
   assert.equal(seen.at(-1), "POST /v1/spaces/s1/scopes");
+});
+
+test("a slow Trust is named in the error, and a merge waits longer than a note", async () => {
+  const t = fakeTrust(), store = memoryStore();
+  // Answers after `delay` ms, or gives up when the caller aborts, like fetch does.
+  let delay = 0;
+  const slow = (async (url: string, init: any) => {
+    await new Promise<void>((ok, no) => {
+      const timer = setTimeout(ok, delay);
+      init.signal?.addEventListener("abort", () => { clearTimeout(timer); no(new DOMException("The operation was aborted", "AbortError")); });
+    });
+    return t.f(url, init);
+  }) as unknown as typeof fetch;
+  const link = new TrustLink({ url: "http://trust.test", canCreate: true, project: "demo", store, fetch: slow, timeoutMs: 30, mergeTimeoutMs: 200 });
+  await link.remember("note:1", "agent-a", { title: "a", body: "a", kind: "fact", sources: [], derivation: "observed" });
+  delay = 80;
+  await assert.rejects(link.remember("note:2", "agent-b", { title: "b", body: "b", kind: "fact", sources: [], derivation: "observed" }), /Trust didn't answer POST \/sessions within 0 s/);
+  const out = await link.merged("agent-a", "def456", "#3", ["src/a.ts"]);
+  assert.deepEqual(out.flagged, ["e9"], "80 ms is inside the merge's limit");
+});
+
+test("a merge reports at most MERGE_PATHS_MAX files", async () => {
+  const t = fakeTrust(), store = memoryStore();
+  const link = new TrustLink({ url: "http://trust.test", canCreate: true, project: "demo", store, fetch: t.f });
+  await link.merged("agent-a", "abc", "#9 Big", Array.from({ length: MERGE_PATHS_MAX + 5 }, (_, i) => `f${i}.ts`));
+  assert.equal(t.calls.filter((c) => c.path.endsWith("/source-changed")).length, MERGE_PATHS_MAX);
 });

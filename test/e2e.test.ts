@@ -2501,7 +2501,7 @@ test("changes that touch only no-review paths land once the checks pass; anythin
 
 // Needs a Trust server too (github.com/GeraniumLabs/Trust), and Mergery started with TRUST_URL
 // pointing at it. LOOM_E2E_TRUST=1 says that's set up.
-test("with the Trust add-on on, notes and decisions are mirrored, and a merge flags the memories on files it changed", { skip: !url || !process.env.LOOM_E2E_TRUST, timeout: 120_000 }, async () => {
+test("with the Trust add-on on, notes and decisions are mirrored (earlier ones too), and a merge flags the memories on files it changed", { skip: !url || !process.env.LOOM_E2E_TRUST, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");
   const name = project("e2e-trust");
@@ -2521,13 +2521,14 @@ test("with the Trust add-on on, notes and decisions are mirrored, and a merge fl
     for (let i = 0; i < 40; i++) { const s = await status(); if (ok(s)) return s; await new Promise((r) => setTimeout(r, 250)); }
     return status();
   };
-  let s = await until((x) => x.mirrored >= 2 || x.lastError);
+  let s = await until((x) => x.mirrored >= 3 || x.lastError);
   assert.equal(s.lastError, null);
-  assert.equal(s.mirrored, 2, "the note and the decision; the note from before is left alone");
+  assert.equal(s.mirrored, 3, "the note from before Trust was on, the note and the decision");
+  assert.equal(s.waiting, 0);
   assert.ok(s.space);
   const shown = (await admin.state()).project.trust;
   assert.equal(shown.on, true, "the dashboard's Settings page sees it");
-  assert.equal(shown.mirrored, 2);
+  assert.equal(shown.mirrored, 3);
   // Mergery's own notes are untouched by the add-on.
   assert.ok(((await admin.req("GET", "/notes")) as any[]).some((n) => n.id === note.id));
 
@@ -2538,7 +2539,7 @@ test("with the Trust add-on on, notes and decisions are mirrored, and a merge fl
   const ch = await ada.submit(t.id, t.title, "Trim", { plan: ["trim"] });
   s = await until((x) => x.lastMerge?.change === ch.id || x.lastError);
   assert.equal(s.lastError, null);
-  assert.equal(s.lastMerge.stale, 2, "both memories pinned to db.js went stale with the merge");
+  assert.equal(s.lastMerge.stale, 3, "every memory pinned to db.js went stale with the merge");
 
   await ada.req("POST", `/notes/${note.id}/retire`);
   s = await until((x) => x.lastError !== undefined);

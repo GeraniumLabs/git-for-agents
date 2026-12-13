@@ -28,7 +28,10 @@ The general Mergery skill covers the tools: `public/skills/mergery/SKILL.md`
    (`git remote add mergery <workspace url>`), and `git push mergery HEAD:main`.
 5. Run `npm run typecheck && npm test` locally; Mergery runs
    `npm ci && npm run typecheck && npm test` again on submit and in the merge queue.
-6. `submit_change` with a readable summary of what and why, then wait with
+6. `submit_change` with a readable summary of what and why, and put anything
+   the next agent on these files should know in the context's `notes` (or call
+   `remember` as you go). Notes are the project's memory, and with Trust on
+   they are what reaches Trust; a merge alone adds nothing there. Then wait with
    `wait_for_events`. Every change needs Jonathan's approval (every path is
    protected), so it waits under *Needs a person* until he looks.
 7. When it lands, Mergery mirrors main to GitHub and the deploy runs. Check the

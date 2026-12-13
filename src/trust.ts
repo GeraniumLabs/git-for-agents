@@ -24,8 +24,16 @@ export interface TrustOptions {
   project: string;
   store: TrustStore;
   fetch?: typeof fetch;
+  /** Per call. Notes and decisions are one small call each; a merge gets mergeTimeoutMs. */
   timeoutMs?: number;
+  /** Per call while recording a merge: a session, the change, then one call per changed file. */
+  mergeTimeoutMs?: number;
 }
+
+/** How long a merge's calls may take before Mergery gives up on them. Trust's first request after a quiet spell can be slow. */
+export const MERGE_TIMEOUT_MS = 20_000;
+/** How many changed files a merge reports to Trust; past this, the rest aren't flagged. */
+export const MERGE_PATHS_MAX = 200;
 
 export const TRUST_SCOPE = "project";
 const SUPERVISOR = "mergery";
@@ -38,9 +46,9 @@ export class TrustLink {
     this.f = o.fetch ?? fetch.bind(globalThis);
   }
 
-  private async call(token: string | null, method: string, path: string, body?: unknown): Promise<{ status: number; data: any }> {
+  private async call(token: string | null, method: string, path: string, body?: unknown, timeoutMs = this.o.timeoutMs ?? 5000): Promise<{ status: number; data: any }> {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), this.o.timeoutMs ?? 5000);
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
       const r = await this.f(`${apiRoot(this.o.url)}${path}`, {
         method,
@@ -50,6 +58,10 @@ export class TrustLink {
       });
       const data = await r.json().catch(() => ({}));
       return { status: r.status, data };
+    } catch (e: any) {
+      // "The operation was aborted" says nothing about where or how long; say both.
+      if (ctl.signal.aborted) throw new Error(`Trust didn't answer ${method} ${path.replace(/^\/spaces\/[^/]+/, "") || path} within ${Math.round(timeoutMs / 1000)} s`);
+      throw e;
     } finally {
       clearTimeout(timer);
     }
@@ -70,11 +82,11 @@ export class TrustLink {
   }
 
   /** A session token for this agent, started lazily and renewed before it expires. */
-  private async session(agent: string, fresh = false): Promise<{ token: string; id: string }> {
+  private async session(agent: string, fresh = false, timeoutMs?: number): Promise<{ token: string; id: string }> {
     const cached = this.sessions.get(agent);
     if (!fresh && cached && cached.expires > Date.now() + 60_000) return cached;
     const sp = await this.space();
-    const r = await this.call(sp.adminToken, "POST", `/spaces/${sp.id}/sessions`, { scope: TRUST_SCOPE, agent, supervisor: SUPERVISOR });
+    const r = await this.call(sp.adminToken, "POST", `/spaces/${sp.id}/sessions`, { scope: TRUST_SCOPE, agent, supervisor: SUPERVISOR }, timeoutMs);
     if (r.status !== 200 || !r.data?.token) throw new Error(`Trust didn't start a session for ${agent} (HTTP ${r.status}: ${r.data?.error ?? "no detail"})`);
     const s = { token: r.data.token as string, id: r.data.id as string, expires: Number(r.data.token_expires_at) || Date.now() + 3_600_000 };
     this.sessions.set(agent, s);
@@ -93,9 +105,9 @@ export class TrustLink {
     return r;
   }
 
-  private async asAdmin(method: string, path: string, body: Record<string, unknown>) {
+  private async asAdmin(method: string, path: string, body: Record<string, unknown>, timeoutMs?: number) {
     const sp = await this.space();
-    return this.call(sp.adminToken, method, `/spaces/${sp.id}${path}`, body);
+    return this.call(sp.adminToken, method, `/spaces/${sp.id}${path}`, body, timeoutMs);
   }
 
   /** Mirror a note or decision. `local` is Mergery's id for it ("note:12", "decision:4"); written once. */
@@ -118,11 +130,12 @@ export class TrustLink {
 
   /** A merge: record it against the author's session, then flag memories whose files it changed. */
   async merged(agent: string, commit: string, title: string, paths: string[]) {
-    const s = await this.session(agent);
-    await this.asAdmin("POST", "/changes", { session: s.id, ref: commit, title });
+    const ms = this.o.mergeTimeoutMs ?? MERGE_TIMEOUT_MS;
+    const s = await this.session(agent, false, ms);
+    await this.asAdmin("POST", "/changes", { session: s.id, ref: commit, title }, ms);
     const flagged: string[] = [];
-    for (const uri of paths) {
-      const r = await this.asAdmin("POST", "/source-changed", { scope: TRUST_SCOPE, uri, hash: commit });
+    for (const uri of paths.slice(0, MERGE_PATHS_MAX)) {
+      const r = await this.asAdmin("POST", "/source-changed", { scope: TRUST_SCOPE, uri, hash: commit }, ms);
       if (r.status === 200 && Array.isArray(r.data?.flagged)) flagged.push(...r.data.flagged);
     }
     return { flagged };
