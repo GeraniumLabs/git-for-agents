@@ -710,6 +710,17 @@ main > .empty form { max-width: 560px; margin: 10px auto; }
 
 .inbox .q:not(.open) { max-height: 2.9em; white-space: normal; }
 
+/* The project's sub-nav: one row of its parts under the header, the one you're in underlined. */
+.subnav { display: flex; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); overflow-x: auto; scrollbar-width: none; }
+.subnav[hidden] { display: none; }
+.subnav::-webkit-scrollbar { display: none; }
+.subnav a { flex: none; padding: 9px 10px 8px; color: var(--muted); text-decoration: none; font-size: var(--fs-13); border-bottom: 2px solid transparent; }
+.subnav a:hover { color: var(--ink); }
+.subnav a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+/* Opened from the sub-nav (#memory), the tabs land under the sticky header rather than behind it. */
+#more { scroll-margin-top: 84px; }
+.subnav a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
 /* Only shown where they're needed: the phone menu's extra items and the Steer button. */
 .menu-only, .menu-btn, .steer-toggle { display: none; }
 
@@ -748,6 +759,8 @@ main > .empty form { max-width: 560px; margin: 10px auto; }
   /* The dashboard: what needs a person, then Steer and the numbers, then the rest. */
   body { display: flex; flex-direction: column; }
   body > header { order: 0; }
+  body > .subnav { order: 0; padding: 0 6px; }
+  .subnav a { padding: 11px 9px 9px; }
   body > .tour { order: 1; }
   main.home, main.home > .col { display: contents; }
   main.home .col > * { order: 5; margin: 12px 12px 0; }

@@ -168,7 +168,41 @@ function renderMe() {
   else $("#signin").onclick = () => showSignIn();
   $("#controls").hidden = !isHuman();
   $("#work-open").hidden = !me;
+  markSubnav();
 }
+
+/**
+ * The project's sub-nav: Overview · Tasks · Code · Sessions · Memory · Insights · Settings, the same on the dashboard
+ * and every page of the project, with the part you're in marked. Insights (the factory report and scorecards) reads
+ * agents' session traces, so only the project's people see it.
+ */
+const SUBNAV = [
+  ["tasks", /^#tasks?(\/|$)/], ["code", /^#code(\/|$)/], ["sessions", /^#sessions$/], ["memory", /^#(memory|files)$/],
+  ["insights", /^#(report|scorecards)(\/|$)/], ["settings", /^#settings(\/|$)/],
+];
+function markSubnav() {
+  const nav = $("#subnav");
+  if (!nav) return;
+  if (!project) { nav.hidden = true; return; }
+  nav.hidden = false;
+  const h = location.hash;
+  const on = !h || h === "#" ? "overview" : SUBNAV.find(([, re]) => re.test(h))?.[0] ?? "";
+  for (const a of nav.querySelectorAll("a[data-sub]")) {
+    if (a.dataset.sub === on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  nav.querySelector('[data-sub="insights"]').hidden = !isHuman();
+  // On a phone the row scrolls sideways: keep the part you're in on screen.
+  const cur = nav.querySelector("[aria-current]");
+  if (cur && (cur.offsetLeft < nav.scrollLeft || cur.offsetLeft + cur.offsetWidth > nav.scrollLeft + nav.clientWidth)) nav.scrollLeft = cur.offsetLeft - 12;
+}
+window.addEventListener("hashchange", markSubnav);
+// A sub-nav link to where you already are does what it would from elsewhere: back to the top of that part.
+$("#subnav").addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-sub]");
+  if (!a) return;
+  track("subnav", { to: a.dataset.sub });
+  if (location.hash === a.getAttribute("href") || (a.dataset.sub === "overview" && !location.hash)) { e.preventDefault(); route(); if (!/^#(memory|files)$/.test(location.hash)) window.scrollTo(0, 0); }
+});
 
 const GITHUB_MARK = `<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>`;
 
@@ -472,7 +506,10 @@ function showTab(tab) {
   for (const d of document.querySelectorAll(".more-body")) d.hidden = d.dataset.tab !== tab;
   try { localStorage.setItem("loom-tab", tab); } catch {}
 }
-for (const b of document.querySelectorAll(".more-tabs [data-tab]")) b.onclick = () => showTab(b.dataset.tab);
+for (const b of document.querySelectorAll(".more-tabs [data-tab]")) b.onclick = () => {
+  showTab(b.dataset.tab);
+  if (/^#(memory|files)$/.test(location.hash)) { history.replaceState(null, "", `${location.pathname}${location.search}${b.dataset.tab === "work" ? "" : `#${b.dataset.tab}`}`); markSubnav(); }
+};
 try { const t = localStorage.getItem("loom-tab"); if (t && document.querySelector(`.more-body[data-tab="${t}"]`)) showTab(t); } catch {}
 
 // ── health: is the work moving? ─────────────────────────────────────────
@@ -1664,7 +1701,6 @@ function drawCodeTree() {
   const on = el.querySelector("a.on");
   if (on && (on.offsetTop < el.scrollTop || on.offsetTop > el.scrollTop + el.clientHeight)) el.scrollTop = on.offsetTop - el.clientHeight / 2;
 }
-$("#code-open").onclick = () => showCode();
 
 // ── connect an agent: the Mergery skill, ready to copy ──────────────────────
 /** Right after creating a project: the join code made with it, shown once. */
@@ -2193,12 +2229,13 @@ function drawInbox() {
 }
 
 /**
- * With no project on screen (the projects home, or no project yet), Tasks, Code and Settings have nothing to open:
- * hide them, and drop a project page's link (#settings after a sign-in, say) so it can't draw an empty frame or ask
+ * With no project on screen (the projects home, or no project yet), the project's sub-nav and My work have nothing
+ * to open: hide them, and drop a project page's link (#settings after a sign-in, say) so it can't draw an empty frame or ask
  * to sign in to nothing. The Inbox, account and org links still open.
  */
 function noProjectChrome() {
-  for (const id of ["#tasks-open", "#sessions-open", "#code-open", "#settings-open", "#work-open"]) $(id).hidden = true;
+  $("#subnav").hidden = true;
+  $("#work-open").hidden = true;
   if (location.hash && !/^#(inbox|account|org\/[a-z0-9-]+)$/.test(location.hash)) history.replaceState(null, "", `${location.pathname}${location.search}`);
 }
 
@@ -2895,7 +2932,6 @@ async function showSettings(tab) {
   $("#settings-search").oninput = (e) => { settingsQuery = e.target.value; show(); };
   show();
 }
-$("#settings-open").onclick = () => goDialog("settings");
 
 // Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
 // one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
@@ -3376,6 +3412,7 @@ function setTitle(view = "", own = false) {
 }
 
 function route() {
+  markSubnav();
   const page = /^#(?:account|org\/([a-z0-9-]+))$/.exec(location.hash);
   if (page) { setTitle(page[1] ? `Org ${page[1]}` : "Account", true); page[1] ? showOrg(page[1]) : showAccount(); return; }
   const ana = /^#(?:incident\/(bisect|change)\/(\d+)|(report|scorecards)(?:\/(\d+))?)$/.exec(location.hash);
@@ -3400,7 +3437,13 @@ function route() {
   document.body.classList.toggle("reviewing", !!(m || cm));
   $("#review").hidden = !(m || cm);
   if (!cm) code = null;
-  if (!m && !cm) { review = null; $("#review").innerHTML = ""; return; }
+  if (!m && !cm) {
+    review = null; $("#review").innerHTML = "";
+    // #memory, #files: the dashboard, scrolled to that tab of the reference section under it.
+    const tab = /^#(memory|files)$/.exec(location.hash);
+    if (tab && project) { setTitle(tab[1] === "memory" ? "Memory" : "Files"); showTab(tab[1]); requestAnimationFrame(() => $("#more").scrollIntoView({ block: "start" })); }
+    return;
+  }
   if (cm) {
     review = null;
     const target = cm[1] ? { change: Number(cm[1]) } : cm[2] ? { workspace: decodeURIComponent(cm[2]) } : {};
@@ -4335,8 +4378,6 @@ $("#ask-q").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isCo
 $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").focus(); };
 // A link in an answer opens that change or task: close the dialog so it shows.
 $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) $("#ask").close(); });
-$("#tasks-open").onclick = () => goDialog("tasks");
-$("#sessions-open").onclick = () => goDialog("sessions");
 
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };

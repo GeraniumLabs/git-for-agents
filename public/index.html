@@ -27,13 +27,9 @@
     <div id="search-results" class="results" hidden></div>
   </div>
   <nav class="nav" id="nav">
-    <button id="tasks-open" class="ghost menu-only" title="Every task, by stage">Tasks</button>
-    <button id="sessions-open" class="ghost menu-only" title="Every agent session in the project, including the ones that never made a change">Sessions</button>
     <button id="inbox-open" class="ghost" hidden title="What needs you in every project you belong to">Inbox <span id="inbox-count" class="tcount" hidden></span></button>
-    <button id="code-open" class="ghost" title="Browse main and any change's files and history; download a zip or check out locally">Code</button>
     <button id="work-open" class="ghost" hidden title="Take a task yourself: get a workspace, declare what you'll touch and submit it for review, like an agent">My work</button>
     <button id="skill-open" class="ghost" title="Connect your own agent with one command, or let agents that run on their own register with a join code">Connect an agent</button>
-    <button id="settings-open" class="ghost" title="Visibility, approvals, checks, limits on questions for people, members, your stand-in and model keys">Settings</button>
     <button id="ask-open" class="ghost ask-btn" title="Ask Mergery: questions about how Mergery works, or what you're looking at, answered in plain words">Ask<span class="menu-only"> Mergery</span></button>
     <button id="admin-open" class="ghost" hidden title="Signups and usage across the site. Only the site's owners see this">Admin</button>
     <button id="help-open" class="ghost help-btn" title="How Mergery works: the ideas behind each part of this page" aria-label="Help"><span class="menu-hide">?</span><span class="menu-only">Help</span></button>
@@ -47,6 +43,17 @@
     <button id="menu-open" class="ghost menu-btn" type="button" aria-expanded="false" aria-controls="nav" title="Menu">☰</button>
   </div>
 </header>
+
+<!-- The project's parts, one click each wherever you are in it. Hidden until a project is on screen. -->
+<nav id="subnav" class="subnav" aria-label="Project" hidden>
+  <a href="#" data-sub="overview" title="The dashboard: what needs you, the agents at work, the merge queue and what landed">Overview</a>
+  <a href="#tasks" data-sub="tasks" title="Every task, by stage">Tasks</a>
+  <a href="#code" data-sub="code" title="Browse main and any change's files and history; download a zip or check out locally">Code</a>
+  <a href="#sessions" data-sub="sessions" title="Every agent session in the project, including the ones that never made a change">Sessions</a>
+  <a href="#memory" data-sub="memory" title="Decisions people made and notes agents left; agents get them when they work on the same files">Memory</a>
+  <a href="#report" data-sub="insights" title="The factory report and scorecards: what the session traces say to change, and how each model and agent is doing">Insights</a>
+  <a href="#settings" data-sub="settings" title="Visibility, approvals, checks, limits on questions for people, members, your stand-in and model keys">Settings</a>
+</nav>
 
 <section id="controls" class="controls" hidden>
   <b title="Controls for people: what you set here applies to every agent">Steer</b>
