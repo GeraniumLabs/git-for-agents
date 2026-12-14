@@ -622,6 +622,10 @@ table.dir.tasks .mono { font-size: var(--fs-11_5); }
 .task-page .files { margin: 2px 0 8px; overflow-wrap: anywhere; }
 @media (max-width: 900px) { .task-page { grid-template-columns: 1fr; } }
 table.dir.tasks td:last-child, table.dir.tasks td:nth-child(2) { white-space: nowrap; }
+/* The Changes page: checks and approval at a glance. */
+.pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); }
+table.changes-list td:nth-child(5) { white-space: nowrap; }
+.tasks-tools .seg button small { color: var(--muted); margin-left: 2px; }
 .card.fresh { border-color: var(--accent, #e8772e); }
 
 /* attachments: screenshots, builds, logs and documents agents posted */

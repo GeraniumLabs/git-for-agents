@@ -1305,6 +1305,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "agents" && b && c !== "limits") return json(this.profile(b));
       if (a === "events") return json(await this.events(Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
       if (a === "tasks" && !b) return json(this.listTasks(url.searchParams));
+      if (a === "changes" && !b) return json(this.listChanges(url.searchParams, await this.viewer(req)));
       if (a === "tasks" && b && c === "context") return json(await this.handoff(Number(b)));
       if (a === "tasks" && b && !c) return json(this.taskView(Number(b)));
       if (a === "changes" && b && c === "reviewers") return json({ candidates: this.reviewerCandidates(Number(b), Number(url.searchParams.get("limit") ?? 5)), requested: this.reviewRequests(Number(b)) });
@@ -7912,6 +7913,67 @@ export class ProjectCoordinator extends DurableObject<Env> {
         change: change ?? null,
       };
     });
+  }
+
+  /**
+   * The project's changes, newest first, for the Changes page. show= one of: open (not landed or closed), review
+   * (waiting for reviews), me (waiting for the viewer: a person's approval the change needs, or a review asked of
+   * them), mine (the viewer's own, or by agents working for them), landed, reverted, all. Each row carries its checks
+   * and approval state. q matches the title or #id; before= pages back. counts gives every filter's size.
+   */
+  private listChanges(q: URLSearchParams, viewer: Agent | null) {
+    const SHOWS = ["open", "review", "me", "mine", "landed", "reverted", "all"] as const;
+    type Show = (typeof SHOWS)[number];
+    const show: Show = (SHOWS as readonly string[]).includes(q.get("show") ?? "") ? (q.get("show") as Show) : "open";
+    const limit = Math.max(1, Math.min(100, Number(q.get("limit") ?? 50) || 50));
+    const before = Number(q.get("before") ?? 0) || null;
+    const text = (q.get("q") ?? "").trim().toLowerCase();
+    const DONE = "('merged','closed','abandoned')";
+    const reverted = "c.id IN (SELECT t.reverts FROM tasks t JOIN changes r ON r.task_id = t.id WHERE t.reverts IS NOT NULL AND r.status NOT IN ('abandoned','closed'))";
+    const person = viewer?.role === "human" ? viewer.id : null;
+    // Changes waiting on the viewer: computed, since a person's approval depends on protected paths and settings.
+    const waitingOn = (): number[] => {
+      if (!viewer) return [];
+      const asked = new Set(this.sql.exec("SELECT change_id FROM review_requests WHERE reviewer = ? AND status IN ('open','accepted')", viewer.id).toArray().map((r) => r.change_id as number));
+      return this.sql.exec("SELECT id FROM changes WHERE status = 'review' ORDER BY id DESC LIMIT 300").toArray().map((r) => r.id as number)
+        .filter((id) => asked.has(id) || (person && this.approval(id).humanNeeded));
+    };
+    const mine = person ? "(c.agent_id = ? OR c.human = ?)" : "c.agent_id = ?";
+    const mineArgs: SqlStorageValue[] = viewer ? (person ? [viewer.id, viewer.id] : [viewer.id]) : [];
+    const cond = (k: Show): [string, SqlStorageValue[]] => {
+      switch (k) {
+        case "open": return [`c.status NOT IN ${DONE}`, []];
+        case "review": return ["c.status = 'review'", []];
+        case "landed": return ["c.status = 'merged'", []];
+        case "reverted": return [`c.status = 'merged' AND ${reverted}`, []];
+        case "mine": return viewer ? [mine, mineArgs] : ["0", []];
+        case "me": { const ids = waitingOn(); return [ids.length ? `c.id IN (${ids.join(",")})` : "0", []]; }
+        default: return ["1", []];
+      }
+    };
+    const count = (k: Show) => { const [w, a] = cond(k); return this.sql.exec(`SELECT COUNT(*) AS n FROM changes c WHERE ${w}`, ...a).one().n as number; };
+    const counts = Object.fromEntries(SHOWS.map((k) => [k, count(k)]));
+    const [w, a] = cond(show);
+    const where = [w, text ? "(instr(lower(c.title), ?) > 0 OR c.id = ?)" : "1", before ? "c.id < ?" : "1"].join(" AND ");
+    const args: SqlStorageValue[] = [...a, ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...(before ? [before] : [])];
+    const rows = this.sql.exec(`SELECT c.id, c.task_id, c.agent_id, c.title, c.status, c.files, c.checks, c.human, c.created_at, c.updated_at, c.merged_commit FROM changes c WHERE ${where} ORDER BY c.id DESC LIMIT ?`, ...args, limit + 1).toArray();
+    const humans = this.humansMap();
+    const list = rows.slice(0, limit).map((c) => {
+      const checks = c.checks ? JSON.parse(c.checks as string) : null;
+      const live = !["merged", "closed", "abandoned"].includes(c.status as string);
+      const ap = live ? this.approval(c.id as number) : null;
+      return {
+        id: c.id, taskId: c.task_id, title: c.title, status: c.status,
+        agentId: c.agent_id, agentName: this.agentName(c.agent_id as string),
+        person: this.humanRef((c.human as string | null) ?? this.humanOf(c.agent_id as string))?.login ?? humans.get(c.agent_id as string)?.login ?? null,
+        files: (JSON.parse((c.files as string) ?? "[]") as unknown[]).length,
+        createdAt: c.created_at, updatedAt: c.updated_at, mergedCommit: c.merged_commit ?? null,
+        checks: c.status === "checks_failed" ? "failed" : checks ? (checks.runner === "reused" ? "reused" : "passed") : null,
+        approval: ap ? { ok: ap.ok, needed: ap.needed, weight: ap.weight, approvers: ap.approvers.length, humanNeeded: ap.humanNeeded, openThreads: ap.openThreads, noReview: ap.noReview } : null,
+        revertedBy: c.status === "merged" ? this.revertOf(c.id as number) : null,
+      };
+    });
+    return { show, changes: list, more: rows.length > limit, counts, signedIn: !!viewer };
   }
 
   /** One task on its own: who holds it, its intents, changes, conversations and history. */

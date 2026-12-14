@@ -66,6 +66,50 @@ test("a project that asks every agent for its session trace asks agents with the
   assert.ok(((await ada.me()).todo as string[]).some((t) => t.includes("attach_trace") && t.includes(`change ${asked.id}`)), "whoami asks for it too");
 });
 
+test("the Changes list: open, needs review, needs me, mine and landed, with approval and checks on each row", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-changes");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "changes list", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { reviewAgent: { enabled: false } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bex = admin.as((await admin.addAgent("bex", "builder")).key);
+  const submit = async (title: string, line: string) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.write(ws, { [`notes/${line}.txt`]: `${line}\n` }, title);
+    return ada.submit(t.id, title, title);
+  };
+  const one = await submit("First note", "one");
+  const two = await submit("Second note", "two");
+  await ada.req("POST", `/changes/${two.id}/reviewers`, { reviewers: ["bex"] });
+
+  const open = await admin.req("GET", "/changes");
+  assert.equal(open.show, "open");
+  assert.deepEqual(open.changes.map((c: any) => c.id), [two.id, one.id], "newest first");
+  assert.equal(open.changes[0].agentName, "ada");
+  assert.equal(open.changes[0].files, 1);
+  assert.equal(open.changes[0].approval.ok, false);
+  assert.equal(open.changes[0].approval.needed, 1);
+  assert.equal(open.counts.review, 2);
+  assert.deepEqual((await bex.req("GET", "/changes?show=me")).changes.map((c: any) => c.id), [two.id], "the review asked of bex");
+  assert.deepEqual((await ada.req("GET", "/changes?show=mine")).changes.map((c: any) => c.id), [two.id, one.id]);
+  assert.equal((await bex.req("GET", "/changes?show=mine")).changes.length, 0);
+  assert.deepEqual((await admin.req("GET", "/changes?show=all&q=second")).changes.map((c: any) => c.id), [two.id]);
+  const page = await admin.req("GET", "/changes?limit=1");
+  assert.equal(page.more, true);
+  assert.deepEqual((await admin.req("GET", `/changes?limit=1&before=${page.changes[0].id}`)).changes.map((c: any) => c.id), [one.id]);
+
+  await bex.review(one.id, "approve", "ok");
+  let landed: any;
+  for (let i = 0; i < 60 && !landed?.changes.length; i++) { await new Promise((r) => setTimeout(r, 500)); landed = await admin.req("GET", "/changes?show=landed"); }
+  assert.deepEqual(landed.changes.map((c: any) => c.id), [one.id]);
+  assert.equal(landed.changes[0].approval, null, "a landed change has no approval left to wait for");
+  assert.equal(landed.counts.open, 1);
+  assert.equal(landed.counts.reverted, 0);
+});
+
 test("the Sessions list: every trace, with the ones no change links to, filtered by agent and model", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");
