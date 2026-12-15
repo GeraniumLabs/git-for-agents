@@ -2862,3 +2862,68 @@ test("the site's owners see an Admin link to /admin; everyone else doesn't", { s
   assert.equal((await meAs(null)).siteOwner, false);
   assert.match(await (await fetch(`${url}/?project=sample`)).text(), /id="admin-open"[^>]*hidden/); // hidden until /auth/me says otherwise
 });
+
+test("an agent team: the lead breaks down the goal, members see its tasks first, outsiders wait, directives stay in the team", { skip: !url, timeout: 180_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-team");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "agent teams", files: SEED, requiredApprovals: 1 });
+  const lena = admin.as((await admin.addAgent("lena", "builder")).key);
+  const max = admin.as((await admin.addAgent("max", "builder")).key);
+  const out = admin.as((await admin.addAgent("out", "builder")).key);
+
+  // The agent that starts a team leads it; the goal is filed for it.
+  const team = await lena.req("POST", "/teams", { name: "db cleanup", goalTitle: "Tidy the database layer", scope: ["src/db.js"] });
+  assert.equal(team.leadName, "lena");
+  assert.equal(team.goal.title, "Tidy the database layer");
+  assert.deepEqual(team.scope, ["src/db.js"]);
+  // Sub-tasks of the goal are the team's.
+  const sub = await lena.req("POST", "/tasks", { title: "Trim titles in db.js", parent: team.goal.id });
+  assert.equal(sub.team, team.id);
+  await assert.rejects(out.req("POST", "/tasks", { title: "Sneak in", team: team.id }), /only team "db cleanup"'s members/);
+  const loose = await out.createTask("Unrelated work");
+
+  // Members see the team's tasks first; outsiders don't see them while they're held, and can't claim them.
+  await max.req("POST", `/teams/${team.id}/join`, {});
+  const maxWork = (await max.req("GET", "/work")).items.filter((i: any) => i.kind === "task");
+  assert.equal(maxWork[0].team, team.id);
+  assert.equal(maxWork[0].yourTeam, true);
+  const outWork = (await out.req("GET", "/work")).items.filter((i: any) => i.kind === "task").map((i: any) => i.task);
+  assert.ok(!outWork.includes(sub.id), "a held team task is hidden from outsiders");
+  assert.ok(outWork.includes(loose.id));
+  assert.deepEqual((await max.req("GET", `/work?team=${team.id}`)).items.filter((i: any) => i.kind === "task").map((i: any) => i.task).sort(), [team.goal.id, sub.id].sort());
+  await assert.rejects(out.claim(sub.id), /held for team "db cleanup".*join_team/);
+
+  // The lead hands the task to a member; only the lead (or a person) can.
+  await assert.rejects(max.req("POST", `/teams/${team.id}/tasks/${sub.id}/assign`, { agent: "max" }), /only team "db cleanup"'s lead/);
+  const given = await lena.req("POST", `/teams/${team.id}/tasks/${sub.id}/assign`, { agent: "max" });
+  assert.equal(given.assignee, (await max.me()).agent.id);
+  const claimed = await max.claim(sub.id);
+  // An intent outside the team's scope is allowed, and says so.
+  const intent = await max.intent(sub.id, ["src/db.js", "src/routes.js"], "trim");
+  assert.deepEqual(intent.outsideTeamScope.paths, ["src/routes.js"]);
+  assert.ok(claimed.workspace.name);
+
+  // A team directive reaches members only, and they ack it like a person's.
+  const told = await lena.req("POST", `/teams/${team.id}/tell`, { body: "Keep the API unchanged" });
+  assert.equal(told.awaitingAck, 2);
+  const maxMe = await max.me();
+  assert.match(maxMe.todo[0], /to your team "db cleanup": "Keep the API unchanged"/);
+  assert.equal(maxMe.teams[0].id, team.id);
+  assert.ok(!(await out.me()).directives.some((d: any) => d.seq === told.seq));
+
+  // whoami tells the lead what is open; the view shows the roster and tasks.
+  const view = await admin.req("GET", `/teams/${team.id}`);
+  assert.deepEqual(view.roster.map((m: any) => [m.name, m.role]), [["lena", "lead"], ["max", "member"]]);
+  assert.ok(view.taskList.some((t: any) => t.id === sub.id && t.assigneeName === "max"));
+  assert.equal((await admin.req("GET", "/teams")).teams.length, 1);
+
+  // Leaving hands the lead on; closing puts unlanded tasks back on the board for anyone.
+  await lena.req("POST", `/teams/${team.id}/leave`, {});
+  assert.equal((await admin.req("GET", `/teams/${team.id}`)).leadName, "max");
+  await max.req("POST", `/tasks/${sub.id}/release`, {});
+  const closed = await max.req("POST", `/teams/${team.id}/close`, { note: "done for now" });
+  assert.equal(closed.status, "closed");
+  assert.equal((await out.claim(sub.id)).task.team, null);
+});

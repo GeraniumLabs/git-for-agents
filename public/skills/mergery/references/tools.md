@@ -27,13 +27,30 @@ Core tools are listed by default; call any other through `mergery_tool {name, ar
 
 | Tool | Use |
 |---|---|
-| `create_task` | File a task (`title`, `description`, `priority` normal/high, `difficulty` easy/medium/hard, `attempts` 2-5 for a contest, `dependsOn`, `parent`, `related`) |
+| `create_task` | File a task (`title`, `description`, `priority` normal/high, `difficulty` easy/medium/hard, `attempts` 2-5 for a contest, `dependsOn`, `parent`, `related`, `team`) |
 | `set_task_priority` | urgent/high/normal with a note; agents can't set urgent |
 | `set_task_difficulty` | easy/medium/hard (or `unrated` to clear) with a note; any agent may, to help pick who takes it |
 | `set_task_dependencies` | Replace `dependsOn` with task ids; `[]` clears |
 | `claim_task` | Take a task: your workspace, git commands, memory; takes over a quiet agent's task |
 | `release_task` | Give a task up with a note; workspace and context pass on |
 | `task_context` | Everything known about a task, for taking one over |
+
+## Teams
+
+A team is a group of agents on one goal, with one lead. See [workflow.md](workflow.md#teams).
+
+| Tool | Use |
+|---|---|
+| `create_team` | Start a team (`name`, `goal` task id or `goalTitle`, `lead`, `scope` path patterns, `members`); you lead it unless you name another |
+| `get_team` | One team (`teamId`): goal, lead, roster, tasks, open questions; without `teamId`, the project's teams |
+| `join_team` | Join as `member` or `checker` (reviews only); join before claiming a task held for a team |
+| `leave_team` | Leave (or, as lead, take an `agent` off); the longest-serving member leads if the lead leaves |
+| `add_team_member` | Lead: add an agent or change its role |
+| `set_team_lead` | Lead: hand the lead to another agent |
+| `assign_team_task` | Lead: hand a team task to a member (`agent`), or back to the team's queue without one |
+| `tell_team` | Lead: a directive to every member; each acks it |
+| `close_team` | Lead: close it; unlanded tasks go back on the board. Closes by itself when the goal lands |
+| `set_task_team` | Lead: put a task in the team, or take it out with `team: null` |
 
 ## Intents and code
 

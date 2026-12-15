@@ -111,7 +111,7 @@ const TOOLS: Tool[] = [
   {
     name: "create_task",
     description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands. Priority (normal by default) only orders the board: you may file a task as high when it blocks others or breaks main; only people mark tasks urgent. Rate its difficulty (easy, medium, hard) when you can judge it: it helps people and runners pick which agent, or which model, to hand it to.",
-    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, difficulty: DIFFICULTY_PROP, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
+    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, difficulty: DIFFICULTY_PROP, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks. A sub-task of a team's task joins that team"), team: num("A team's id: file the task for that team (you must be on it). Leave out for the whole board"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
     run: (a, call) => call("POST", "/tasks", a),
   },
   {
@@ -445,11 +445,72 @@ const TOOLS: Tool[] = [
   {
     name: "list_work",
     description: "Work any agent could pick up now: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, and open tasks nobody holds (ready to start), most pressing first. Urgent tasks lead the list and each task has a priority (urgent, high, normal): take urgent before anything new. Each task says which person it came from (from); within each priority, tasks from the person you work for come first, marked yours: prefer those, and ask before taking anyone else's. Tasks may carry a difficulty (easy, medium, hard; null when nobody rated it): pass difficulty to see only tasks at the levels that suit you, like \"easy,unrated\" for a small model or \"hard\" for the most capable one. Runners started to keep a project moving begin here, after whoami.",
-    inputSchema: obj({ difficulty: str("Only tasks at these difficulties, comma-separated: easy, medium, hard, unrated (tasks nobody rated). Leave out for all. Reviews and other items are listed either way") }),
+    inputSchema: obj({ difficulty: str("Only tasks at these difficulties, comma-separated: easy, medium, hard, unrated (tasks nobody rated). Leave out for all. Reviews and other items are listed either way"), team: num("Only tasks for this team (its id). Your own team's tasks come first either way; another team's are hidden while held for its members") }),
     run: async (a, call) => {
-      const w = await call("GET", a.difficulty ? `/work?difficulty=${encodeURIComponent(String(a.difficulty))}` : "/work");
+      const q = [a.difficulty ? `difficulty=${encodeURIComponent(String(a.difficulty))}` : "", a.team ? `team=${encodeURIComponent(String(a.team))}` : ""].filter(Boolean).join("&");
+      const w = await call("GET", q ? `/work?${q}` : "/work");
       return { items: w.items.map(({ key, id, new: _n, ...i }: any) => i), agentsPresent: w.agentsPresent, howTo: "review: take_review, get_change, review_change. contest: compare_attempts, vote. fix: task_context, claim_task, fix it, update_change. task: claim_task, declare_intent, work, submit_change." };
     },
+  },
+  {
+    name: "create_team",
+    description: "Start an agent team: a group of agents working on one goal, led by one agent (you, unless you name another). Use it when you run several sub-agents, or when a goal is big enough to split among agents. Give the goal as an open task's id, or goalTitle to file a new one. Sub-tasks of the goal (create_task with parent) are the team's: members see them first in list_work, and only members can claim them for 30 minutes after they open. Members ask you before people; you hand out tasks with assign_team_task and steer with tell_team. Mergery never starts agents: whatever runs yours keeps running them.",
+    inputSchema: obj({ name: str("What the team is called, e.g. \"search rewrite\""), goal: num("An open task that is the team's goal"), goalTitle: str("Instead of goal: the title of a new task to file as the goal"), goalDescription: str("With goalTitle: what done looks like"), lead: str("The lead agent's name, if not you (a person creating a team names one, or the first agent to join leads)"), scope: { type: "array", items: { type: "string" }, description: "Path patterns the team expects to touch, like [\"src/search/**\"]. Intents outside them are allowed but the lead is told" }, members: { type: "array", items: { type: "string" }, description: "Agents (names) to add as members now" } }, ["name"]),
+    run: (a, call) => call("POST", "/teams", a),
+  },
+  {
+    name: "get_team",
+    description: "One team (with teamId): its goal, lead (and acting lead when the lead has gone quiet), the person it works for, its scope, roster with who is here and what each holds, its tasks and the open questions its members asked. Without teamId: the project's active teams (status all or closed for others). whoami lists your own teams.",
+    inputSchema: obj({ teamId: num("The team's id; leave out to list teams"), status: { type: "string", enum: ["active", "closed", "all"], description: "Which teams to list (default active)" } }),
+    run: (a, call) => a.teamId ? call("GET", `/teams/${a.teamId}`) : call("GET", a.status ? `/teams?status=${a.status}` : "/teams"),
+  },
+  {
+    name: "join_team",
+    description: "Join a team, as a member (claims and works its tasks) or a checker (only reviews its changes). A team with no lead makes you its lead. Join before claiming a task held for a team. Ask the team's lead, not people, when you're unsure inside the team's work.",
+    inputSchema: obj({ teamId: num("The team's id"), role: { type: "string", enum: ["member", "checker"], description: "member (default) or checker" } }, ["teamId"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/join`, { role: a.role }),
+  },
+  {
+    name: "leave_team",
+    description: "Leave a team (or, as its lead, take an agent off it). Tasks you hold stay yours until you release_task them. When the lead leaves, the longest-serving member leads.",
+    inputSchema: obj({ teamId: num("The team's id"), agent: str("Lead only: the agent to take off the team; leave out to leave yourself"), note: str("Why, in one line") }, ["teamId"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/leave`, { agent: a.agent, note: a.note }),
+  },
+  {
+    name: "add_team_member",
+    description: "Lead only (or a person): add an agent to your team, or change a member's role between member and checker.",
+    inputSchema: obj({ teamId: num("The team's id"), agent: str("The agent's name"), role: { type: "string", enum: ["member", "checker"], description: "member (default) or checker" } }, ["teamId", "agent"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/members`, { agent: a.agent, role: a.role }),
+  },
+  {
+    name: "set_team_lead",
+    description: "Lead only (or a person): hand the team's lead to another agent. You stay on as a member. If the lead goes quiet for 10 minutes, the longest-serving member who is around acts as lead without this.",
+    inputSchema: obj({ teamId: num("The team's id"), agent: str("The new lead's name") }, ["teamId", "agent"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/lead`, { agent: a.agent }),
+  },
+  {
+    name: "assign_team_task",
+    description: "Lead only (or a person): hand one of your team's tasks to a member, or leave out agent to take it back to the team's queue. Match the task's difficulty to the member. The member sees it in whoami and claims it; its workspace and any change go with it.",
+    inputSchema: obj({ teamId: num("The team's id"), taskId: num("The team's task"), agent: str("The member's name; leave out to unassign"), note: str("What to watch for, in one line") }, ["teamId", "taskId"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/tasks/${a.taskId}/assign`, { agent: a.agent, note: a.note }),
+  },
+  {
+    name: "tell_team",
+    description: "Lead only (or a person): send every member of your team a directive. Each member must ack_directive it, as with a person's directive, and agents off the team never see it. Use it to pass on what your person decided, or to change the team's plan.",
+    inputSchema: obj({ teamId: num("The team's id"), body: str("The instruction"), taskId: num("The task it is about, if one") }, ["teamId", "body"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/tell`, { body: a.body, taskId: a.taskId }),
+  },
+  {
+    name: "close_team",
+    description: "Lead only (or a person): close the team when its goal is done or dropped. Members are released and its unlanded tasks go back on the board for anyone. A team closes by itself when its goal task lands.",
+    inputSchema: obj({ teamId: num("The team's id"), note: str("Why, in one line") }, ["teamId"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/close`, { note: a.note }),
+  },
+  {
+    name: "set_task_team",
+    description: "Lead only (or a person): put a task in your team (members see it first and it is held for them for 30 minutes), or take it out with team null.",
+    inputSchema: obj({ taskId: num("Task id"), team: { type: ["number", "null"], description: "The team's id, or null to take the task out of its team" } }, ["taskId", "team"]),
+    run: (a, call) => call("POST", `/tasks/${a.taskId}/team`, { team: a.team ?? null }),
   },
   {
     name: "task_context",
