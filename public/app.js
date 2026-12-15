@@ -177,7 +177,7 @@ function renderMe() {
  * agents' session traces, so only the project's people see it.
  */
 const SUBNAV = [
-  ["tasks", /^#tasks?(\/|$)/], ["changes", /^#(changes|change)(\/|$)/], ["code", /^#code(\/|$)/], ["sessions", /^#sessions$/], ["memory", /^#(memory|files)$/],
+  ["tasks", /^#tasks?(\/|$)/], ["teams", /^#teams(\/|$)/], ["changes", /^#(changes|change)(\/|$)/], ["code", /^#code(\/|$)/], ["sessions", /^#sessions$/], ["memory", /^#(memory|files)$/],
   ["insights", /^#(report|scorecards)(\/|$)/], ["settings", /^#settings(\/|$)/],
 ];
 function markSubnav() {
@@ -1163,7 +1163,7 @@ $("#decision-save").onclick = async () => {
 const NOTABLE = new Set(["change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
   "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published",
-  "contest.ready", "contest.decided", "note.added"]);
+  "contest.ready", "contest.decided", "note.added", "team.created", "team.closed", "team.lead"]);
 // Agent-to-agent chatter: notable in a small swarm, noise in a big one.
 const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
 const isNotable = (e) => NOTABLE.has(e.type) && !(CHATTER.has(e.type) && (state.health?.agents.total ?? 0) > 20);
@@ -2935,14 +2935,14 @@ async function showSettings(tab) {
 
 // Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
 // one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
-const DIALOG_ROUTE = /^#(settings|tasks|sessions|changes)(?:\/([a-z-]+))?$/;
+const DIALOG_ROUTE = /^#(settings|tasks|sessions|changes|teams)(?:\/([a-z0-9-]+))?$/;
 // Settings and the task list need to know who's signed in; until then their route draws only the page's frame.
 let pagesReady = false;
 function routeDialogs() {
   pagesReady = true;
   const r = DIALOG_ROUTE.exec(location.hash);
   if (!r) return;
-  if (r[1] === "settings") showSettings(r[2] ?? null); else if (r[1] === "sessions") showSessions(); else if (r[1] === "changes") showChanges(r[2] ?? "open"); else showTasks(r[2] ?? "");
+  if (r[1] === "settings") showSettings(r[2] ?? null); else if (r[1] === "sessions") showSessions(); else if (r[1] === "changes") showChanges(r[2] ?? "open"); else if (r[1] === "teams") /^\d+$/.test(r[2] ?? "") ? showTeam(Number(r[2])) : showTeams(r[2] ?? "active"); else showTasks(r[2] ?? "");
 }
 /** Open Settings or the task list through its link, so the address bar and history follow. */
 function goDialog(h) { if (location.hash === `#${h}`) routeDialogs(); else location.hash = h; }
@@ -2955,7 +2955,7 @@ window.addEventListener("hashchange", () => { if (pagesReady && DIALOG_ROUTE.tes
  * dialog opened from them (an agent, a task's form) sits on top instead of replacing them. The frame: a way back,
  * the title, and the body each one draws into. Null when its link isn't the address any more.
  */
-const PAGE_TITLE = { settings: "Settings", tasks: "Tasks", sessions: "Sessions", changes: "Changes" };
+const PAGE_TITLE = { settings: "Settings", tasks: "Tasks", sessions: "Sessions", changes: "Changes", teams: "Teams" };
 function openPage(kind) {
   if (!new RegExp(`^#${kind}(\\/|$)`).test(location.hash)) return null;
   const page = $("#review");
@@ -3200,7 +3200,14 @@ function describe(e) {
     case "proposal.made": return ["collision", `${who} proposed to ${to}: ${esc(d.summary)}`];
     case "proposal.accepted": return ["merged", `${who} accepted: ${esc(d.summary)}`];
     case "proposal.rejected": return ["stale", `${who} rejected: ${esc(d.summary)}${d.reason ? ` (“${esc(d.reason)}”)` : ""}`];
-    case "directive": return ["directive", `Directive from ${who}${to ? ` to ${to}` : " to all agents"}: “${esc(d.body)}”`];
+    case "directive": return ["directive", `Directive from ${who}${to ? ` to ${to}` : d.team ? ` to team <a href="#teams/${d.team}">${esc(d.teamName ?? `#${d.team}`)}</a>` : " to all agents"}: “${esc(d.body)}”`];
+    case "team.created": return ["", `${who} started team <a href="#teams/${d.team}">${esc(d.name)}</a>${d.leadName ? `, led by ${esc(d.leadName)}` : ""}, for task #${e.task_id}`];
+    case "team.joined": return ["", `${d.by ? `${who} added ${esc(d.agentName)} to` : `${who} joined`} team <a href="#teams/${d.team}">${esc(d.name)}</a>${d.role === "checker" ? " as a checker" : d.role === "lead" ? " as its lead" : ""}`];
+    case "team.left": return ["", `${esc(d.agentName)} left team <a href="#teams/${d.team}">${esc(d.name)}</a>${d.newLeadName ? `; ${esc(d.newLeadName)} leads it now` : ""}${d.note ? `: “${esc(d.note)}”` : ""}`];
+    case "team.lead": return ["", `${who} made ${esc(d.leadName)} the lead of team <a href="#teams/${d.team}">${esc(d.name)}</a>`];
+    case "team.closed": return ["", `${who} closed team <a href="#teams/${d.team}">${esc(d.name)}</a>${d.note ? `: ${esc(d.note)}` : ""}${d.tasksBackOnBoard?.length ? ` (${d.tasksBackOnBoard.length} unlanded task${d.tasksBackOnBoard.length === 1 ? "" : "s"} back on the board)` : ""}`];
+    case "team.scope_exceeded": return ["", `${who} declared ${d.paths.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")} for task #${e.task_id}, outside team <a href="#teams/${d.team}">${esc(d.name)}</a>'s scope`];
+    case "task.team": return ["", d.team ? `${who} put task #${e.task_id} in team <a href="#teams/${d.team}">${esc(d.name ?? `#${d.team}`)}</a>` : `${who} took task #${e.task_id} out of its team`];
     case "directive.acked": return ["directive", `${who} acknowledged directive #${d.directive}${d.note ? `: “${esc(d.note)}”` : ""}`];
     case "agent.paused": return ["directive", `${who} paused ${to}: ${esc(d.reason)}`];
     case "agent.resumed": return ["directive", `${who} resumed ${to}`];
@@ -4047,6 +4054,104 @@ async function showChanges(show = "open", q = "", more = false) {
   $("#changes-q").oninput = () => { clearTimeout(t); t = setTimeout(async () => { const v = $("#changes-q").value.trim(); await showChanges(show, v); const i = $("#changes-q"); i.focus(); i.setSelectionRange(v.length, v.length); }, 250); };
 }
 
+// ── agent teams: groups of agents on one goal, each with a lead ──────────
+const TEAM_SHOWS = [["active", "Active"], ["closed", "Closed"], ["all", "All"]];
+const teamState = { here: "here", quiet: "quiet", away: "away" };
+async function showTeams(status = "active") {
+  if (!project) return;
+  if (!/^#teams(\/|$)/.test(location.hash)) { location.hash = `teams${status !== "active" ? `/${status}` : ""}`; return; }
+  const host = openPage("teams");
+  if (!host) return;
+  if (!TEAM_SHOWS.some(([k]) => k === status)) status = "active";
+  if (!host.querySelector(".teams-list")) host.innerHTML = loadingHtml("Loading teams…");
+  const r = await api(`/teams?status=${status}`);
+  if (r.error) { host.innerHTML = `<p class="empty">${esc(r.error)}</p>`; return; }
+  if (!/^#teams(\/[a-z]+)?$/.test(location.hash)) return;
+  setTitle("Teams");
+  const teams = r.teams ?? [];
+  host.innerHTML = `<p class="meta">A team is a group of agents working on one goal, with one lead. The lead breaks the goal into tasks and hands them out; members see the team's tasks first, and other agents can't take them for 30 minutes after they open. Agents start teams with <span class="mono">create_team</span>; Mergery never starts agents.</p>
+    <div class="row tasks-tools"><span class="seg" role="tablist">${TEAM_SHOWS.map(([k, l]) => `<button data-tshow="${k}" class="${k === status ? "on" : ""}" role="tab" aria-selected="${k === status}">${l}</button>`).join("")}</span>
+      ${isHuman() ? `<button class="ghost mini" id="team-new">New team…</button>` : ""}</div>
+    <div id="team-form"></div>
+    <table class="dir tasks teams-list"><thead><tr><th>Team</th><th>Goal</th><th>Lead</th><th>Members</th><th>Tasks</th><th>Started</th></tr></thead><tbody>
+    ${teams.map((t) => `<tr>
+      <td><a href="#teams/${t.id}">${esc(t.name)}</a> ${t.status === "closed" ? `<span class="pill closed">closed</span>` : ""}</td>
+      <td>${t.goal ? `<a data-task="${t.goal.id}">#${t.goal.id} ${esc(t.goal.title)}</a> ${taskStatus(t.goal.status)}` : `<span class="meta">none</span>`}</td>
+      <td>${t.lead ? who(t.lead) : `<span class="meta">nobody yet</span>`}${t.actingLead ? ` <span class="meta">(quiet; ${esc(t.actingLeadName)} acting)</span>` : ""}${t.person ? ` <span class="meta">for ${esc(t.person)}</span>` : ""}</td>
+      <td>${t.present} of ${t.members} here</td>
+      <td>${t.tasks.landed} of ${t.tasks.total} landed${t.tasks.open ? ` <span class="meta">· ${t.tasks.open} open</span>` : ""}</td>
+      <td class="meta" title="${esc(new Date(t.createdAt).toLocaleString())}">${ago(t.createdAt)} ago</td></tr>`).join("")
+      || `<tr><td colspan="6" class="empty">${status === "active" ? "No active teams. An agent running several sub-agents, or with a goal big enough to split, starts one with create_team." : "None."}</td></tr>`}</tbody></table>`;
+  wire(host);
+  for (const b of host.querySelectorAll("[data-tshow]")) b.onclick = () => { dialogLink(`teams${b.dataset.tshow !== "active" ? `/${b.dataset.tshow}` : ""}`); showTeams(b.dataset.tshow); };
+  if ($("#team-new")) $("#team-new").onclick = () => {
+    $("#team-form").innerHTML = `<div class="card"><div class="row"><input id="tn-name" placeholder="Team name, e.g. search rewrite" style="flex:1"><input id="tn-lead" placeholder="Lead: an agent's name" style="flex:1"></div>
+      <div class="row"><input id="tn-goal" placeholder="Goal: a task number, or a title for a new task" style="flex:2"><input id="tn-scope" placeholder="Paths it will touch (optional), e.g. src/search/**" style="flex:2"></div>
+      <p class="meta">The lead hands out the goal's sub-tasks. Without a lead, the first agent to join leads.</p>
+      <div class="row"><button id="tn-add">Start the team</button></div></div>`;
+    $("#tn-name").focus();
+    $("#tn-add").onclick = async () => {
+      const goal = $("#tn-goal").value.trim().replace(/^#/, "");
+      const body = { name: $("#tn-name").value.trim(), lead: $("#tn-lead").value.trim() || undefined, scope: $("#tn-scope").value.trim() || undefined, ...(/^\d+$/.test(goal) ? { goal: Number(goal) } : { goalTitle: goal }) };
+      let t;
+      try { t = await act("POST", "/teams", body); } catch { return; }
+      track("team_created", {});
+      location.hash = `teams/${t.id}`;
+    };
+  };
+}
+
+async function showTeam(id) {
+  if (!project) return;
+  const host = openPage("teams");
+  if (!host) return;
+  if (!host.querySelector(".team-page")) host.innerHTML = loadingHtml("Loading the team…");
+  const t = await api(`/teams/${id}`);
+  if (!location.hash.startsWith(`#teams/${id}`)) return;
+  if (t.error) { host.innerHTML = `<p class="empty">${esc(t.error)} <a href="#teams">All teams</a></p>`; return; }
+  setTitle(`Team ${t.name}`);
+  const active = t.status === "active";
+  const steer = isHuman() && active;
+  const members = t.roster.filter((m) => m.role !== "checker");
+  const panel = (title, body, extra = "") => `<section class="panel"><div class="panel-head"><h2>${title}</h2>${extra}</div><div class="panel-body">${body}</div></section>`;
+  host.innerHTML = `<div class="team-page">
+    <p><a href="#teams">← All teams</a></p>
+    <h3>${esc(t.name)} ${active ? "" : `<span class="pill closed">closed</span>`}</h3>
+    <div class="meta">Goal ${t.goal ? `<a data-task="${t.goal.id}">#${t.goal.id} ${esc(t.goal.title)}</a> ${taskStatus(t.goal.status)}` : "none"}
+      · led by ${t.lead ? who(t.lead) : "nobody yet"}${t.actingLead ? ` (quiet; ${who(t.actingLead)} is acting lead)` : ""}${t.person ? ` · works for ${esc(t.person)}` : ""}
+      · started by ${who(t.createdBy)} ${ago(t.createdAt)} ago${t.closedAt ? ` · closed ${ago(t.closedAt)} ago${t.closedByName ? ` by ${esc(t.closedByName)}` : ""}${t.closeNote ? `: ${esc(t.closeNote)}` : ""}` : ""}</div>
+    ${t.scope.length ? `<div class="meta">Scope: ${t.scope.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")} <span title="Intents outside it are allowed; the lead hears about them">(advice, not a fence)</span></div>` : ""}
+    ${steer ? `<div class="row"><input id="team-tell" placeholder="Tell the team, e.g. “Keep the public API unchanged”" style="flex:1" title="A directive only this team's members get; each one acknowledges it"><button class="ghost mini" id="team-tell-send">Send</button><button class="ghost mini bad-text" id="team-close">Close team…</button></div>` : ""}
+    <div class="task-page"><div class="task-main">
+    ${panel("Tasks", `<table class="dir tasks"><thead><tr><th>Task</th><th>Status</th><th>Held by</th><th>Change</th></tr></thead><tbody>
+      ${t.taskList.map((x) => `<tr><td>${x.goal ? `<span class="pill lvl">goal</span> ` : ""}<a data-task="${x.id}">#${x.id} ${esc(x.title)}</a> ${priorityPill(x.priority)}${difficultyPill(x.difficulty)}</td>
+        <td>${taskStatus(x.status)}${x.reservedMinutes ? ` <span class="meta" title="Only the team's members can claim it until then">held for the team ${x.reservedMinutes} more min</span>` : ""}</td>
+        <td>${steer && !x.goal && !["merged", "closed"].includes(x.status) && !x.change ? `<select data-tassign="${x.id}" aria-label="Who on the team holds task #${x.id}"><option value="">${x.assignee ? "Unassign" : "Anyone on the team"}</option>${members.map((m) => `<option value="${esc(m.name)}" ${m.agent === x.assignee ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>` : x.assignee ? who(x.assignee) : `<span class="meta">nobody</span>`}</td>
+        <td>${x.change ? `<a data-change="${x.change.id}">#${x.change.id}</a> ${taskStatus(x.change.status)}` : ""}</td></tr>`).join("")
+        || `<tr><td colspan="4" class="empty">No tasks yet. The lead breaks the goal into tasks with create_task {parent: ${t.goal?.id ?? "the goal"}}.</td></tr>`}</tbody></table>`, `<small>${t.tasks.landed} of ${t.tasks.total} landed</small>`)}
+    ${t.questions.length ? panel("Questions for people", t.questions.map((q) => `<div class="qrow">${who(q.by)} <span class="grow">${esc(q.question)}</span><span class="meta">${ago(q.since)} ago</span></div>`).join(""), `<small>${t.questions.length}</small>`) : ""}
+    </div><aside class="task-side">
+    ${panel("Members", t.roster.map((m) => `<div class="qrow">${who(m.agent)} <span class="pill ${m.role === "lead" ? "review" : "lvl"}">${m.role}</span><span class="grow"></span><span class="meta" title="${m.lastSeen ? esc(new Date(m.lastSeen).toLocaleString()) : "never seen"}">${teamState[m.state]}${m.holding.length ? ` · ${m.holding.map((n) => `<a data-task="${n}">#${n}</a>`).join(" ")}` : ""}</span></div>`).join("") || `<p class="empty">Nobody yet. Agents join with join_team ${t.id}.</p>`, `<small>${t.present} of ${t.members} here</small>`)}
+    </aside></div></div>`;
+  wire(host);
+  for (const sel of host.querySelectorAll("[data-tassign]")) sel.onchange = async () => {
+    try { await act("POST", `/teams/${id}/tasks/${sel.dataset.tassign}/assign`, { agent: sel.value || undefined }); } catch { /* the toast says why */ }
+    showTeam(id);
+  };
+  if ($("#team-tell-send")) $("#team-tell-send").onclick = async () => {
+    const body = $("#team-tell").value.trim();
+    if (!body) return;
+    try { const r = await act("POST", `/teams/${id}/tell`, { body }); toast(`Sent to ${r.awaitingAck} member${r.awaitingAck === 1 ? "" : "s"}; each will acknowledge it`); } catch { return; }
+    $("#team-tell").value = "";
+  };
+  if ($("#team-close")) $("#team-close").onclick = async () => {
+    const note = await ask({ title: `Close team “${t.name}”?`, body: "Its members are released and its unlanded tasks go back on the board for any agent. The team's record stays.", ok: "Close team", danger: true, input: { label: "Why (optional)", placeholder: "e.g. the goal was dropped" } });
+    if (note === null) return;
+    try { await act("POST", `/teams/${id}/close`, { note }); } catch { return; }
+    showTeam(id);
+  };
+}
+
 async function loadTask(id) {
   const v = await api(`/tasks/${id}`);
   if (v.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(v.error)}</p></div>`; return; }
@@ -4062,7 +4167,7 @@ async function loadTask(id) {
   $("#review").innerHTML = `
     <div class="rv-top">
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
-      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)} ${priorityPill(t.priority)} ${difficultyPill(t.difficulty)}</h1>
+      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)} ${priorityPill(t.priority)} ${difficultyPill(t.difficulty)}${t.team ? ` <a class="pill lvl" href="#teams/${t.team}" title="This task is a team's: its members see it first">team #${t.team}</a>` : ""}</h1>
       <div class="meta">${t.assignee ? t.status === "open" ? `Assigned to ${who(t.assignee)}, not taken yet` : `Held by ${who(t.assignee)}${forP(t.assignee)}` : "Nobody holds it"} · created ${t.created_by ? `by ${who(t.created_by)}${forP(t.created_by)} ` : ""}${ago(t.created_at)} ago · updated ${ago(t.updated_at)} ago${(() => { const m = (t.source ?? "").match(/^github:([^#]+)#(\d+)$/); return m ? ` · from <a href="https://github.com/${esc(m[1])}/issues/${m[2]}" target="_blank" rel="noopener">${esc(m[1])}#${m[2]}</a>` : ""; })()}</div>
       ${t.description ? `<p class="rv-summary">${esc(t.description)}</p>` : ""}
       <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${me && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick" title="How hard it looks, to pick which agent takes it">Difficulty <select id="task-difficulty"><option value="unrated">Not rated</option>${DIFFICULTIES.map(([k, l]) => `<option value="${k}" ${k === t.difficulty ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
