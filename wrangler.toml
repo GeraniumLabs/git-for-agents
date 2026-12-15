@@ -24,6 +24,16 @@ run_worker_first = ["/", "/api/*", "/mcp", "/mcp/*", "/auth/*", "/preview/*", "/
 [limits]
 cpu_ms = 300_000
 
+# Workers Logs: every request, console.log/console.error and uncaught exception
+# (Durable Objects included), kept 7 days and searchable under Workers > loom >
+# Logs. Without it a Durable Object failure reaches us only as "An internal
+# error occurred." (change #32, Dec 15). Mergery's traffic is a few thousand
+# requests a day, far under the Paid plan's 20M log events a month, so every
+# request is kept; lower head_sampling_rate if that changes.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [[artifacts]]
 binding = "ARTIFACTS"
 namespace = "loom"
