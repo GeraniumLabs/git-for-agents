@@ -5417,8 +5417,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
         };
       });
     const ids = members.map((m) => m.agent);
-    const questions = ids.length ? this.sql.exec(`SELECT id, title, created_by, created_at FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND created_by IN (${ids.map(() => "?").join(",")}) ORDER BY created_at`, ...ids).toArray()
-      .map((q) => ({ thread: q.id as number, question: q.title as string, by: q.created_by as string, byName: this.agentName(q.created_by as string), since: q.created_at as number })) : [];
+    const questions = ids.length ? this.sql.exec(`SELECT id, title, created_by, created_at, escalates FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND (team = ? OR created_by IN (${ids.map(() => "?").join(",")})) ORDER BY created_at`, id, ...ids).toArray()
+      .map((q) => ({ thread: q.id as number, question: q.title as string, by: q.created_by as string, byName: this.agentName(q.created_by as string), since: q.created_at as number, escalates: (q.escalates as number | null) ?? null })) : [];
+    // Questions members asked that wait on the lead (routed to it, not yet answered or passed on to people).
+    const forLead = this.sql.exec(`SELECT th.id, th.title, th.created_by, th.to_agent, th.created_at FROM threads th WHERE th.kind = 'question' AND th.team = ? AND th.status = 'open' AND th.to_agent != 'humans'
+        AND NOT EXISTS (SELECT 1 FROM threads up WHERE up.escalates = th.id AND up.status = 'open') ORDER BY th.created_at`, id).toArray()
+      .map((q) => ({ thread: q.id as number, question: q.title as string, by: q.created_by as string, byName: this.agentName(q.created_by as string), to: q.to_agent as string, toName: this.agentName(q.to_agent as string), since: q.created_at as number }));
+    // What has been settled for the team: decisions recorded on its tasks or its question threads, newest first.
+    const taskIds = tasks.map((x) => x.id);
+    const decisions = this.sql.exec(`SELECT d.id, d.kind, d.question, d.decision, d.by, d.task_id, d.thread_id, d.created_at FROM decisions d
+        WHERE d.retired_at IS NULL AND (${taskIds.length ? `d.task_id IN (${taskIds.map(() => "?").join(",")}) OR ` : ""}d.thread_id IN (SELECT id FROM threads WHERE team = ?))
+        ORDER BY d.created_at DESC LIMIT 20`, ...taskIds, id).toArray()
+      .map((d) => ({ id: d.id as number, kind: d.kind as string, question: (d.question as string | null) ?? null, decision: d.decision as string, by: (d.by as string | null) ?? null, byName: this.agentName((d.by as string | null) ?? null), task: (d.task_id as number | null) ?? null, thread: (d.thread_id as number | null) ?? null, at: d.created_at as number }));
+    // Changes the team has open, with what each still waits for.
+    const changes = this.sql.exec("SELECT id, task_id, agent_id, title, status, updated_at FROM changes WHERE team = ? AND status NOT IN ('merged', 'closed') ORDER BY id", id).toArray().map((c) => {
+      const ap = ["review", "changes_requested", "queued", "conflict", "checks_failed"].includes(c.status as string) ? this.approval(c.id as number) : null;
+      return {
+        id: c.id as number, task: (c.task_id as number | null) ?? null, title: c.title as string, status: c.status as string, agent: c.agent_id as string, agentName: this.agentName(c.agent_id as string), updatedAt: c.updated_at as number,
+        approval: ap ? { ok: ap.ok, weight: ap.weight, needed: ap.needed, humanNeeded: ap.humanNeeded, outsideNeeded: ap.outsideNeeded, openThreads: ap.openThreads, approvers: ap.approvers.map((a) => ({ name: a.name, weight: a.weight, teammate: !!(a as { teammate?: boolean }).teammate })) } : null,
+      };
+    });
+    const goal = t.goal_task != null ? this.sql.exec("SELECT description FROM tasks WHERE id = ?", t.goal_task).toArray()[0] : null;
     return {
       ...this.teamSummary(id),
       scope: JSON.parse((t.scope as string) || "[]") as string[],
@@ -5428,8 +5447,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
         state: m.lastSeen != null && now - m.lastSeen <= PRESENT_MS ? "here" : m.lastSeen != null && now - m.lastSeen <= RELEASE_MS ? "quiet" : "away",
         holding: holding.get(m.agent) ?? [],
       })),
+      plan: (goal?.description as string | null) || null,
       taskList: tasks,
       questions,
+      forLead,
+      decisions,
+      changes,
     };
   }
 

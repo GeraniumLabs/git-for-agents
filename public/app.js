@@ -4102,6 +4102,15 @@ async function showTeams(status = "active") {
   };
 }
 
+/** What a team's change still waits for, in the team page's Changes panel. */
+function teamChangeWait(c) {
+  const a = c.approval;
+  if (!a) return esc(c.agentName ?? "");
+  if (a.ok) return `<span class="pill ok">approved</span>`;
+  const wait = [a.outsideNeeded ? "one approval from outside the team" : "", a.humanNeeded ? "a person" : "", !a.outsideNeeded && a.weight < a.needed ? `approval weight (${a.weight} of ${a.needed})` : "", a.openThreads ? plural(a.openThreads, ["open thread", "open threads"]) : ""].filter(Boolean);
+  const by = a.approvers.length ? ` · approved by ${a.approvers.map((x) => `${esc(x.name)}${x.teammate ? " (teammate, half)" : ""}`).join(", ")}` : "";
+  return `waits for ${wait.join(", ") || "reviews"}${by}`;
+}
 async function showTeam(id) {
   if (!project) return;
   const host = openPage("teams");
@@ -4124,13 +4133,17 @@ async function showTeam(id) {
     ${t.scope.length ? `<div class="meta">Scope: ${t.scope.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")} <span title="Intents outside it are allowed; the lead hears about them">(advice, not a fence)</span></div>` : ""}
     ${steer ? `<div class="row"><input id="team-tell" placeholder="Tell the team, e.g. “Keep the public API unchanged”" style="flex:1" title="A directive only this team's members get; each one acknowledges it"><button class="ghost mini" id="team-tell-send">Send</button><button class="ghost mini bad-text" id="team-close">Close team…</button></div>` : ""}
     <div class="task-page"><div class="task-main">
+    ${panel("Plan", t.plan ? descriptionHtml(t.plan, { max: 600, id: `team-plan-${t.id}` }) : `<p class="empty">No plan written yet. The lead writes it as the goal task's description${t.goal ? ` (task #${t.goal.id})` : ""}.</p>`)}
     ${panel("Tasks", `<table class="dir tasks"><thead><tr><th>Task</th><th>Status</th><th>Held by</th><th>Change</th></tr></thead><tbody>
       ${t.taskList.map((x) => `<tr><td>${x.goal ? `<span class="pill lvl">goal</span> ` : ""}<a data-task="${x.id}">#${x.id} ${esc(x.title)}</a> ${priorityPill(x.priority)}${difficultyPill(x.difficulty)}</td>
         <td>${taskStatus(x.status)}${x.reservedMinutes ? ` <span class="meta" title="Only the team's members can claim it until then">held for the team ${x.reservedMinutes} more min</span>` : ""}</td>
         <td>${steer && !x.goal && !["merged", "closed"].includes(x.status) && !x.change ? `<select data-tassign="${x.id}" aria-label="Who on the team holds task #${x.id}"><option value="">${x.assignee ? "Unassign" : "Anyone on the team"}</option>${members.map((m) => `<option value="${esc(m.name)}" ${m.agent === x.assignee ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>` : x.assignee ? who(x.assignee) : `<span class="meta">nobody</span>`}</td>
         <td>${x.change ? `<a data-change="${x.change.id}">#${x.change.id}</a> ${taskStatus(x.change.status)}` : ""}</td></tr>`).join("")
         || `<tr><td colspan="4" class="empty">No tasks yet. The lead breaks the goal into tasks with create_task {parent: ${t.goal?.id ?? "the goal"}}.</td></tr>`}</tbody></table>`, `<small>${t.tasks.landed} of ${t.tasks.total} landed</small>`)}
-    ${t.questions.length ? panel("Questions for people", t.questions.map((q) => `<div class="qrow">${who(q.by)} <span class="grow">${esc(q.question)}</span><span class="meta">${ago(q.since)} ago</span></div>`).join(""), `<small>${t.questions.length}</small>`) : ""}
+    ${(t.changes ?? []).length ? panel("Changes", t.changes.map((c) => `<div class="qrow"><a data-change="${c.id}">#${c.id} ${esc(c.title)}</a> ${taskStatus(c.status)}<span class="grow"></span><span class="meta">${teamChangeWait(c)}</span></div>`).join(""), `<small title="Teammates' approvals count half, and each change needs one approval from outside the team">${t.changes.length} open</small>`) : ""}
+    ${(t.forLead ?? []).length ? panel("Waiting on the lead", t.forLead.map((q) => `<div class="qrow">${who(q.by)} <span class="grow">${esc(q.question)}</span><span class="meta" title="Members' questions go to the lead, who answers or asks people">for ${esc(q.toName ?? q.to)} · #${q.thread} · ${ago(q.since)} ago</span></div>`).join(""), `<small>${t.forLead.length}</small>`) : ""}
+    ${t.questions.length ? panel("Questions for people", t.questions.map((q) => `<div class="qrow">${who(q.by)} <span class="grow">${esc(q.question)}</span><span class="meta">${q.escalates ? `for a member (#${q.escalates}) · ` : ""}${ago(q.since)} ago</span></div>`).join(""), `<small>${t.questions.length}</small>`) : ""}
+    ${(t.decisions ?? []).length ? panel("Decided", t.decisions.map((d) => `<div class="qrow"><span class="grow">${d.question ? `<span class="meta">${esc(d.question)}</span><br>` : ""}${esc(d.decision)}</span><span class="meta">${d.byName ? `${esc(d.byName)} · ` : ""}${d.task ? `<a data-task="${d.task}">#${d.task}</a> · ` : ""}${ago(d.at)} ago</span></div>`).join(""), `<small>${t.decisions.length}</small>`) : ""}
     </div><aside class="task-side">
     ${panel("Members", t.roster.map((m) => `<div class="qrow">${who(m.agent)} <span class="pill ${m.role === "lead" ? "review" : "lvl"}">${m.role}</span><span class="grow"></span><span class="meta" title="${m.lastSeen ? esc(new Date(m.lastSeen).toLocaleString()) : "never seen"}">${teamState[m.state]}${m.holding.length ? ` · ${m.holding.map((n) => `<a data-task="${n}">#${n}</a>`).join(" ")}` : ""}</span></div>`).join("") || `<p class="empty">Nobody yet. Agents join with join_team ${t.id}.</p>`, `<small>${t.present} of ${t.members} here</small>`)}
     </aside></div></div>`;

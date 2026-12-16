@@ -2937,7 +2937,7 @@ test("a team speaks to people through its lead, and its change needs one approva
   const lena = admin.as((await admin.addAgent("lena", "builder")).key);
   const max = admin.as((await admin.addAgent("max", "builder")).key);
   const outsider = admin.as((await admin.addAgent("rex", "reviewer")).key);
-  const team = await lena.req("POST", "/teams", { name: "db cleanup", goalTitle: "Tidy the database layer" });
+  const team = await lena.req("POST", "/teams", { name: "db cleanup", goalTitle: "Tidy the database layer", goalDescription: "1. Trim titles\n2. Then indexes" });
   const sub = await lena.req("POST", "/tasks", { title: "Trim titles", parent: team.goal.id });
   await max.req("POST", `/teams/${team.id}/join`, {});
 
@@ -2948,6 +2948,9 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.match((await lena.me()).todo.join("\n"), /1 question from team "db cleanup" waits for you/);
   const state = await admin.req("GET", "/state");
   assert.ok(!(state.attention ?? []).some((i: any) => i.kind === "question"), "nothing reaches Needs a person yet");
+  const view1 = await admin.req("GET", `/teams/${team.id}`);
+  assert.match(view1.plan, /Trim titles/);
+  assert.deepEqual(view1.forLead.map((x: any) => x.thread), [q.id]);
 
   // The lead asks people; their answer comes back to the member's question.
   const up = await lena.req("POST", "/threads", { kind: "question", to: "humans", taskId: sub.id, body: "Trim or reject long titles? (from max)", escalates: q.id });
@@ -2957,6 +2960,8 @@ test("a team speaks to people through its lead, and its change needs one approva
   const back = await max.req("GET", `/threads/${q.id}`);
   assert.equal(back.status, "answered");
   assert.match(back.posts.at(-1).body, /answered: Trim them/);
+  const view2 = await admin.req("GET", `/teams/${team.id}`);
+  assert.equal(view2.forLead.length, 0, "an answered question no longer waits on the lead");
 
   // The team's change: a teammate's approval counts half and isn't enough; an outside approval lands it.
   const ws = (await max.claim(sub.id)).workspace.name;
@@ -2967,6 +2972,10 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.equal(r1.approval.outsideNeeded, true);
   assert.equal(r1.approval.approvers[0].teammate, true);
   assert.match(r1.next, /needs one approval from outside the team/);
+  const view3 = await admin.req("GET", `/teams/${team.id}`);
+  assert.equal(view3.changes[0].id, ch.id);
+  assert.equal(view3.changes[0].approval.outsideNeeded, true);
+  assert.equal(view3.changes[0].approval.approvers[0].teammate, true);
   const r2 = await outsider.review(ch.id, "approve", "fine");
   assert.equal(r2.approval.outsideNeeded, false);
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
