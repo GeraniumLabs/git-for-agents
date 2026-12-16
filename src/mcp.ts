@@ -376,15 +376,16 @@ const TOOLS: Tool[] = [
   },
   {
     name: "ask_human",
-    description: "Ask the humans on the project a question. Use it for product decisions, unclear requirements, or anything risky. With blocking=true your task is marked blocked until someone answers; the answer arrives as a question.answered event. List the options you see: then the humans' deputy, if they've enabled it, can pick one for them when their guidance clearly settles it, and a person gets the rest. Give a default (what you'll do if nobody answers) whenever you have a sensible one: if no one answers within the project's deadline, the question is answered with your default (question.answered with defaulted=true) and you go ahead. People's time is limited: each agent may have only a few open questions (the project sets how many; asking past it fails), so check recall_decisions first and ask only what you can't reasonably decide.",
+    description: "On a team, your question goes to your team's lead first (the result says so); a lead asks people, adding escalates to carry a member's question. Ask the humans on the project a question. Use it for product decisions, unclear requirements, or anything risky. With blocking=true your task is marked blocked until someone answers; the answer arrives as a question.answered event. List the options you see: then the humans' deputy, if they've enabled it, can pick one for them when their guidance clearly settles it, and a person gets the rest. Give a default (what you'll do if nobody answers) whenever you have a sensible one: if no one answers within the project's deadline, the question is answered with your default (question.answered with defaulted=true) and you go ahead. People's time is limited: each agent may have only a few open questions (the project sets how many; asking past it fails), so check recall_decisions first and ask only what you can't reasonably decide.",
     inputSchema: obj({
       taskId: num("Your task"),
       question: str("The question"),
       options: { type: "object", additionalProperties: { type: "string" }, description: "The options you see, as option -> what it means (at least two)" },
       default: str("What you will do if nobody answers in time, e.g. 'Use SQLite' (recommended)"),
       blocking: { type: "boolean" },
+      escalates: num("Team leads only: the question thread a member sent you that this asks people about; their answer goes back to the member"),
     }, ["question"]),
-    run: (a, call) => call("POST", "/threads", { kind: "question", to: "humans", taskId: a.taskId, body: a.question, options: a.options, default: a.default, blocking: a.blocking ?? false }),
+    run: (a, call) => call("POST", "/threads", { kind: "question", to: "humans", taskId: a.taskId, body: a.question, options: a.options, default: a.default, blocking: a.blocking ?? false, escalates: a.escalates }),
   },
   {
     name: "start_discussion",

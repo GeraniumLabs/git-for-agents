@@ -622,7 +622,7 @@ function renderAttention() {
       const many = it.threads.length > 1;
       const askers = it.askers.slice(0, 3).map(who).join(", ") + (it.askers.length > 3 ? ` and ${it.askers.length - 3} more` : "");
       const opts = it.options ? `<div class="opts">${Object.entries(it.options).map(([k, v]) => me ? `<button class="ghost mini" data-answer="${it.threads.join(",")}" data-opt="${esc(k)}" title="${esc(v)}">${esc(k)}</button>` : `<span class="pill" title="${esc(v)}">${esc(k)}</span>`).join("")}</div>` : "";
-      return box(`<div class="kicker">Question · asked by ${many ? `${it.threads.length} agents` : "1 agent"}${it.blocking ? ` · ${it.blocking} blocked` : ""} · ${ago(it.since)}</div>
+      return box(`<div class="kicker">Question${it.teamName ? ` · team ${esc(it.teamName)}` : ""} · asked by ${many ? `${it.threads.length} agents` : "1 agent"}${it.blocking ? ` · ${it.blocking} blocked` : ""} · ${ago(it.since)}</div>
         <div class="q">${esc(it.question)}</div><div class="meta">${askers}</div>${opts}${escalation(it.escalated)}
         ${it.default ? `<div class="default">${it.deadline > Date.now() ? `In ${ago(Date.now() - (it.deadline - Date.now()))}` : "Now"}, ${many && it.defaults < it.threads.length ? `${it.defaults} of them go ahead with their defaults` : many ? "they go ahead with their defaults" : "it goes ahead with its default"} unless someone answers: <b>${esc(it.default)}</b>${me ? ` <button class="ghost mini" data-go-ahead="${it.threads.join(",")}">Let ${many ? "them" : "it"} go ahead now</button>` : ""}</div>` : ""}
         ${me ? `<div class="row"><input data-answer-text="${it.threads.join(",")}" placeholder="Answer${many ? ` all ${it.threads.length}` : ""}…"><button data-answer-send="${it.threads.join(",")}">Send</button></div>` : signInToAct("answer")}`, "q");
@@ -3757,6 +3757,7 @@ function whyPanel(c, rv) {
   const meter = a ? `<div class="meter"><span style="width:${Math.min(100, a.needed ? (a.weight / a.needed) * 100 : 100)}%"></span></div>
     <div class="meta">${a.weight} of ${a.needed} approval weight${a.approvers.length ? `: ${a.approvers.map((x) => `${esc(x.name)} ${x.weight}×`).join(", ")}` : ""}</div>
     ${a.humanNeeded ? `<div class="warn">Touches protected paths, so a person must approve.</div>` : ""}
+    ${a.outsideNeeded ? `<div class="warn">Made by a team, so teammates count half and it needs one approval from outside the team.</div>` : ""}
     ${a.openThreads ? `<div class="warn">${plural(a.openThreads, ["blocking thread", "blocking threads"])} still open.</div>` : ""}` : "";
   const ctxHtml = agentContextHtml(c.context?.context);
   const declared = c.intents.flatMap((i) => i.paths);
@@ -4013,7 +4014,7 @@ function approvalCell(c) {
   const a = c.approval;
   if (!a) return `<span class="meta">—</span>`;
   if (a.noReview) return `<span class="meta">no review needed</span>`;
-  const wait = [a.humanNeeded ? "a person" : "", a.weight < a.needed ? (a.approvers < a.needed ? `approvals (${a.approvers} of ${a.needed})` : `more approval weight (${a.weight} of ${a.needed})`) : "", a.openThreads ? plural(a.openThreads, ["open thread", "open threads"]) : ""].filter(Boolean);
+  const wait = [a.humanNeeded ? "a person" : "", a.outsideNeeded ? "an approval from outside the team" : "", a.weight < a.needed ? (a.approvers < a.needed ? `approvals (${a.approvers} of ${a.needed})` : `more approval weight (${a.weight} of ${a.needed})`) : "", a.openThreads ? plural(a.openThreads, ["open thread", "open threads"]) : ""].filter(Boolean);
   return a.ok ? `<span class="pill ok">approved</span>` : `<span class="meta">waits for ${wait.join(", ") || "reviews"}</span>`;
 }
 async function showChanges(show = "open", q = "", more = false) {

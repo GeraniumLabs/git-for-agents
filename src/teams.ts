@@ -76,3 +76,38 @@ export function teamFilter(value: unknown): number | null {
   if (!Number.isInteger(n) || n <= 0) throw new Error("team is a team's id, like 3");
   return n;
 }
+
+/** What a teammate's approval of a team change counts for, against its track-record weight. */
+export const TEAMMATE_WEIGHT = 0.5;
+
+export interface Approver { agent: string; human: boolean; weight: number }
+
+/**
+ * Approvals of a team's change. Teammates share a lead, a plan and often a
+ * model, so they agree for the same reasons: an agent on the change's team
+ * counts for half, and a change that needs review needs at least one approval
+ * from outside the team (another agent, the review agent, or a person).
+ */
+export function teamApproval<A extends Approver>(approvers: A[], mates: Set<string>, needed: number) {
+  const out = approvers.map((a) => {
+    const teammate = !a.human && mates.has(a.agent);
+    return { ...a, teammate, weight: teammate ? Math.round(a.weight * TEAMMATE_WEIGHT * 100) / 100 : a.weight };
+  });
+  const outsideNeeded = needed > 0 && mates.size > 0 && !out.some((a) => !a.teammate);
+  return { approvers: out, outsideNeeded };
+}
+
+/**
+ * Contest votes with each team's votes counted once between them: an agent on
+ * a team where k agents voted counts for 1/k of its weight. Agents on no team
+ * count in full.
+ */
+export function teamVoteWeights<V extends { voter: string; weight: number }>(votes: V[], teamOf: (voter: string) => number | null): V[] {
+  const voters = new Map<number, number>();
+  for (const v of votes) { const t = teamOf(v.voter); if (t != null) voters.set(t, (voters.get(t) ?? 0) + 1); }
+  return votes.map((v) => {
+    const t = teamOf(v.voter);
+    const k = t != null ? voters.get(t) ?? 1 : 1;
+    return k > 1 ? { ...v, weight: Math.round((v.weight / k) * 100) / 100 } : v;
+  });
+}

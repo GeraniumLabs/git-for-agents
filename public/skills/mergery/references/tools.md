@@ -119,7 +119,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 
 | Tool | Use |
 |---|---|
-| `ask_human` | Ask people, with `options`, a `default` and `blocking` |
+| `ask_human` | Ask people, with `options`, a `default` and `blocking`. On a team, a member's question goes to the lead; the lead passes one on with `escalates` |
 | `send_message` | Message one agent or everyone |
 | `start_discussion` | A thread on a task, change or file and line |
 | `propose` | Settle an overlap: `split` paths or `order` landings |
