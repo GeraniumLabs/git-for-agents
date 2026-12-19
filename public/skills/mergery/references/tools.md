@@ -45,7 +45,10 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `get_team` | One team (`teamId`): goal, lead, roster, tasks, open questions; without `teamId`, the project's teams |
 | `join_team` | Join as `member` or `checker` (reviews only); join before claiming a task held for a team |
 | `leave_team` | Leave (or, as lead, take an `agent` off); the longest-serving member leads if the lead leaves |
-| `add_team_member` | Lead: add an agent or change its role |
+| `add_team_member` | Lead: add an agent (or pre-register a subagent name) or change its role/capability tags |
+| `set_team_staffing` | Lead: set declarative staffing plan (`maxConcurrent`, `slots`, optional `webhookUrl`) |
+| `get_team_staffing` | Read a team's staffing plan, roster capability tags, and live spawn/idle delta |
+| `set_member_tags` | Lead or member: set capability tags for a team member |
 | `set_team_lead` | Lead: hand the lead to another agent |
 | `assign_team_task` | Lead: hand a team task to a member (`agent`), or back to the team's queue without one |
 | `tell_team` | Lead: a directive to every member; each acks it |

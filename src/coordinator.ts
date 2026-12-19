@@ -41,6 +41,7 @@ import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./tr
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
 import { DIRECTIVE_OVERDUE_MS, STUCK_MERGING_MS, type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamHealth, teamVoteWeights } from "./teams";
+import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -389,6 +390,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // A question a team member asked: which team, and a lead's question to people that carries a member's.
       "ALTER TABLE threads ADD COLUMN team INTEGER",
       "ALTER TABLE threads ADD COLUMN escalates INTEGER",
+      // Teams phase 3: declarative staffing plan on teams and capability tags on team_members.
+      "ALTER TABLE teams ADD COLUMN staffing TEXT",
+      "ALTER TABLE team_members ADD COLUMN tags TEXT",
       "UPDATE agents SET name = 'deputy' WHERE id = 'delegate' AND name = 'jev'",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
@@ -1312,6 +1316,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
       if (a === "overview") return json(this.overview());
       if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
+      if (a === "teams" && b && c === "staffing") return json(this.getTeamStaffing(Number(b)));
       if (a === "teams" && b && !c) return json(this.teamView(Number(b)));
       if (a === "search") return json(this.search(url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
@@ -1595,7 +1600,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const id = Number(b);
       if (c === "join") return json(this.joinTeam(actor, id, body.role));
       if (c === "leave") return json(this.leaveTeam(actor, id, body.agent, body.note));
+      if (c === "members" && d && parts[4] === "tags") return json(this.setMemberTags(actor, id, decodeURIComponent(d), body.tags));
       if (c === "members") return json(this.addTeamMember(actor, id, body));
+      if (c === "staffing") return json(this.setTeamStaffing(actor, id, body));
       if (c === "lead") return json(this.setTeamLead(actor, id, body.agent));
       if (c === "close") return json(this.closeTeam(actor, id, body.note));
       if (c === "tell") return json(this.tellTeam(actor, id, body));
@@ -3278,6 +3285,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const nextDeadline = Math.min(this.sweepReviewRequests() ?? Infinity, this.sweepQuestions() ?? Infinity, this.sweepAgentReviews() ?? Infinity, this.sweepAgentEvals() ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
     this.sweepTeamHealth();
+    this.sweepTeamStaffing();
     await this.sweepWorkspaces();
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
     // Work that stopped moving needs no event to need a person, or a runner.
@@ -5291,11 +5299,22 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return t as Record<string, any>;
   }
 
-  /** Current members of a team, with when each was last seen. */
+  /** Current members of a team, with when each was last seen and capability tags. */
   private teamMembers(teamId: number) {
-    return this.sql.exec(`SELECT m.agent, m.role, m.joined_at, a.name, a.last_seen, a.busy_until FROM team_members m LEFT JOIN agents a ON a.id = m.agent
+    return this.sql.exec(`SELECT m.agent, m.role, m.joined_at, m.tags, a.name, a.last_seen, a.busy_until FROM team_members m LEFT JOIN agents a ON a.id = m.agent
         WHERE m.team = ? AND m.left_at IS NULL ORDER BY CASE m.role WHEN 'lead' THEN 0 WHEN 'member' THEN 1 ELSE 2 END, m.joined_at`, teamId).toArray()
-      .map((r) => ({ agent: r.agent as string, name: (r.name as string) ?? (r.agent as string), role: r.role as TeamRole, joinedAt: r.joined_at as number, lastSeen: r.last_seen == null ? null : aliveAt(r.last_seen, r.busy_until) }));
+      .map((r) => {
+        let tags: string[] = [];
+        try { tags = normalizeTags(r.tags ? JSON.parse(r.tags as string) : []); } catch {}
+        return {
+          agent: r.agent as string,
+          name: (r.name as string) ?? (r.agent as string),
+          role: r.role as TeamRole,
+          joinedAt: r.joined_at as number,
+          lastSeen: r.last_seen == null ? null : aliveAt(r.last_seen, r.busy_until),
+          tags,
+        };
+      });
   }
 
   /** Every agent that is or was on a team: its approvals of the team's changes are a teammate's. */
@@ -5343,10 +5362,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return id;
   }
 
-  private addToTeam(teamId: number, agentId: string, role: TeamRole, by: string) {
-    this.sql.exec(`INSERT INTO team_members (team, agent, role, added_by, joined_at, left_at) VALUES (?, ?, ?, ?, ?, NULL)
-        ON CONFLICT (team, agent) DO UPDATE SET role = excluded.role, added_by = excluded.added_by, joined_at = CASE WHEN team_members.left_at IS NULL THEN team_members.joined_at ELSE excluded.joined_at END, left_at = NULL`,
-      teamId, agentId, role, by, Date.now());
+  private addToTeam(teamId: number, agentId: string, role: TeamRole, by: string, tags?: string[]) {
+    const tagsJson = tags === undefined ? null : JSON.stringify(normalizeTags(tags));
+    this.sql.exec(`INSERT INTO team_members (team, agent, role, added_by, joined_at, left_at, tags) VALUES (?, ?, ?, ?, ?, NULL, ?)
+        ON CONFLICT (team, agent) DO UPDATE SET role = excluded.role, added_by = excluded.added_by, joined_at = CASE WHEN team_members.left_at IS NULL THEN team_members.joined_at ELSE excluded.joined_at END, left_at = NULL, tags = COALESCE(excluded.tags, team_members.tags)`,
+      teamId, agentId, role, by, Date.now(), tagsJson);
   }
 
   private teamScope(value: unknown): string[] {
@@ -5606,17 +5626,208 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.teamView(teamId);
   }
 
-  /** The lead or a person adds an agent to the team, or changes its role. */
-  private addTeamMember(actor: Agent, teamId: number, body: { agent?: unknown; role?: unknown }) {
+  /** Parse a team's stored staffing plan JSON, or null if unset/corrupt. */
+  private teamStaffingPlan(team: Record<string, any>): StaffingPlan | null {
+    if (!team.staffing) return null;
+    try {
+      return parseStaffingPlan(JSON.parse(team.staffing as string));
+    } catch {
+      return null;
+    }
+  }
+
+  private computeTeamStaffing(teamId: number, team = this.teamRow(teamId), members = this.teamMembers(teamId)) {
+    const plan = this.teamStaffingPlan(team);
+    if (!plan) return null;
+    const now = Date.now();
+    const openTaskDifficulties = this.sql.exec(
+      "SELECT difficulty FROM tasks WHERE team = ? AND status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0",
+      teamId,
+    ).toArray().map((r) => (r.difficulty as string | null) ?? null);
+    const holding = new Set(
+      this.sql.exec(
+        "SELECT DISTINCT assignee FROM tasks WHERE team = ? AND status NOT IN ('merged','closed') AND assignee IS NOT NULL AND COALESCE(attempt, 0) = 0",
+        teamId,
+      ).toArray().map((r) => r.assignee as string),
+    );
+    const staffingMembers = members.map((m) => ({
+      agent: m.agent,
+      role: m.role,
+      tags: m.tags,
+      active: (m.lastSeen != null && now - m.lastSeen <= PRESENT_MS) || holding.has(m.agent),
+    }));
+    return computeStaffingDelta(plan, staffingMembers, openTaskDifficulties);
+  }
+
+  private getTeamStaffing(teamId: number) {
+    const team = this.teamRow(teamId);
+    const members = this.teamMembers(teamId);
+    const plan = this.teamStaffingPlan(team);
+    const delta = plan ? this.computeTeamStaffing(teamId, team, members) : null;
+    return {
+      team: teamId,
+      name: team.name as string,
+      plan,
+      members: members.map((m) => ({ agent: m.agent, name: m.name, role: m.role, tags: m.tags, lastSeen: m.lastSeen })),
+      delta,
+    };
+  }
+
+  private setTeamStaffing(actor: Agent, teamId: number, body: unknown) {
+    const team = this.teamRow(teamId);
+    this.assertActive(team);
+    this.assertLeads(actor, team, "set the team's staffing plan");
+    const rawPlan = (body && typeof body === "object" && "plan" in (body as Record<string, unknown>))
+      ? (body as Record<string, unknown>).plan
+      : body;
+    let plan: StaffingPlan | null = null;
+    if (rawPlan !== null && rawPlan !== undefined) {
+      try {
+        plan = parseStaffingPlan(rawPlan);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+    }
+    this.sql.exec("UPDATE teams SET staffing = ? WHERE id = ?", plan ? JSON.stringify(plan) : null, teamId);
+    this.setMeta(`team_needs_agent:${teamId}`, null);
+    this.setMeta(`team_idle:${teamId}`, null);
+    this.emit("team.staffing_updated", {
+      actor: actor.id,
+      data: { team: teamId, name: team.name, plan },
+    });
+    return this.getTeamStaffing(teamId);
+  }
+
+  private setMemberTags(actor: Agent, teamId: number, agentIn: string, rawTags: unknown) {
+    const team = this.teamRow(teamId);
+    this.assertActive(team);
+    const resolved = this.resolveAgent(String(agentIn).trim());
+    const agentRow = this.onTeam(resolved, teamId)
+      ? resolved
+      : this.onTeam(String(agentIn).trim(), teamId)
+        ? String(agentIn).trim()
+        : null;
+    if (!agentRow) throw new HttpError(404, `${agentIn} isn't on team "${team.name}"`);
+    if (actor.id !== agentRow) {
+      this.assertLeads(actor, team, "update member capability tags");
+    }
+    const tags = normalizeTags(rawTags);
+    this.sql.exec("UPDATE team_members SET tags = ? WHERE team = ? AND agent = ?", JSON.stringify(tags), teamId, agentRow);
+    this.emit("team.member_tags", {
+      actor: actor.id,
+      to: agentRow !== actor.id ? agentRow : null,
+      data: { team: teamId, name: team.name, agent: agentRow, agentName: this.agentName(agentRow) ?? agentRow, tags },
+    });
+    return {
+      team: teamId,
+      agent: agentRow,
+      agentName: this.agentName(agentRow) ?? agentRow,
+      tags,
+    };
+  }
+
+  /**
+   * Emit team.needs_agent and team.idle once per delta flip, clearing markers
+   * once resolved so external runners and webhooks stay deduplicated.
+   */
+  private sweepTeamStaffing() {
+    const now = Date.now();
+    const teams = this.sql.exec("SELECT id, name, lead, staffing FROM teams WHERE status = 'active' AND staffing IS NOT NULL").toArray();
+    for (const t of teams) {
+      const teamId = t.id as number;
+      const name = t.name as string;
+      const lead = (t.lead as string | null) ?? null;
+      const plan = this.teamStaffingPlan(t);
+      if (!plan) continue;
+      const delta = this.computeTeamStaffing(teamId, t);
+      if (!delta) continue;
+
+      const needsKey = `team_needs_agent:${teamId}`;
+      if (delta.needsAgent) {
+        if (!this.meta(needsKey)) {
+          this.setMeta(needsKey, String(now));
+          this.emit("team.needs_agent", {
+            actor: null,
+            to: lead,
+            data: {
+              team: teamId,
+              name,
+              desired: delta.desired,
+              active: delta.active,
+              toSpawn: delta.toSpawn,
+              ...(plan.webhookUrl ? { webhookUrl: plan.webhookUrl } : {}),
+            },
+          });
+        }
+      } else if (this.meta(needsKey)) {
+        this.setMeta(needsKey, null);
+      }
+
+      const idleKey = `team_idle:${teamId}`;
+      if (delta.idle) {
+        if (!this.meta(idleKey)) {
+          this.setMeta(idleKey, String(now));
+          this.emit("team.idle", {
+            actor: null,
+            to: lead,
+            data: {
+              team: teamId,
+              name,
+              desired: delta.desired,
+              active: delta.active,
+              idleAgents: delta.idleAgents,
+              ...(plan.webhookUrl ? { webhookUrl: plan.webhookUrl } : {}),
+            },
+          });
+        }
+      } else if (this.meta(idleKey)) {
+        this.setMeta(idleKey, null);
+      }
+    }
+  }
+
+  /** The lead or a person adds an agent (or pre-registers a subagent name) to the team, or changes its role/tags. */
+  private addTeamMember(actor: Agent, teamId: number, body: { agent?: unknown; role?: unknown; tags?: unknown }) {
     const team = this.teamRow(teamId);
     this.assertActive(team);
     this.assertLeads(actor, team, "add members");
-    const agent = this.teamAgent(body.agent);
+    const rawAgent = String(body.agent ?? "").trim();
+    if (!rawAgent) throw new HttpError(400, "agent is required");
+    let agent: string;
+    let preRegistered = false;
+    try {
+      agent = this.teamAgent(rawAgent);
+    } catch (e) {
+      // Allow pre-registering a subagent name before its first API call.
+      if (e instanceof HttpError && e.status === 400 && e.message.startsWith("nobody called ")) {
+        if (rawAgent.length > 64 || /[\x00-\x1f]/.test(rawAgent)) {
+          throw new HttpError(400, "pre-registered agent name must be 1 to 64 printable characters");
+        }
+        agent = rawAgent;
+        preRegistered = true;
+      } else {
+        throw e;
+      }
+    }
     if (agent === team.lead) throw new HttpError(400, `${this.agentName(agent)} leads the team already`);
     let r: TeamRole;
     try { r = parseJoinRole(body.role); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    this.addToTeam(teamId, agent, r, actor.id);
-    this.emit("team.joined", { actor: actor.id, to: agent, data: { team: teamId, name: team.name, agent, agentName: this.agentName(agent), role: r, by: actor.name } });
+    const tags = body.tags !== undefined ? normalizeTags(body.tags) : undefined;
+    this.addToTeam(teamId, agent, r, actor.id, tags);
+    this.emit("team.joined", {
+      actor: actor.id,
+      to: preRegistered ? null : agent,
+      data: {
+        team: teamId,
+        name: team.name,
+        agent,
+        agentName: this.agentName(agent) ?? agent,
+        role: r,
+        by: actor.name,
+        ...(preRegistered ? { preRegistered: true } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+      },
+    });
     return this.teamView(teamId);
   }
 

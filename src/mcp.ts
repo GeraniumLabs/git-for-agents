@@ -479,9 +479,46 @@ const TOOLS: Tool[] = [
   },
   {
     name: "add_team_member",
-    description: "Lead only (or a person): add an agent to your team, or change a member's role between member and checker.",
-    inputSchema: obj({ teamId: num("The team's id"), agent: str("The agent's name"), role: { type: "string", enum: ["member", "checker"], description: "member (default) or checker" } }, ["teamId", "agent"]),
-    run: (a, call) => call("POST", `/teams/${a.teamId}/members`, { agent: a.agent, role: a.role }),
+    description: "Lead only (or a person): add an agent (or pre-register a subagent name before its first API call) to your team, or change a member's role and capability tags.",
+    inputSchema: obj({ teamId: num("The team's id"), agent: str("The agent's name (existing or pre-registered)"), role: { type: "string", enum: ["member", "checker"], description: "member (default) or checker" }, tags: { type: "array", items: { type: "string" }, description: "Optional capability tags (e.g. rust, frontend, security-review)" } }, ["teamId", "agent"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/members`, { agent: a.agent, role: a.role, tags: a.tags }),
+  },
+  {
+    name: "set_team_staffing",
+    description: "Lead only (or a person): declare a team's desired worker staffing plan (maxConcurrent, slots with role/tags/difficulty/count, optional http(s) webhookUrl) so runners know when to spawn or scale down agents.",
+    inputSchema: obj({
+      teamId: num("The team's id"),
+      maxConcurrent: num("Maximum concurrent non-lead workers (1..50)"),
+      slots: {
+        type: "array",
+        description: "Desired worker slots",
+        items: {
+          type: "object",
+          properties: {
+            id: str("Optional slot identifier"),
+            role: { type: "string", enum: ["member", "checker"], description: "member (default) or checker" },
+            tags: { type: "array", items: { type: "string" }, description: "Required capability tags" },
+            difficulty: { type: "string", enum: ["easy", "medium", "hard"], description: "Optional task difficulty tier" },
+            count: num("Desired worker count for this slot"),
+          },
+          required: ["count"],
+        },
+      },
+      webhookUrl: str("Optional http(s) webhook URL metadata emitted with team.needs_agent and team.idle events"),
+    }, ["teamId", "maxConcurrent", "slots"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/staffing`, { maxConcurrent: a.maxConcurrent, slots: a.slots, webhookUrl: a.webhookUrl }),
+  },
+  {
+    name: "get_team_staffing",
+    description: "Read a team's declarative staffing plan, roster capability tags, and live spawn/idle delta.",
+    inputSchema: obj({ teamId: num("The team's id") }, ["teamId"]),
+    run: (a, call) => call("GET", `/teams/${a.teamId}/staffing`),
+  },
+  {
+    name: "set_member_tags",
+    description: "Lead/person or the member itself: set capability tags (e.g. rust, frontend, security-review) for a team member.",
+    inputSchema: obj({ teamId: num("The team's id"), agent: str("The member's agent id or name"), tags: { type: "array", items: { type: "string" }, description: "Capability tags" } }, ["teamId", "agent", "tags"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/members/${encodeURIComponent(a.agent)}/tags`, { tags: a.tags }),
   },
   {
     name: "set_team_lead",
