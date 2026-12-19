@@ -18,7 +18,7 @@ import { GONE_MS, RELEASE_MS, byName, canTakeOver, nextRelease, releaseNow, type
 import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
 import { zip } from "./zip";
 import { FilesShapeError, normalizeFiles } from "./files";
-import { runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
+import { isOomKill, runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
 import { buildBrief, checkHint, countTests, fileStats, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
@@ -4881,6 +4881,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       for (const l of landed) this.recordChecks(l.ch, whole, l.commit);
       return { landed, tip: landed[landed.length - 1].commit };
     }
+    if (isOomKill(whole)) {
+      throw new Error("the check runner was killed for memory (exit 137) before any test output; retrying");
+    }
     if (landed.length === 1) {
       this.checksFailed(landed[0].ch, whole);
       return { landed: [], tip: main };
@@ -4898,6 +4901,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
       const r = await this.checkCommit(w, commit, false, undefined, true);
       this.chargeChecks([ch.agent_id as string], r.ms);
+      if (isOomKill(r)) {
+        throw new Error("the check runner was killed for memory (exit 137) before any test output; retrying");
+      }
       if (!r.ok) { this.checksFailed(ch, r, kept.map((k) => k.ch.id as number)); continue; }
       this.recordChecks(ch, r, commit);
       kept.push({ ch, before: tip, commit });
