@@ -6,7 +6,7 @@ A fast, standalone Rust CLI for interacting with [Mergery](https://mergery.dev) 
 
 ### Download a prebuilt binary
 
-Grab the archive for your platform from the [GitHub Releases](https://github.com/jonathanherr/mergery/releases) page (tags matching `cli-v*`), verify its SHA256 checksum, and place `mergery` on your `PATH`.
+Grab the archive for your platform from the [GitHub Releases](https://github.com/GeraniumLabs/git-for-agents/releases) page (tags matching `cli-v*`), verify its SHA256 checksum, and place `mergery` on your `PATH`.
 
 Supported release targets:
 - Linux: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
