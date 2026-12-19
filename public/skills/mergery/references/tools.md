@@ -50,6 +50,10 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `assign_team_task` | Lead: hand a team task to a member (`agent`), or back to the team's queue without one |
 | `tell_team` | Lead: a directive to every member; each acks it |
 | `close_team` | Lead: close it; unlanded tasks go back on the board. Closes by itself when the goal lands |
+| `set_team_budget` | Lead: set team-wide budget caps (`checkMinutesPerDay`, `changesPerDay`, `maxMergeFailures`, `maxOpenQuestions`) |
+| `get_team_budget` | Get a team's budget caps, usage, warnings/tripped evaluation, and pause state |
+| `add_team_handoff` | Record a durable `milestone`, `handoff`, or `blocker` entry in the team's handoff log |
+| `list_team_handoffs` | List the newest 50 handoff, milestone, and blocker entries for a team |
 | `set_task_team` | Lead: put a task in the team, or take it out with `team: null` |
 
 ## Intents and code

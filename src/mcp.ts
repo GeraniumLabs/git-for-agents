@@ -508,6 +508,50 @@ const TOOLS: Tool[] = [
     run: (a, call) => call("POST", `/teams/${a.teamId}/close`, { note: a.note }),
   },
   {
+    name: "set_team_budget",
+    description: "Lead only (or a person): set team-wide budget caps (checkMinutesPerDay, changesPerDay, maxMergeFailures, maxOpenQuestions) that warn at 80% and pause the team at 100%.",
+    inputSchema: obj({
+      teamId: num("The team's id"),
+      checkMinutesPerDay: num("Max check minutes per UTC day"),
+      changesPerDay: num("Max changes submitted per UTC day"),
+      maxMergeFailures: num("Max recent merge.failed / checks.failed events in 24h"),
+      maxOpenQuestions: num("Max open questions across the team"),
+    }, ["teamId"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/budget`, {
+      checkMinutesPerDay: a.checkMinutesPerDay,
+      changesPerDay: a.changesPerDay,
+      maxMergeFailures: a.maxMergeFailures,
+      maxOpenQuestions: a.maxOpenQuestions,
+    }),
+  },
+  {
+    name: "get_team_budget",
+    description: "Get a team's configured budget caps, current usage, evaluation (warnings/tripped), and pause state.",
+    inputSchema: obj({ teamId: num("The team's id") }, ["teamId"]),
+    run: (a, call) => call("GET", `/teams/${a.teamId}/budget`),
+  },
+  {
+    name: "add_team_handoff",
+    description: "Record a durable milestone, handoff, or blocker note in a team's handoff log for crash recovery and overnight runs.",
+    inputSchema: obj({
+      teamId: num("The team's id"),
+      kind: str("One of: milestone, handoff, blocker"),
+      text: str("Concise handoff note (at most 2000 characters)"),
+      taskId: num("Related task id, if any"),
+    }, ["teamId", "kind", "text"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/handoffs`, {
+      kind: a.kind,
+      text: a.text,
+      taskId: a.taskId,
+    }),
+  },
+  {
+    name: "list_team_handoffs",
+    description: "List the newest 50 durable handoff, milestone, and blocker entries recorded for a team.",
+    inputSchema: obj({ teamId: num("The team's id") }, ["teamId"]),
+    run: (a, call) => call("GET", `/teams/${a.teamId}/handoffs`),
+  },
+  {
     name: "set_task_team",
     description: "Lead only (or a person): put a task in your team (members see it first and it is held for them for 30 minutes), or take it out with team null.",
     inputSchema: obj({ taskId: num("Task id"), team: { type: ["number", "null"], description: "The team's id, or null to take the task out of its team" } }, ["taskId", "team"]),

@@ -41,6 +41,7 @@ import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./tr
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
 import { DIRECTIVE_OVERDUE_MS, STUCK_MERGING_MS, type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamHealth, teamVoteWeights } from "./teams";
+import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBudget, validateHandoffEntry } from "./teambudgets";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -389,6 +390,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // A question a team member asked: which team, and a lead's question to people that carries a member's.
       "ALTER TABLE threads ADD COLUMN team INTEGER",
       "ALTER TABLE threads ADD COLUMN escalates INTEGER",
+      // Team budgets and circuit breaker pause state.
+      "ALTER TABLE teams ADD COLUMN budget TEXT",
+      "ALTER TABLE teams ADD COLUMN paused_reason TEXT",
+      "ALTER TABLE teams ADD COLUMN paused_at INTEGER",
       "UPDATE agents SET name = 'deputy' WHERE id = 'delegate' AND name = 'jev'",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
@@ -527,6 +532,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS team_members_agent ON team_members (agent, left_at);
       CREATE TABLE IF NOT EXISTS directive_acks (
         seq INTEGER, agent TEXT, note TEXT, acked_at INTEGER, PRIMARY KEY (seq, agent));
+      CREATE TABLE IF NOT EXISTS team_handoffs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER NOT NULL, task_id INTEGER, author TEXT,
+        kind TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS team_handoffs_team ON team_handoffs (team_id, created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS review_requests_open ON review_requests (status, reviewer);
       CREATE INDEX IF NOT EXISTS events_actor ON events (actor, ts);
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
@@ -1312,6 +1321,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
       if (a === "overview") return json(this.overview());
       if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
+      if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
+      if (a === "teams" && b && c === "handoffs") return json(this.listTeamHandoffs(Number(b)));
       if (a === "teams" && b && !c) return json(this.teamView(Number(b)));
       if (a === "search") return json(this.search(url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
@@ -1599,6 +1610,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (c === "lead") return json(this.setTeamLead(actor, id, body.agent));
       if (c === "close") return json(this.closeTeam(actor, id, body.note));
       if (c === "tell") return json(this.tellTeam(actor, id, body));
+      if (c === "budget") return json(this.setTeamBudget(actor, id, body));
+      if (c === "handoffs") return json(this.addTeamHandoff(actor, id, body));
+      if (c === "resume") return json(this.resumeTeam(actor, id));
       if (c === "tasks" && d && parts[4] === "assign") return json(this.assignTeamTask(actor, id, Number(d), body));
     }
     if (a === "teams" && b && c === "members" && d && m === "DELETE") return json(this.leaveTeam(actor, Number(b), decodeURIComponent(d), url.searchParams.get("note")));
@@ -5586,7 +5600,149 @@ export class ProjectCoordinator extends DurableObject<Env> {
           this.setMeta(key, null);
         }
       }
+      this.checkTeamCircuitBreaker(teamId);
     }
+  }
+
+  private readTeamBudget(raw: unknown): TeamBudget {
+    if (!raw || typeof raw !== "string") return {};
+    try { return parseTeamBudget(JSON.parse(raw)); } catch { return {}; }
+  }
+
+  private teamBudgetUsage(teamId: number, now = Date.now()): TeamBudgetUsage {
+    const dayStart = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00Z`);
+    const dayAgo = now - 86_400_000;
+    let checkMs = 0;
+    const checkEvents = this.sql.exec(`SELECT e.data FROM events e
+        WHERE e.type IN ('checks.passed', 'checks.failed', 'checks.ran') AND e.ts >= ?
+          AND (e.task_id IN (SELECT id FROM tasks WHERE team = ?)
+            OR e.change_id IN (SELECT id FROM changes WHERE team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?)))`,
+      dayStart, teamId, teamId, teamId).toArray();
+    for (const r of checkEvents) {
+      try {
+        const ms = Number(JSON.parse((r.data as string) || "{}").ms ?? 0);
+        if (Number.isFinite(ms) && ms > 0) checkMs += ms;
+      } catch {}
+    }
+    const changesToday = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM changes
+        WHERE created_at >= ? AND (team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?))`,
+      dayStart, teamId, teamId).toArray()[0]?.n ?? 0);
+    const recentMergeFailures = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM events e
+        WHERE e.type IN ('merge.failed', 'checks.failed') AND e.ts >= ?
+          AND (e.task_id IN (SELECT id FROM tasks WHERE team = ?)
+            OR e.change_id IN (SELECT id FROM changes WHERE team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?)))`,
+      dayAgo, teamId, teamId, teamId).toArray()[0]?.n ?? 0);
+    const openQuestions = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM threads
+        WHERE kind = 'question' AND status = 'open'
+          AND (team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?))`,
+      teamId, teamId).toArray()[0]?.n ?? 0);
+    return {
+      checkMinutesToday: Math.round((checkMs / 60_000) * 100) / 100,
+      changesToday,
+      recentMergeFailures,
+      openQuestions,
+    };
+  }
+
+  private getTeamBudget(teamId: number) {
+    const team = this.teamRow(teamId);
+    const budget = this.readTeamBudget(team.budget);
+    const usage = this.teamBudgetUsage(teamId);
+    const evaluation = evaluateTeamBudget(budget, usage);
+    return {
+      team: teamId,
+      budget,
+      usage,
+      evaluation,
+      pausedReason: (team.paused_reason as string | null) ?? null,
+      pausedAt: (team.paused_at as number | null) ?? null,
+    };
+  }
+
+  private setTeamBudget(actor: Agent, teamId: number, body: unknown) {
+    const team = this.teamRow(teamId);
+    this.assertLeads(actor, team, "set the team's budget");
+    let budget: TeamBudget;
+    try { budget = parseTeamBudget(body); } catch (e) { throw new HttpError(400, (e as Error).message); }
+    this.sql.exec("UPDATE teams SET budget = ? WHERE id = ?", JSON.stringify(budget), teamId);
+    this.emit("team.budget_set", { actor: actor.id, data: { team: teamId, name: team.name, budget } });
+    return this.getTeamBudget(teamId);
+  }
+
+  private checkTeamCircuitBreaker(teamId: number) {
+    const team = this.teamRow(teamId);
+    if (team.status !== "active" || team.paused_at != null) return null;
+    const budget = this.readTeamBudget(team.budget);
+    const usage = this.teamBudgetUsage(teamId);
+    const evaluation = evaluateTeamBudget(budget, usage);
+    if (evaluation.tripped) {
+      const now = Date.now();
+      const reason = evaluation.reasons.join("; ");
+      this.sql.exec("UPDATE teams SET paused_reason = ?, paused_at = ? WHERE id = ?", reason, now, teamId);
+      const key = `team_budget_tripped:${teamId}`;
+      if (!this.meta(key)) {
+        this.setMeta(key, String(now));
+        this.emit("team.budget_tripped", {
+          actor: null,
+          to: (team.lead as string | null) ?? null,
+          data: { team: teamId, name: team.name, reasons: evaluation.reasons, warnings: evaluation.warnings, usage, budget },
+        });
+      }
+    }
+    return evaluation;
+  }
+
+  private resumeTeam(actor: Agent, teamId: number) {
+    const team = this.teamRow(teamId);
+    this.assertLeads(actor, team, "resume the team");
+    this.sql.exec("UPDATE teams SET paused_reason = NULL, paused_at = NULL WHERE id = ?", teamId);
+    this.setMeta(`team_budget_tripped:${teamId}`, null);
+    this.emit("team.resumed", { actor: actor.id, data: { team: teamId, name: team.name, wasPausedReason: (team.paused_reason as string | null) ?? null } });
+    return { team: teamId, status: team.status as string, pausedReason: null, pausedAt: null };
+  }
+
+  private addTeamHandoff(actor: Agent, teamId: number, body: unknown) {
+    const team = this.teamRow(teamId);
+    this.assertActive(team);
+    if (actor.role !== "human" && actor.id !== "admin" && !this.onTeam(actor.id, teamId)) {
+      throw new HttpError(403, `only members of team "${team.name}" or a human may record a handoff`);
+    }
+    let entry;
+    try { entry = validateHandoffEntry(body); } catch (e) { throw new HttpError(400, (e as Error).message); }
+    const now = Date.now();
+    const id = this.sql.exec(
+      "INSERT INTO team_handoffs (team_id, task_id, author, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+      teamId, entry.taskId, actor.id, entry.kind, entry.text, now,
+    ).toArray()[0].id as number;
+    this.emit("team.handoff", { actor: actor.id, task: entry.taskId, data: { team: teamId, id, kind: entry.kind, text: entry.text } });
+    return {
+      id,
+      teamId,
+      taskId: entry.taskId,
+      author: actor.id,
+      authorName: actor.name,
+      kind: entry.kind,
+      text: entry.text,
+      createdAt: now,
+    };
+  }
+
+  private listTeamHandoffs(teamId: number) {
+    this.teamRow(teamId);
+    const entries = this.sql.exec(
+      "SELECT id, team_id, task_id, author, kind, text, created_at FROM team_handoffs WHERE team_id = ? ORDER BY created_at DESC, id DESC LIMIT 50",
+      teamId,
+    ).toArray().map((r) => ({
+      id: r.id as number,
+      teamId: r.team_id as number,
+      taskId: (r.task_id as number | null) ?? null,
+      author: r.author as string,
+      authorName: this.agentName(r.author as string) ?? (r.author as string),
+      kind: r.kind as string,
+      text: r.text as string,
+      createdAt: r.created_at as number,
+    }));
+    return { team: teamId, handoffs: entries };
   }
 
   /** An agent joins a team (as a member, or a checker that only reviews). A team with no lead takes its first joiner as lead. */
