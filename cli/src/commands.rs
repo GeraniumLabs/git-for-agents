@@ -401,14 +401,20 @@ pub fn handle_whoami(client: &MergeryClient) -> Result<()> {
         } else {
             println!("Todo ({}):", todo.len());
             for item in todo {
-                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("item");
-                let msg = item
-                    .get("summary")
-                    .or_else(|| item.get("title"))
-                    .or_else(|| item.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                println!("  - [{kind}] {msg}");
+                match item {
+                    Value::String(s) => println!("  - {s}"),
+                    Value::Object(_) => {
+                        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("item");
+                        let msg = item
+                            .get("summary")
+                            .or_else(|| item.get("title"))
+                            .or_else(|| item.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        println!("  - [{kind}] {msg}");
+                    }
+                    other => println!("  - {other}"),
+                }
             }
         }
     }

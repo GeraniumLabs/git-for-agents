@@ -48,7 +48,8 @@ impl MergeryClient {
         let req = self
             .http
             .post(self.config.mcp_url())
-            .header(CONTENT_TYPE, "application/json");
+            .header(CONTENT_TYPE, "application/json")
+            .header("Accept", "application/json, text/event-stream");
         let req = self.with_auth(req)?;
         let res = req
             .json(&body)
