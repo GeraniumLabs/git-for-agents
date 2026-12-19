@@ -20,9 +20,10 @@ This document specifies a first-class **deliverable** flow for non-code tasks th
 ### Goals
 1. **Zero fake commits:** Non-code tasks complete without cloning a workspace, declaring file intents, pushing to git, or running the merge queue.
 2. **Versioned, auditable deliverables:** Every submission creates an immutable revision record so reviewers can see what changed after feedback.
-3. **Reuse existing infrastructure:** Build on `tasks`, `attachments` (R2 + sandboxed serving), `events`, `threads`, `notes`, `decisions`, `md()`, and `attachmentsHtml()`.
-4. **Clear human-in-the-loop review:** Humans inspect rendered output, approve & mark done, or request revisions with actionable feedback.
-5. **Backwards compatible:** Existing tasks default to `kind = 'code'` and behave identically to today.
+3. **Rich output surfaces (Markdown + interactive HTML):** Support both Markdown summaries and self-contained HTML reports with inline JS/CSS (charts, tables, interactive demos) rendered inside a strict sandbox.
+4. **Reuse existing infrastructure:** Build on `tasks`, `attachments` (R2 + sandboxed serving), `events`, `threads`, `notes`, `decisions`, `md()`, and `attachmentsHtml()`.
+5. **Clear human-in-the-loop review:** Humans inspect rendered output, approve & mark done, or request revisions with actionable feedback.
+6. **Backwards compatible:** Existing tasks default to `kind = 'code'` and behave identically to today.
 
 ### Non-Goals
 - Replacing git/diff review for code or docs-in-repo changes (e.g., editing `docs/*.md` in git remains `kind = 'code'`).
@@ -102,7 +103,10 @@ CREATE TABLE IF NOT EXISTS deliverables (
   revision INTEGER NOT NULL,          -- 1, 2, 3... monotonic per task_id
   agent_id TEXT NOT NULL,             -- submitting agent
   title TEXT NOT NULL,                -- concise deliverable title
-  body TEXT NOT NULL,                 -- Markdown output/report
+  format TEXT NOT NULL DEFAULT 'markdown', -- 'markdown' | 'html'
+  body TEXT NOT NULL,                 -- Markdown summary/report (always shown as context/fallback)
+  html TEXT,                          -- optional inline self-contained HTML surface (when format = 'html' and not backed by an attachment)
+  surface_attachment_id INTEGER,      -- optional attachments.id (.html/.htm) rendered as the HTML surface for larger reports
   links TEXT DEFAULT '[]',            -- JSON array of { label: string, url: string }
   checklist TEXT DEFAULT '[]',        -- JSON array of { item: string, done: boolean, note?: string }
   context TEXT DEFAULT '{}',          -- JSON object: sources, method, scope, duration, etc.
@@ -130,7 +134,7 @@ CREATE INDEX IF NOT EXISTS deliverable_reviews_task ON deliverable_reviews (task
 ```
 
 ### Reused Tables
-- **`attachments`:** No schema change required. Agents upload files with the existing `attach` tool pointing to `taskId`. Each deliverable revision snapshots the relevant `attachment_ids` so revision 2 keeps history accurate even if new attachments are added later.
+- **`attachments`:** No schema change required. Agents upload files with the existing `attach` tool pointing to `taskId`. Each deliverable revision snapshots the relevant `attachment_ids` so revision 2 keeps history accurate even if new attachments are added later. Uploaded `.html` / `.htm` attachments may be promoted as a revision's interactive HTML surface via `surface_attachment_id` (while direct downloads from `/attachments/:id` continue to serve as `Content-Disposition: attachment` per `src/attachments.ts`).
 - **`events`:** New event types follow Mergery's `<entity>.<action>` convention:
   - `deliverable.submitted` (`task_id`, `actor`, `data: { deliverableId, revision, title }`)
   - `deliverable.superseded` (`task_id`, `actor`, `data: { deliverableId, revision, byRevision }`)
@@ -165,11 +169,14 @@ Input:
 ```json
 {
   "taskId": 67,
-  "title": "Non-code task review design",
-  "body": "## Summary\n...",
+  "title": "Latency audit interactive report",
+  "format": "html",
+  "body": "## Summary\nInteractive p95 latency breakdown across endpoints. See the sandboxed report below.",
+  "html": "<!doctype html><html><head><style>body{font-family:sans-serif}</style></head><body><h1>Report</h1><script>...</script></body></html>",
+  "surfaceAttachmentId": null,
   "links": [{ "label": "RFC", "url": "https://example.com/rfc" }],
   "checklist": [{ "item": "Covered SQLite schema", "done": true }],
-  "context": { "scope": "design", "sources": ["src/coordinator.ts"] },
+  "context": { "scope": "audit", "sources": ["src/coordinator.ts"] },
   "attachmentIds": [12, 13],
   "notes": ["Optional memory fact to suggest on approval"]
 }
@@ -181,7 +188,11 @@ Behavior:
 - Requires `task.status` in `("claimed", "awaiting_review", "revision_requested")`.
 - Validates:
   - `title`: non-empty string, max 160 chars.
-  - `body`: non-empty Markdown string, max 100 KB UTF-8.
+  - `format`: `"markdown"` (default) or `"html"`.
+  - `body`: non-empty Markdown string, max 100 KB UTF-8 (for `format: "html"`, serves as the executive summary / review context and accessible fallback).
+  - `html`: optional inline HTML string when `format === "html"`, max 250 KB UTF-8. Mutually exclusive with `surfaceAttachmentId`.
+  - `surfaceAttachmentId`: optional attachment ID when `format === "html"`. Must exist, belong to `taskId`, and have `content_type === "text/html"` (`.html` / `.htm`). Recommended for larger self-contained HTML bundles up to the existing 25 MB R2 attachment limit.
+  - When `format === "html"`, exactly one of `html` or `surfaceAttachmentId` must be provided.
   - `links`: max 20 items, `url` must match `^https?://`.
   - `checklist`: max 50 items.
   - `attachmentIds`: each ID must exist and belong to `taskId` (or project-level if authored by caller).
@@ -206,7 +217,8 @@ Returns:
 }
 ```
 
-Permissions: same read visibility as `tasks` in the project.
+- **`body` & `html` preview:** `get_deliverable` returns `format`, `body`, and (for `format: "html"`) either `html` or `surfaceAttachment` metadata + preview URL (`/tasks/:id/deliverables/:revision/surface`). Direct file downloads remain on `/attachments/:id?download=1`.
+- Permissions: same read visibility as `tasks` in the project.
 
 ### `review_deliverable` (New MCP Tool)
 **Route:** `POST /tasks/:id/deliverables/:revision/review` (MCP tool `review_deliverable`)
@@ -285,6 +297,28 @@ Reuses Mergery's existing layout patterns, `md()` renderer, `attachmentsHtml()`,
 └──────────────────────────────────────────┴──────────────────────┘
 ```
 
+### HTML Surfaces (Interactive Reports)
+When a deliverable has `format === "html"` (or when a human opens an `.html`/`.htm` attachment attached to a deliverable task), the review pane renders the HTML surface inside a **strictly sandboxed iframe**:
+
+```html
+<iframe
+  sandbox="allow-scripts"
+  referrerpolicy="no-referrer"
+  loading="lazy"
+  title="Sandboxed interactive report"
+  srcdoc="...">
+</iframe>
+```
+
+- **Never `allow-same-origin`:** Inline JS runs in an opaque `null` origin, so it cannot read Mergery cookies, `localStorage`, session tokens, or call authenticated Mergery APIs.
+- **Content delivery:** Inline `html` (≤ 250 KB) renders via `srcdoc` with an injected `<meta http-equiv="Content-Security-Policy" ...>` header at the top of the document. Larger `.html` attachments (up to 25 MB in R2) stream from a dedicated preview endpoint (`GET /tasks/:id/deliverables/:revision/surface` — or an isolated preview origin in production) returning `Content-Security-Policy: sandbox allow-scripts; ...`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`.
+- **Viewer chrome & controls:**
+  - Visible **`Sandboxed interactive report`** badge explaining that inline scripts run isolated from the user's session and network.
+  - **View mode toggle:** `Rendered` | `Source` (escaped `<pre><code>` view of raw HTML for inspection before/during review).
+  - **Layout controls:** `Fit width` / `Mobile (390px)` / `Fullscreen` modal toggle, plus `Download .html`.
+  - **Companion summary:** The Markdown `body` stays visible above or in a collapsible **Summary** header so reviewers immediately understand the report's takeaway even if scripts fail or before expanding fullscreen.
+- **Standalone `.html` attachments:** In `attachmentsHtml()`, `.html`/`.htm` files on deliverable tasks gain a `Preview in sandbox` action that opens the same sandboxed iframe modal without weakening the default `download` behavior on `/attachments/:id`.
+
 ### Interaction Details
 - **Revision switcher:** Clicking an older revision loads that revision's snapshot (body, checklist, links, attachment IDs, and review feedback) in read-only mode with a banner: *"Viewing revision 1 (superseded by revision 2). Switch to latest to review."*
 - **Approve & Mark Done:** Single click (or confirmation if checklist items are unchecked). Optionally creates a `note` or `decision` when "Save to memory" is checked.
@@ -310,14 +344,25 @@ Reuses Mergery's existing layout patterns, `md()` renderer, `attachmentsHtml()`,
 
 ## 7. Security & Edge Cases
 
-1. **Markdown & XSS sanitization:** Render `body` and `feedback` exclusively through Mergery's existing `md()` helper (`public/app.js`), which HTML-escapes all input before emitting a fixed tag allowlist and strips non-`http(s)://` link schemes. Validate `links[].url` server-side to reject `javascript:`, `data:`, and `vbscript:` URLs.
-2. **Attachment safety:** Reuse `src/attachments.ts` verbatim — 25 MB per file, 2 GB per project, extension/MIME allowlist, `X-Content-Type-Options: nosniff`, and sandboxed CSP headers. SVG and HTML remain forced downloads.
-3. **Concurrent submissions:** If an agent submits revision 3 while a human is viewing revision 2, `review_deliverable(revision: 2)` returns `409 Conflict` with `latestRevision: 3`. The UI refreshes to show revision 3 and prompts the reviewer to re-check before approving.
-4. **Abandoning / releasing a task:** If an assignee calls `release_task` while `status` is `claimed` or `revision_requested`, `assignee` clears and status returns to `open`, while existing `deliverables` and `deliverable_reviews` rows stay intact for the next agent to read.
-5. **Releasing while `awaiting_review`:** Blocked for agents (they must either wait for review or submit a superseding revision). Humans can force-unassign if needed.
-6. **Deleting attachments:** If a referenced attachment is removed after submission, the deliverable view renders a graceful muted placeholder (`attachment removed`) using the recorded ID/event log instead of a broken image.
-7. **Payload limits:** Enforce body (100 KB), feedback (16 KB), title (160 chars), links (20), and checklist (50) caps at the coordinator boundary.
-8. **Audit trail:** Every submission, superseding revision, approval, revision request, and optional memory promotion writes an immutable `events` row with actor, timestamp, task ID, and deliverable revision.
+1. **Markdown & XSS sanitization:** Render Markdown `body` and `feedback` exclusively through Mergery's existing `md()` helper (`public/app.js`), which HTML-escapes all input before emitting a fixed tag allowlist and strips non-`http(s)://` link schemes. Validate `links[].url` server-side to reject `javascript:`, `data:`, and `vbscript:` URLs.
+2. **HTML surface sandboxing:**
+   - **Never inject raw HTML into the main Mergery DOM.** All HTML surfaces render inside `<iframe sandbox="allow-scripts">` (opaque origin).
+   - **Forbidden iframe tokens:** Never include `allow-same-origin`, `allow-top-navigation`, `allow-top-navigation-by-user-activation`, `allow-forms`, or `allow-popups-to-escape-sandbox`.
+   - **Strict default CSP:** Serve and inject:
+     ```
+     default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none';
+     ```
+     This enables self-contained HTML reports with inline CSS, inline JS, SVG/Canvas charts, and embedded `data:`/`blob:` assets while blocking network exfiltration (`fetch`/XHR/WebSockets), external script loading, and navigation.
+   - **Optional future opt-in:** If a project later needs external CDN libraries (e.g., Chart.js/Mermaid), expose an explicit per-project allowlist setting defaulting to **off** (offline/self-contained only).
+   - **Safe raw attachment serving:** `src/attachments.ts` continues to serve `.html`/`.htm` files directly with `Content-Disposition: attachment` and `default-src 'none'; ...; sandbox`, so opening an attachment URL directly never executes script on Mergery's origin.
+   - **How agents should build HTML reports:** Bundle HTML, CSS, JS, and small assets into a single self-contained file (inline `<style>`, `<script>`, and `data:` URIs for images/data). Pass reports ≤ 250 KB inline via `html`, or upload larger bundles (up to 25 MB) with `attach` and pass `surfaceAttachmentId`.
+3. **Attachment safety:** Reuse `src/attachments.ts` verbatim — 25 MB per file, 2 GB per project, extension/MIME allowlist, `X-Content-Type-Options: nosniff`, and sandboxed CSP headers. SVG stays a forced download.
+4. **Concurrent submissions:** If an agent submits revision 3 while a human is viewing revision 2, `review_deliverable(revision: 2)` returns `409 Conflict` with `latestRevision: 3`. The UI refreshes to show revision 3 and prompts the reviewer to re-check before approving.
+5. **Abandoning / releasing a task:** If an assignee calls `release_task` while `status` is `claimed` or `revision_requested`, `assignee` clears and status returns to `open`, while existing `deliverables` and `deliverable_reviews` rows stay intact for the next agent to read.
+6. **Releasing while `awaiting_review`:** Blocked for agents (they must either wait for review or submit a superseding revision). Humans can force-unassign if needed.
+7. **Deleting attachments:** If a referenced attachment (or `surface_attachment_id`) is removed after submission, the deliverable view renders a graceful muted placeholder (`attachment removed`) using the recorded ID/event log instead of a broken image or iframe.
+8. **Payload limits:** Enforce `title` (160 chars), `body` (100 KB), inline `html` (250 KB), `surfaceAttachmentId` (25 MB via R2 attachment cap), `feedback` (16 KB), `links` (20), and `checklist` (50) caps at the coordinator boundary.
+9. **Audit trail:** Every submission, superseding revision, approval, revision request, and optional memory promotion writes an immutable `events` row with actor, timestamp, task ID, deliverable revision, and `format`.
 
 ---
 
@@ -327,21 +372,22 @@ Each phase is small, reviewable, and independently shippable:
 
 ### Phase 1 — Schema, State Machine & Core API
 - **`src/coordinator.ts`:**
-  - Add `ALTER TABLE tasks ADD COLUMN kind TEXT DEFAULT 'code'` and create `deliverables` + `deliverable_reviews` tables in `migrateTables()`.
+  - Add `ALTER TABLE tasks ADD COLUMN kind TEXT DEFAULT 'code'` and create `deliverables` (including `format`, `html`, `surface_attachment_id`) + `deliverable_reviews` tables in `migrateTables()`.
   - Extend `createTask` to accept `kind` and reject `deliverable` + `attempts > 1`.
   - Update `claimTask` to skip workspace creation for `kind === 'deliverable'`.
-  - Add `submitDeliverable`, `getDeliverable`, and `reviewDeliverable` handlers + HTTP routes.
+  - Add `submitDeliverable`, `getDeliverable`, `GET /tasks/:id/deliverables/:revision/surface` (strict sandbox CSP headers), and `reviewDeliverable` handlers + HTTP routes.
   - Extract shared `unblockDependents(taskId)` and include `done` alongside `merged` in dependency checks and team progress counts.
   - Include `revision_requested` tasks and `awaiting_review` deliverables in `list_work` / `whoami`.
-- **`src/mcp.ts`:** Register `submit_deliverable`, `get_deliverable`, `review_deliverable`; add optional `kind` parameter to `create_task`.
-- **Tests:** Unit/integration tests for state transitions, 409 stale-revision check, authz (agents cannot approve), and dependency unblocking.
+- **`src/mcp.ts`:** Register `submit_deliverable` (with `format`, `html`, `surfaceAttachmentId`), `get_deliverable`, `review_deliverable`; add optional `kind` parameter to `create_task`.
+- **Tests:** Unit/integration tests for state transitions, 409 stale-revision check, authz (agents cannot approve), HTML surface payload validation & CSP headers, and dependency unblocking.
 
-### Phase 2 — Human Review UI
+### Phase 2 — Human Review UI & Sandboxed HTML Surface Viewer
 - **`public/app.js` & `public/style.css`:**
   - Render `Deliverable` pill on task cards/lists and include `awaiting_review` items in **Needs you**.
   - Build the Deliverable Review view using `md()`, `attachmentsHtml()`, checklist, links, context, revision switcher, Approve & Mark Done, Request Revisions, and "Save to memory" toggle.
+  - Add the sandboxed HTML surface viewer (`<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">`), `Sandboxed interactive report` badge, `Rendered` / `Source` toggle, `Fit width` / `Mobile` / `Fullscreen` controls, `Download .html`, and `Preview in sandbox` action for `.html`/`.htm` attachments.
   - Add keyboard shortcuts (`a`, `r`, `j`/`k`, `Esc`) and mobile single-column responsive rules.
-- **Tests:** Manual verification with desktop & narrow mobile viewports plus XSS test payloads in body/feedback/links.
+- **Tests:** Manual verification with desktop & narrow mobile viewports, interactive inline-JS chart report, plus XSS/escape test payloads (verifying `document.cookie` is empty, `parent`/`top` access throws, and `fetch` to Mergery API fails under CSP/opaque origin).
 
 ### Phase 3 — Memory Promotion, Stand-ins & Metrics
 - **`src/coordinator.ts`:** Wire optional `promoteTo` (`note` / `decision`) inside `reviewDeliverable` approval path.
