@@ -58,6 +58,15 @@ const WARM_MS = 2 * 60_000;
 const OUTPUT_TAIL = 8000;
 const tail = (s: string) => (s.length > OUTPUT_TAIL ? `…\n${s.slice(-OUTPUT_TAIL)}` : s);
 
+/** True when a check run was killed for memory (exit 137) before producing any output beyond the `[Mergery]` header line(s). */
+export function isOomKill(r: Pick<CheckResult, "ok" | "exitCode" | "output">): boolean {
+  if (r.ok || r.exitCode !== 137) return false;
+  const lines = r.output.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && (lines[i].trim() === "" || lines[i].startsWith("[Mergery]"))) i++;
+  return i === lines.length;
+}
+
 /**
  * Run `command` over `code` (the files, or a branch the runner fetches) and
  * report. `secrets` become environment variables in the run; their values
