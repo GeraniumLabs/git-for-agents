@@ -2607,8 +2607,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const outdated = this.markOutdated(id, analysis.snapshot);
     this.emit("change.updated", { actor: actor.id, task: ch.task_id, change: id, data: { head: analysis.head, files: analysis.files, ...(via ? { via } : {}), ...(outdated.length ? { outdatedThreads: outdated } : {}) } });
     if (status === "review") {
-      this.requestReview(id, actor.id);
-      this.askAgainAfterRework(ch, actor);
+      if (this.approval(id).ok && !this.openContest(ch.task_id)) {
+        await this.maybeEnqueue(id);
+      } else {
+        this.requestReview(id, actor.id);
+        this.askAgainAfterRework(ch, actor);
+      }
     } else await this.enqueue(id);
     this.queueEvals(id);
     const contest = this.openContest(ch.task_id);

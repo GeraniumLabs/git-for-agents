@@ -2543,6 +2543,11 @@ test("a check command that can't run is the project's, not the change's; a rewor
   assert.match(stuck?.detail ?? "", /`definitely-not-a-tool` isn't installed/);
   await admin.req("POST", "/settings", { checks: { command: "true" } });
   assert.ok(!(await admin.req("GET", "/overview")).attention.some((i: any) => i.reason === "the check command can't run"), "fixing the command clears it");
+
+  // Updating at the same head after checks_failed, while jo's approval still holds, queues and merges it without asking for review again.
+  await ada.update(ch.id, "retry checks");
+  const landed = await until(ch.id, (c) => c.status === "merged");
+  assert.equal(landed.status, "merged");
 });
 
 test("changes that touch only no-review paths land once the checks pass; anything else still waits for review", { skip: !url, timeout: 120_000 }, async () => {
