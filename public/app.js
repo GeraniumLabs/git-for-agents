@@ -3207,6 +3207,8 @@ function describe(e) {
     case "team.lead": return ["", `${who} made ${esc(d.leadName)} the lead of team <a href="#teams/${d.team}">${esc(d.name)}</a>`];
     case "team.closed": return ["", `${who} closed team <a href="#teams/${d.team}">${esc(d.name)}</a>${d.note ? `: ${esc(d.note)}` : ""}${d.tasksBackOnBoard?.length ? ` (${d.tasksBackOnBoard.length} unlanded task${d.tasksBackOnBoard.length === 1 ? "" : "s"} back on the board)` : ""}`];
     case "team.scope_exceeded": return ["", `${who} declared ${d.paths.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ")} for task #${e.task_id}, outside team <a href="#teams/${d.team}">${esc(d.name)}</a>'s scope`];
+    case "team.member_stalled": return ["stale", `${esc(d.agentName ?? d.agent)} went quiet while holding ${d.holding?.map((n) => `task #${n}`).join(", ") || "work"} on team <a href="#teams/${d.team}">${esc(d.name)}</a>`];
+    case "team.directive_overdue": return ["directive", `Directive #${d.directive} to team <a href="#teams/${d.team}">${esc(d.name)}</a> is unacknowledged by ${esc((d.pendingAgents || []).join(", "))}`];
     case "task.team": return ["", d.team ? `${who} put task #${e.task_id} in team <a href="#teams/${d.team}">${esc(d.name ?? `#${d.team}`)}</a>` : `${who} took task #${e.task_id} out of its team`];
     case "directive.acked": return ["directive", `${who} acknowledged directive #${d.directive}${d.note ? `: “${esc(d.note)}”` : ""}`];
     case "agent.paused": return ["directive", `${who} paused ${to}: ${esc(d.reason)}`];
@@ -4124,9 +4126,12 @@ async function showTeam(id) {
   const steer = isHuman() && active;
   const members = t.roster.filter((m) => m.role !== "checker");
   const panel = (title, body, extra = "") => `<section class="panel"><div class="panel-head"><h2>${title}</h2>${extra}</div><div class="panel-body">${body}</div></section>`;
+  const h = t.health;
+  const hClass = h?.status === "stalled" ? "closed" : h?.status === "attention" ? "review" : "lvl";
+  const hBadge = h ? ` <span class="pill ${hClass}" title="${esc((h.reasons || []).join(" · ") || "All clear")}">${esc(h.status)}</span>` : "";
   host.innerHTML = `<div class="team-page">
     <p><a href="#teams">← All teams</a></p>
-    <h3>${esc(t.name)} ${active ? "" : `<span class="pill closed">closed</span>`}</h3>
+    <h3>${esc(t.name)} ${active ? hBadge : `<span class="pill closed">closed</span>`}</h3>
     <div class="meta">Goal ${t.goal ? `<a data-task="${t.goal.id}">#${t.goal.id} ${esc(t.goal.title)}</a> ${taskStatus(t.goal.status)}` : "none"}
       · led by ${t.lead ? who(t.lead) : "nobody yet"}${t.actingLead ? ` (quiet; ${who(t.actingLead)} is acting lead)` : ""}${t.person ? ` · works for ${esc(t.person)}` : ""}
       · started by ${who(t.createdBy)} ${ago(t.createdAt)} ago${t.closedAt ? ` · closed ${ago(t.closedAt)} ago${t.closedByName ? ` by ${esc(t.closedByName)}` : ""}${t.closeNote ? `: ${esc(t.closeNote)}` : ""}` : ""}</div>
