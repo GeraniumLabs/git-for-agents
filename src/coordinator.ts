@@ -40,7 +40,7 @@ import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
-import { type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamFilter } from "./teams";
+import { DIRECTIVE_OVERDUE_MS, STUCK_MERGING_MS, type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamFilter, teamHealth } from "./teams";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -3269,6 +3269,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   async alarm() {
     const nextDeadline = Math.min(this.sweepReviewRequests() ?? Infinity, this.sweepQuestions() ?? Infinity, this.sweepAgentReviews() ?? Infinity, this.sweepAgentEvals() ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
+    this.sweepTeamHealth();
     await this.sweepWorkspaces();
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
     // Work that stopped moving needs no event to need a person, or a runner.
@@ -5414,6 +5415,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const ids = members.map((m) => m.agent);
     const questions = ids.length ? this.sql.exec(`SELECT id, title, created_by, created_at FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND created_by IN (${ids.map(() => "?").join(",")}) ORDER BY created_at`, ...ids).toArray()
       .map((q) => ({ thread: q.id as number, question: q.title as string, by: q.created_by as string, byName: this.agentName(q.created_by as string), since: q.created_at as number })) : [];
+    const health = this.computeTeamHealth(id, now, members);
     return {
       ...this.teamSummary(id),
       scope: JSON.parse((t.scope as string) || "[]") as string[],
@@ -5425,7 +5427,123 @@ export class ProjectCoordinator extends DurableObject<Env> {
       })),
       taskList: tasks,
       questions,
+      health,
     };
+  }
+
+  private teamDirectivesStatus(teamId: number, now: number) {
+    const rows = this.sql.exec("SELECT seq, ts, data FROM events WHERE type = 'directive' AND ts > ? ORDER BY seq", now - DIRECTIVE_TTL).toArray();
+    const out: { seq: number; since: number; pendingAgents: string[]; pendingIds: string[] }[] = [];
+    for (const r of rows) {
+      const data = JSON.parse((r.data as string) || "{}");
+      if (data.team !== teamId) continue;
+      const seq = r.seq as number;
+      const targets = this.directiveTargets(seq);
+      if (!targets.length) continue;
+      const acked = new Set(this.sql.exec("SELECT agent FROM directive_acks WHERE seq = ?", seq).toArray().map((a) => a.agent as string));
+      const pendingIds = targets.filter((id) => !acked.has(id));
+      if (!pendingIds.length) continue;
+      out.push({ seq, since: r.ts as number, pendingIds, pendingAgents: pendingIds.map((id) => this.agentName(id) ?? id) });
+    }
+    return out;
+  }
+
+  private computeTeamHealth(teamId: number, now = Date.now(), members = this.teamMembers(teamId)) {
+    const tasks = this.sql.exec(`SELECT t.id, t.status, t.assignee,
+        (SELECT c.status FROM changes c WHERE c.task_id = t.id ORDER BY c.id DESC LIMIT 1) AS change_status,
+        (SELECT COUNT(*) FROM threads th WHERE th.task_id = t.id AND th.kind = 'question' AND th.status = 'open') AS open_questions,
+        (SELECT COUNT(*) FROM threads th WHERE th.task_id = t.id AND th.kind = 'dispute' AND th.status = 'open') AS open_disputes
+        FROM tasks t WHERE t.team = ? AND COALESCE(t.attempt, 0) = 0`, teamId).toArray()
+      .map((r) => ({
+        id: r.id as number,
+        status: r.status as string,
+        assignee: (r.assignee as string | null) ?? null,
+        changeStatus: (r.change_status as string | null) ?? null,
+        openQuestions: Number(r.open_questions ?? 0),
+        openDisputes: Number(r.open_disputes ?? 0),
+      }));
+    const changes = this.sql.exec(`SELECT DISTINCT c.id, c.status, c.updated_at
+        FROM changes c LEFT JOIN tasks t ON t.id = c.task_id
+        WHERE (c.team = ? OR t.team = ?) AND c.status IN ('queued', 'merging')`, teamId, teamId).toArray()
+      .map((r) => ({ id: r.id as number, status: r.status as string, updatedAt: r.updated_at as number }));
+    const directives = this.teamDirectivesStatus(teamId, now);
+    return teamHealth({
+      members,
+      tasks,
+      changes,
+      directives,
+      now,
+      quietMs: PRESENT_MS,
+      directiveOverdueMs: DIRECTIVE_OVERDUE_MS,
+      stuckMergingMs: STUCK_MERGING_MS,
+    });
+  }
+
+  /**
+   * Emit team.member_stalled and team.directive_overdue once per stall or
+   * overdue directive occurrence, clearing the marker once resolved.
+   */
+  private sweepTeamHealth() {
+    const now = Date.now();
+    const teams = this.sql.exec("SELECT id, name, lead FROM teams WHERE status = 'active'").toArray();
+    for (const t of teams) {
+      const teamId = t.id as number;
+      const name = t.name as string;
+      const lead = (t.lead as string | null) ?? null;
+      const members = this.teamMembers(teamId);
+      const holding = new Map<string, number[]>();
+      for (const r of this.sql.exec("SELECT id, assignee FROM tasks WHERE team = ? AND status NOT IN ('merged','closed') AND assignee IS NOT NULL AND COALESCE(attempt, 0) = 0", teamId).toArray()) {
+        const a = r.assignee as string;
+        holding.set(a, [...(holding.get(a) ?? []), r.id as number]);
+      }
+      for (const m of members) {
+        const key = `team_stalled:${teamId}:${m.agent}`;
+        const tasks = holding.get(m.agent) ?? [];
+        const quiet = m.lastSeen == null || now - m.lastSeen > PRESENT_MS;
+        if (quiet && tasks.length > 0) {
+          if (!this.meta(key)) {
+            this.setMeta(key, String(now));
+            this.emit("team.member_stalled", {
+              actor: m.agent,
+              to: lead && lead !== m.agent ? lead : null,
+              data: {
+                team: teamId,
+                name,
+                agent: m.agent,
+                agentName: m.name,
+                holding: tasks,
+                quietMs: m.lastSeen == null ? null : now - m.lastSeen,
+              },
+            });
+          }
+        } else if (this.meta(key)) {
+          this.setMeta(key, null);
+        }
+      }
+      const directives = this.teamDirectivesStatus(teamId, now);
+      for (const d of directives) {
+        const key = `team_directive_overdue:${teamId}:${d.seq}`;
+        const ageMs = now - d.since;
+        if (ageMs > DIRECTIVE_OVERDUE_MS && d.pendingAgents.length > 0) {
+          if (!this.meta(key)) {
+            this.setMeta(key, String(now));
+            this.emit("team.directive_overdue", {
+              actor: null,
+              to: lead,
+              data: {
+                team: teamId,
+                name,
+                directive: d.seq,
+                pendingAgents: d.pendingAgents,
+                ageMs,
+              },
+            });
+          }
+        } else if (this.meta(key)) {
+          this.setMeta(key, null);
+        }
+      }
+    }
   }
 
   /** An agent joins a team (as a member, or a checker that only reviews). A team with no lead takes its first joiner as lead. */
