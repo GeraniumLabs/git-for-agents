@@ -45,7 +45,121 @@ export type ReviewResult =
 export const CLAUDE_REVIEW_MODEL = "claude-opus-5-5";
 export const WORKERS_AI_REVIEW_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
 /** How much patch each model is shown. Claude has room for far more. */
-const PATCH_LIMIT = { claude: 400_000, "workers-ai": 60_000 } as const;
+const PATCH_LIMIT = { claude: 400_000, "workers-ai": 200_000 } as const;
+const MAX_CHUNKS = 4;
+
+const LOW_SIGNAL_NAMES = new Set([
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "Cargo.lock",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lockb",
+  "bun.lock",
+  "poetry.lock",
+]);
+
+export function isLowSignalFile(path: string): boolean {
+  const base = path.split("/").pop() ?? path;
+  if (LOW_SIGNAL_NAMES.has(base)) return true;
+  return /\.(min\.js|min\.css|map)$/i.test(base);
+}
+
+export function splitPatchByFile(patch: string): { path: string; text: string }[] {
+  if (!patch) return [];
+  const parts = patch.split(/(?=^diff --git )/m).filter((p) => p.length > 0);
+  if (parts.length === 1 && !parts[0].startsWith("diff --git ")) {
+    return [{ path: "", text: parts[0] }];
+  }
+  return parts.map((text) => {
+    const firstLine = text.split("\n", 1)[0];
+    const m = firstLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    return { path: m ? m[2] : "", text };
+  });
+}
+
+export function packPatchChunks(
+  patch: string,
+  limit: number,
+): { chunks: string[]; skipped: string[]; truncatedFiles: string[] } {
+  const files = splitPatchByFile(patch);
+  const chunks: string[] = [];
+  const skipped: string[] = [];
+  const truncatedFiles: string[] = [];
+  let current = "";
+
+  const flush = () => {
+    if (current.length > 0) {
+      chunks.push(current);
+      current = "";
+    }
+  };
+
+  for (const file of files) {
+    if (file.path && isLowSignalFile(file.path)) {
+      skipped.push(file.path);
+      continue;
+    }
+    if (file.text.length > limit) {
+      flush();
+      const label = file.path || "this file";
+      chunks.push(`${file.text.slice(0, limit)}\n… (the diff for ${label} is cut off here: ${file.text.length - limit} more characters)`);
+      truncatedFiles.push(file.path || "(diff)");
+      continue;
+    }
+    const sep = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
+    if (current.length > 0 && current.length + sep.length + file.text.length > limit) {
+      flush();
+    }
+    current += (current.length > 0 && !current.endsWith("\n") ? "\n" : "") + file.text;
+  }
+  flush();
+
+  return { chunks, skipped, truncatedFiles };
+}
+
+export function mergeReviewResults(results: ReviewResult[], totalChunks: number): ReviewResult {
+  const ok = results.filter((r): r is Extract<ReviewResult, { ok: true }> => r.ok);
+  const failed = results.filter((r): r is Extract<ReviewResult, { ok: false }> => !r.ok);
+  if (ok.length === 0) {
+    return failed[0] ?? { ok: false, reason: "No review chunks completed" };
+  }
+
+  const seen = new Map<string, ReviewComment>();
+  for (const r of ok) {
+    for (const c of r.comments) {
+      const key = `${c.path}\0${c.line ?? 0}\0${c.body}`;
+      const existing = seen.get(key);
+      if (existing) {
+        if (c.blocking) existing.blocking = true;
+      } else {
+        seen.set(key, { ...c });
+      }
+    }
+  }
+  const comments = [...seen.values()].slice(0, 20);
+
+  let verdict: "approve" | "request_changes" | "comment";
+  if (ok.some((r) => r.verdict === "request_changes") || comments.some((c) => c.blocking)) {
+    verdict = "request_changes";
+  } else if (ok.some((r) => r.verdict === "comment") || ok.length < totalChunks || failed.length > 0) {
+    verdict = "comment";
+  } else {
+    verdict = "approve";
+  }
+
+  const parts = ok.map((r) => r.body.trim()).filter(Boolean);
+  if (failed.length > 0) {
+    parts.push(`${failed.length} chunk(s) failed: ${failed.map((f) => f.reason).join("; ")}`);
+  }
+  return {
+    ok: true,
+    verdict,
+    body: parts.join("\n\n"),
+    comments,
+    model: ok[0].model,
+  };
+}
 
 const SYSTEM = `You review code changes for a software project where AI agents do most of the work. No other reviewer is around, so your review decides whether this change can land.
 Read the diff against what the task asked for and what the agent declared it would do.
@@ -98,18 +212,33 @@ export function numberPatch(patch: string): string {
   }).join("\n");
 }
 
-export function reviewPrompt(i: ReviewInput, limit: number): string {
-  const truncated = i.patch.length > limit;
-  const cut = truncated ? `${i.patch.slice(0, limit)}\n… (the diff is cut off here: ${i.patch.length - limit} more characters)` : i.patch;
+export interface ReviewPromptOptions {
+  skipped?: string[];
+  truncatedFiles?: string[];
+  chunkIndex?: number;
+  totalChunks?: number;
+  preChunked?: boolean;
+}
+
+export function reviewPrompt(i: ReviewInput, limit: number, opts?: ReviewPromptOptions): string {
+  const truncated = opts?.preChunked ? (opts.truncatedFiles?.length ?? 0) > 0 : i.patch.length > limit;
+  const cut = !opts?.preChunked && i.patch.length > limit
+    ? `${i.patch.slice(0, limit)}\n… (the diff is cut off here: ${i.patch.length - limit} more characters)`
+    : i.patch;
   const patch = numberPatch(cut);
+  const skipped = opts?.skipped ?? [];
+  const truncatedFiles = opts?.truncatedFiles ?? [];
   return [
     `Project: ${i.project}`,
     `Task: ${i.task.title}${i.task.description ? `\n${i.task.description}` : ""}`,
     `Change: ${i.title}${i.summary ? `\n${i.summary}` : ""}`,
     `Declared intent: ${i.intent || "(none)"}`,
     i.brief.length ? `Mergery's brief already notes:\n${i.brief.map((b) => `- ${b}`).join("\n")}` : "",
+    opts?.totalChunks && opts.totalChunks > 1 ? `Reviewing chunk ${(opts.chunkIndex ?? 0) + 1} of ${opts.totalChunks}.` : "",
+    skipped.length ? `Skipped low-signal files (not shown in diff): ${skipped.join(", ")}` : "",
+    truncatedFiles.length ? `Truncated files (too large for a single chunk): ${truncatedFiles.join(", ")}` : "",
     truncated ? "The diff below is truncated, so don't approve: comment on what you saw and say the rest needs a look." : "",
-    `Diff (each line starts with its line number in the new file; removed lines have none):\n${patch}`,
+    patch ? `Diff (each line starts with its line number in the new file; removed lines have none):\n${patch}` : "Diff: (no high-signal diff lines to show)",
   ].filter(Boolean).join("\n\n");
 }
 
@@ -137,10 +266,7 @@ export function parseReview(raw: unknown, files: string[], truncated: boolean, m
   return { ok: true, verdict, body, comments, model };
 }
 
-export async function reviewChange(m: ReviewModel, i: ReviewInput): Promise<ReviewResult> {
-  const limit = PATCH_LIMIT[m.kind];
-  const prompt = reviewPrompt(i, limit);
-  const truncated = i.patch.length > limit;
+async function runReviewCall(m: ReviewModel, prompt: string, files: string[], truncated: boolean): Promise<ReviewResult> {
   if (m.kind === "claude") {
     const client = new Anthropic({ apiKey: m.apiKey, baseURL: m.baseURL });
     try {
@@ -158,7 +284,7 @@ export async function reviewChange(m: ReviewModel, i: ReviewInput): Promise<Revi
       if (res.stop_reason === "max_tokens") return { ok: false, reason: "Claude ran out of room before finishing the review" };
       const text = res.content.find((b) => b.type === "text");
       if (!text || text.type !== "text") return { ok: false, reason: "Claude returned no review" };
-      return parseReview(JSON.parse(text.text), i.files, truncated, "Claude");
+      return parseReview(JSON.parse(text.text), files, truncated, "Claude");
     } catch (e) {
       if (e instanceof SyntaxError) return { ok: false, reason: "Claude's review wasn't valid JSON" };
       if (e instanceof Anthropic.APIError) return { ok: false, reason: `Claude unavailable (${e.status ?? "network"}: ${e.message.slice(0, 80)})` };
@@ -169,11 +295,54 @@ export async function reviewChange(m: ReviewModel, i: ReviewInput): Promise<Revi
     const out = await m.ai.run(WORKERS_AI_REVIEW_MODEL as any, {
       messages: [{ role: "system", content: SYSTEM }, { role: "user", content: prompt }],
       response_format: { type: "json_schema", json_schema: SCHEMA },
-      max_tokens: 4096,
+      max_tokens: 8192,
     } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "review" } } } : undefined) as { response?: unknown };
     const raw = typeof out?.response === "string" ? JSON.parse(out.response) : out?.response;
-    return parseReview(raw, i.files, truncated, "Workers AI");
+    return parseReview(raw, files, truncated, "Workers AI");
   } catch (e: any) {
     return { ok: false, reason: `Workers AI unavailable (${String(e?.message ?? e).slice(0, 80)})` };
   }
+}
+
+export async function reviewChange(m: ReviewModel, i: ReviewInput): Promise<ReviewResult> {
+  const limit = PATCH_LIMIT[m.kind];
+  const { chunks, skipped, truncatedFiles } = packPatchChunks(i.patch, limit);
+
+  if (chunks.length <= 1) {
+    const chunk = chunks[0] ?? "";
+    const truncated = truncatedFiles.length > 0;
+    const prompt = reviewPrompt(
+      { ...i, patch: chunk },
+      limit,
+      { skipped, truncatedFiles, preChunked: true },
+    );
+    return runReviewCall(m, prompt, i.files, truncated);
+  }
+
+  const toReview = chunks.slice(0, MAX_CHUNKS);
+  const unreviewed = chunks.slice(MAX_CHUNKS);
+  const unreviewedFiles = unreviewed.flatMap((c) => splitPatchByFile(c).map((f) => f.path).filter(Boolean));
+  const results: ReviewResult[] = [];
+  for (let idx = 0; idx < toReview.length; idx++) {
+    const chunkTruncatedFiles = truncatedFiles.filter((f) => toReview[idx].includes(`diff for ${f} is cut off`));
+    const prompt = reviewPrompt(
+      { ...i, patch: toReview[idx] },
+      limit,
+      { skipped: idx === 0 ? skipped : [], truncatedFiles: chunkTruncatedFiles, chunkIndex: idx, totalChunks: chunks.length, preChunked: true },
+    );
+    results.push(await runReviewCall(m, prompt, i.files, chunkTruncatedFiles.length > 0));
+  }
+
+  const merged = mergeReviewResults(results, chunks.length);
+  if (merged.ok && unreviewed.length > 0) {
+    const note = unreviewedFiles.length
+      ? `Unreviewed files (exceeded ${MAX_CHUNKS}-chunk limit): ${unreviewedFiles.join(", ")}`
+      : `${unreviewed.length} additional chunk(s) were not reviewed (exceeded ${MAX_CHUNKS}-chunk limit).`;
+    return {
+      ...merged,
+      verdict: merged.verdict === "approve" ? "comment" : merged.verdict,
+      body: merged.body ? `${merged.body}\n\n${note}` : note,
+    };
+  }
+  return merged;
 }

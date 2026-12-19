@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { numberPatch, parseReview, reviewPrompt } from "../src/reviewer";
+import {
+  isLowSignalFile,
+  mergeReviewResults,
+  numberPatch,
+  packPatchChunks,
+  parseReview,
+  reviewPrompt,
+  splitPatchByFile,
+} from "../src/reviewer";
 
 const input = { title: "Trim titles", summary: "", task: { title: "Trim titles", description: "Strip spaces" }, intent: "trim (src/db.js)", files: ["src/db.js"], patch: "x".repeat(100), brief: [], project: "p" };
 
@@ -43,4 +51,102 @@ test("a summary that only repeats the verdict is replaced with a sentence", () =
 test("a request for changes with nothing blocking is only a comment", () => {
   const r = parseReview({ verdict: "request_changes", summary: "various improvements", comments: [{ path: "src/db.js", line: 2, body: "maybe", blocking: false }] }, ["src/db.js"], false, "m");
   assert.ok(r.ok && r.verdict === "comment");
+});
+
+test("splitPatchByFile splits multi-file diffs and falls back when there is no header", () => {
+  const multi = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "diff --git a/src/b.ts b/src/b.ts",
+    "--- a/src/b.ts",
+    "+++ b/src/b.ts",
+    "@@ -1 +1 @@",
+    "-c",
+    "+d",
+  ].join("\n");
+  const files = splitPatchByFile(multi);
+  assert.equal(files.length, 2);
+  assert.equal(files[0].path, "src/a.ts");
+  assert.match(files[0].text, /\+b/);
+  assert.equal(files[1].path, "src/b.ts");
+  assert.match(files[1].text, /\+d/);
+
+  assert.deepEqual(splitPatchByFile("raw diff text"), [{ path: "", text: "raw diff text" }]);
+  assert.deepEqual(splitPatchByFile(""), []);
+});
+
+test("isLowSignalFile identifies lockfiles, minified assets, and source maps", () => {
+  for (const p of [
+    "package-lock.json",
+    "web/package-lock.json",
+    "Cargo.lock",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "dist/app.min.js",
+    "styles/site.min.css",
+    "dist/app.js.map",
+  ]) {
+    assert.equal(isLowSignalFile(p), true, `expected ${p} to be low-signal`);
+  }
+  for (const p of ["src/reviewer.ts", "package.json", "cli/src/main.rs", "app.js", "styles.css"]) {
+    assert.equal(isLowSignalFile(p), false, `expected ${p} to be normal`);
+  }
+});
+
+test("packPatchChunks packs whole files, skips low-signal files, and flags oversized single files", () => {
+  const fileA = "diff --git a/src/a.ts b/src/a.ts\n" + "a".repeat(30);
+  const lock = "diff --git a/package-lock.json b/package-lock.json\n" + "l".repeat(200);
+  const fileB = "diff --git a/src/b.ts b/src/b.ts\n" + "b".repeat(30);
+  const packed = packPatchChunks([fileA, lock, fileB].join("\n"), 80);
+  assert.deepEqual(packed.skipped, ["package-lock.json"]);
+  assert.deepEqual(packed.truncatedFiles, []);
+  assert.equal(packed.chunks.length, 2);
+  assert.match(packed.chunks[0], /src\/a\.ts/);
+  assert.doesNotMatch(packed.chunks[0], /src\/b\.ts/);
+  assert.match(packed.chunks[1], /src\/b\.ts/);
+
+  const huge = "diff --git a/src/big.ts b/src/big.ts\n" + "x".repeat(200);
+  const packedHuge = packPatchChunks([fileA, huge].join("\n"), 100);
+  assert.deepEqual(packedHuge.truncatedFiles, ["src/big.ts"]);
+  assert.equal(packedHuge.chunks.length, 2);
+  assert.match(packedHuge.chunks[1], /diff for src\/big\.ts is cut off here/);
+});
+
+test("mergeReviewResults combines verdicts, deduplicates comments, and caps at 20", () => {
+  const approve1 = { ok: true as const, verdict: "approve" as const, body: "Chunk 1 ok.", comments: [], model: "m" };
+  const approve2 = { ok: true as const, verdict: "approve" as const, body: "Chunk 2 ok.", comments: [], model: "m" };
+  const comment = { ok: true as const, verdict: "comment" as const, body: "Unsure on chunk 2.", comments: [{ path: "a.ts", line: 1, body: "check", blocking: false }], model: "m" };
+  const reqChanges = { ok: true as const, verdict: "request_changes" as const, body: "Bug in chunk 2.", comments: [{ path: "a.ts", line: 1, body: "check", blocking: true }], model: "m" };
+
+  const allOk = mergeReviewResults([approve1, approve2], 2);
+  assert.ok(allOk.ok && allOk.verdict === "approve");
+  assert.equal(allOk.body, "Chunk 1 ok.\n\nChunk 2 ok.");
+
+  const withComment = mergeReviewResults([approve1, comment], 2);
+  assert.ok(withComment.ok && withComment.verdict === "comment");
+
+  const withReq = mergeReviewResults([approve1, reqChanges], 2);
+  assert.ok(withReq.ok && withReq.verdict === "request_changes");
+
+  const missingChunk = mergeReviewResults([approve1], 2);
+  assert.ok(missingChunk.ok && missingChunk.verdict === "comment");
+
+  const deduped = mergeReviewResults([comment, reqChanges], 2);
+  assert.ok(deduped.ok && deduped.comments.length === 1 && deduped.comments[0].blocking === true);
+
+  const manyComments = Array.from({ length: 25 }, (_, i) => ({ path: "a.ts", line: i + 1, body: `c${i}`, blocking: false }));
+  const capped = mergeReviewResults([{ ok: true, verdict: "comment", body: "many", comments: manyComments, model: "m" }], 1);
+  assert.ok(capped.ok && capped.comments.length === 20);
+});
+
+test("reviewPrompt notes skipped low-signal files without marking the diff truncated", () => {
+  const p = reviewPrompt(input, 1000, { skipped: ["package-lock.json"], preChunked: true });
+  assert.match(p, /Skipped low-signal files.*package-lock\.json/);
+  assert.doesNotMatch(p, /truncated, so don't approve/);
 });

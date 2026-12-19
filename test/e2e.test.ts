@@ -2932,3 +2932,56 @@ test("an agent team: the lead breaks down the goal, members see its tasks first,
   assert.equal(closed.status, "closed");
   assert.equal((await out.claim(sub.id)).task.team, null);
 });
+
+test("a team speaks to people through its lead, and its change needs one approval from outside the team", { skip: !url, timeout: 180_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-team2");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "agent teams, phase 2", files: SEED, requiredApprovals: 1 });
+  const lena = admin.as((await admin.addAgent("lena", "builder")).key);
+  const max = admin.as((await admin.addAgent("max", "builder")).key);
+  const outsider = admin.as((await admin.addAgent("rex", "reviewer")).key);
+  const team = await lena.req("POST", "/teams", { name: "db cleanup", goalTitle: "Tidy the database layer", goalDescription: "1. Trim titles\n2. Then indexes" });
+  const sub = await lena.req("POST", "/tasks", { title: "Trim titles", parent: team.goal.id });
+  await max.req("POST", `/teams/${team.id}/join`, {});
+
+  // A member's question goes to the lead, not to people.
+  const q = await max.req("POST", "/threads", { kind: "question", to: "humans", taskId: sub.id, body: "Trim or reject long titles?", default: "trim" });
+  assert.equal(q.routedTo.leadName, "lena");
+  assert.equal(q.to_agent, (await lena.me()).agent.id);
+  assert.match((await lena.me()).todo.join("\n"), /1 question from team "db cleanup" waits for you/);
+  const state = await admin.req("GET", "/state");
+  assert.ok(!(state.attention ?? []).some((i: any) => i.kind === "question"), "nothing reaches Needs a person yet");
+  const view1 = await admin.req("GET", `/teams/${team.id}`);
+  assert.match(view1.plan, /Trim titles/);
+  assert.deepEqual(view1.forLead.map((x: any) => x.thread), [q.id]);
+
+  // The lead asks people; their answer comes back to the member's question.
+  const up = await lena.req("POST", "/threads", { kind: "question", to: "humans", taskId: sub.id, body: "Trim or reject long titles? (from max)", escalates: q.id });
+  assert.equal(up.to_agent, "humans");
+  assert.equal(up.team, team.id);
+  await admin.req("POST", `/threads/${up.id}/posts`, { body: "Trim them" });
+  const back = await max.req("GET", `/threads/${q.id}`);
+  assert.equal(back.status, "answered");
+  assert.match(back.posts.at(-1).body, /answered: Trim them/);
+  const view2 = await admin.req("GET", `/teams/${team.id}`);
+  assert.equal(view2.forLead.length, 0, "an answered question no longer waits on the lead");
+
+  // The team's change: a teammate's approval counts half and isn't enough; an outside approval lands it.
+  const ws = (await max.claim(sub.id)).workspace.name;
+  await max.intent(sub.id, ["src/db.js"], "trim");
+  await max.write(ws, { "src/db.js": (await max.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  const ch = await max.submit(sub.id, "Trim titles", "Trim", { plan: ["trim"] });
+  const r1 = await lena.review(ch.id, "approve", "looks right");
+  assert.equal(r1.approval.outsideNeeded, true);
+  assert.equal(r1.approval.approvers[0].teammate, true);
+  assert.match(r1.next, /needs one approval from outside the team/);
+  const view3 = await admin.req("GET", `/teams/${team.id}`);
+  assert.equal(view3.changes[0].id, ch.id);
+  assert.equal(view3.changes[0].approval.outsideNeeded, true);
+  assert.equal(view3.changes[0].approval.approvers[0].teammate, true);
+  const r2 = await outsider.review(ch.id, "approve", "fine");
+  assert.equal(r2.approval.outsideNeeded, false);
+  assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
+});
