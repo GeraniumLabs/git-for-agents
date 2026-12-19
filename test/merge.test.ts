@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { diffFlat, mergeText, unifiedDiff } from "../src/gitops.ts";
+import { isMergeLockActive, MERGE_LOCK_MS } from "../src/mergelock.ts";
 
 const base = "a\nb\nc\nd\ne\n";
 
@@ -28,4 +29,13 @@ test("unifiedDiff marks added and removed lines", () => {
   const d = unifiedDiff("f.js", "one\ntwo\n", "one\nthree\n");
   assert.match(d, /^-two$/m);
   assert.match(d, /^\+three$/m);
+});
+
+test("isMergeLockActive treats stale mergingSince as dead and fresh ones as active", () => {
+  const now = 1_000_000_000;
+  assert.equal(isMergeLockActive(null, now), false);
+  assert.equal(isMergeLockActive(now, now), true);
+  assert.equal(isMergeLockActive(now - (MERGE_LOCK_MS - 1), now), true);
+  assert.equal(isMergeLockActive(now - MERGE_LOCK_MS, now), false);
+  assert.equal(isMergeLockActive(now - MERGE_LOCK_MS - 60_000, now), false);
 });

@@ -7,6 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import { DivergedError, WS_DEPTH, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } from "./paths";
+import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
 import { loginCommands } from "./gitlogin";
 import { contextBucket, artifactsNamespace, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
@@ -159,11 +160,6 @@ const CHECK_PASS_TTL_MS = 24 * 3_600_000;
 const SEED_BYTES = 64 * 1024 * 1024;
 /** Failed merge attempts before a change goes back to its author with merge.failed, instead of retrying forever. */
 const MERGE_ATTEMPTS = 5;
-/**
- * A Durable Object alarm is stopped after 15 minutes of wall time, and the merge queue runs in the
- * alarm. Checks in a merge pass must finish inside this, with time left to push main and record it.
- */
-const MERGE_PASS_MS = 13 * 60_000;
 /** A merge still "merging" this long after it started was cut off (the object restarted mid-merge): check main and finish it. */
 const MERGE_STALL_MS = 5 * 60_000;
 /** How long a workspace outlives the change that landed (or closed) it, before its Artifacts repo is deleted. */
@@ -298,7 +294,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private repos?: RepoStore;
   /** Long-polls waiting for events; each is woken only by events it would receive. */
   private waiters = new Set<{ wants: (e: LoomEvent) => boolean; wake: () => void }>();
-  private merging = false;
+  private mergingSince: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1069,6 +1065,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   async fetch(req: Request): Promise<Response> {
     try {
+      await this.ensureMergingAlarm().catch((e) => console.error("ensureMergingAlarm", e));
       const res = await this.route(req);
       // What a stand-in did is on record as the person's, through it.
       const acted = this.standinActs.get(req);
@@ -3273,11 +3270,19 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
     this.hooksSoon();
-    // Nothing is merging in this object right now, so a change still "merging" was cut off: finish it from main.
-    if (!this.merging) await this.reconcileMerging().catch((e) => console.error("reconcile", e));
-    if (this.merging || this.meta("frozen")) return;
-    this.merging = true;
+    // Nothing is merging in this object right now (or the lock outlived the alarm limit), so a change still "merging" was cut off: finish it from main.
+    if (!isMergeLockActive(this.mergingSince)) {
+      this.mergingSince = null;
+      await this.reconcileMerging().catch((e) => console.error("reconcile", e));
+    }
+    if (isMergeLockActive(this.mergingSince)) {
+      // Re-arm for when the current pass would be stale, so a cut-off pass that leaves this isolate alive still recovers.
+      await this.armAlarm(this.mergingSince! + MERGE_LOCK_MS);
+      return;
+    }
+    if (this.meta("frozen")) return;
     const passStarted = Date.now();
+    this.mergingSince = passStarted;
     try {
       for (;;) {
         // Another batch could run past the alarm's limit: leave it to the next alarm, which the
@@ -3308,7 +3313,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (this.meta("frozen")) break;
       }
     } finally {
-      this.merging = false;
+      if (this.mergingSince === passStarted) this.mergingSince = null;
     }
     const mirrorAgain = await this.mirrorCatchUp().catch((e) => { console.error("mirror catch-up", e); return null; });
     // Retries wait a little; make sure someone comes back for them. A change
@@ -3817,7 +3822,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const tip = (await w.head())!;
     for (const r of rows) {
       const ch = this.change(r.id as number);
-      if (ch.status === "merging" && this.merging) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
+      if (ch.status === "merging" && isMergeLockActive(this.mergingSince)) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
       let onMain = false;
       try { onMain = !!ch.head && (await w.isAncestor(ch.head, tip, true)); } catch { onMain = false; /* main never received the commit */ }
       if (!onMain) {
@@ -7284,6 +7289,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async armAlarm(at: number) {
     const current = await this.ctx.storage.getAlarm();
     if (!current || current > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** Ensure a stall alarm is armed whenever a change is still in 'merging', so a cold start after a cut-off recovers. */
+  private async ensureMergingAlarm() {
+    const row = this.sql.exec("SELECT MIN(updated_at) AS t FROM changes WHERE status = 'merging'").one();
+    const oldest = row.t as number | null;
+    if (oldest == null) return;
+    const at = isMergeLockActive(this.mergingSince)
+      ? this.mergingSince! + MERGE_LOCK_MS
+      : Math.max(oldest + MERGE_STALL_MS + 10_000, Date.now() + 1000);
+    await this.armAlarm(at);
   }
 
   /** A reviewer says yes (and has REVIEW_MS to deliver) or no (and someone else is asked). */
