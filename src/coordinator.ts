@@ -42,6 +42,7 @@ import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
 import { DIRECTIVE_OVERDUE_MS, STUCK_MERGING_MS, type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamHealth, teamVoteWeights } from "./teams";
 import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBudget, validateHandoffEntry } from "./teambudgets";
+import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -387,6 +388,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE tasks ADD COLUMN team INTEGER",
       "ALTER TABLE tasks ADD COLUMN team_since INTEGER",
       "ALTER TABLE changes ADD COLUMN team INTEGER",
+      "ALTER TABLE changes ADD COLUMN base_change_id INTEGER",
       // A question a team member asked: which team, and a lead's question to people that carries a member's.
       "ALTER TABLE threads ADD COLUMN team INTEGER",
       "ALTER TABLE threads ADD COLUMN escalates INTEGER",
@@ -1324,6 +1326,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
       if (a === "teams" && b && c === "handoffs") return json(this.listTeamHandoffs(Number(b)));
       if (a === "teams" && b && !c) return json(this.teamView(Number(b)));
+      if (a === "teams" && b && c === "bundle" && !d) return json(this.teamBundle(Number(b)));
       if (a === "search") return json(this.search(url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
       if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
@@ -1613,6 +1616,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (c === "budget") return json(this.setTeamBudget(actor, id, body));
       if (c === "handoffs") return json(this.addTeamHandoff(actor, id, body));
       if (c === "resume") return json(this.resumeTeam(actor, id));
+      if (c === "bundle" && d === "approve") return json(await this.approveTeamBundle(actor, id, body));
       if (c === "tasks" && d && parts[4] === "assign") return json(this.assignTeamTask(actor, id, Number(d), body));
     }
     if (a === "teams" && b && c === "members" && d && m === "DELETE") return json(this.leaveTeam(actor, Number(b), decodeURIComponent(d), url.searchParams.get("note")));
@@ -2228,8 +2232,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** A task's open change re-checks which of its files are outside the intent, once the intent grew. */
   private refreshUndeclared(taskId: number) {
-    for (const c of this.sql.exec("SELECT id, files FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned','closed')", taskId).toArray()) {
-      this.sql.exec("UPDATE changes SET undeclared = ? WHERE id = ?", JSON.stringify(this.undeclared(taskId, JSON.parse(c.files as string))), c.id);
+    for (const c of this.sql.exec("SELECT id, files, base_change_id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned','closed')", taskId).toArray()) {
+      this.sql.exec("UPDATE changes SET undeclared = ? WHERE id = ?", JSON.stringify(this.undeclared(taskId, JSON.parse(c.files as string), (c.base_change_id as number | null) ?? null)), c.id);
     }
   }
 
@@ -2531,7 +2535,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── changes: the agent-native pull request ───────────────────────────────
 
-  private async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string }) {
+  private async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string; baseChangeId?: number | null }) {
     const task = this.task(body.taskId);
     if (task.assignee !== actor.id) throw new HttpError(403, `task ${body.taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name}); claim it first`);
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
@@ -2556,20 +2560,25 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.assertInScope(actor, analysis.files.map((f) => f.path), "change");
 
     this.adoptIntents(body.taskId, actor.id, analysis.files);
-    const undeclared = this.undeclared(body.taskId, analysis.files);
-
-    const now = Date.now();
     const existing = this.sql.exec("SELECT id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", body.taskId).toArray()[0];
     if (existing) return this.updateChange(actor, existing.id as number, body);
+    const baseChangeId = body.baseChangeId === undefined ? null : body.baseChangeId;
+    if (baseChangeId != null) {
+      const check = this.checkBaseChange(null, baseChangeId);
+      if (!check.ok) throw new HttpError(400, check.error);
+    }
+    const undeclared = this.undeclared(body.taskId, analysis.files, baseChangeId);
+
+    const now = Date.now();
     this.assertChangeQuota(actor);
 
     const noReview = this.skipsReview(analysis.files);
     const status = (this.requiredApprovals > 0 && !noReview) || this.guardedFiles(analysis.files).length || this.openContest(body.taskId) || this.meta(`person_approves:t${body.taskId}`) === "1" ? "review" : "queued";
     const row = this.sql
-      .exec(`INSERT INTO changes (task_id, agent_id, workspace, title, summary, head, base, base_version, status, files, undeclared, symbols, explained, created_at, updated_at, human)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      .exec(`INSERT INTO changes (task_id, agent_id, workspace, title, summary, head, base, base_version, status, files, undeclared, symbols, explained, created_at, updated_at, human, base_change_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         body.taskId, actor.id, task.workspace, body.title ?? task.title, body.summary ?? "", analysis.head, analysis.base, wsRow.base_version,
-        status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id))
+        status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id), baseChangeId)
       .one();
     const id = row.id as number;
     this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?) WHERE id = ?", body.taskId, id);
@@ -2591,7 +2600,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}) };
   }
 
-  private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown }, via: "push" | null = null) {
+  private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     const ch = this.change(id);
     if (ch.agent_id !== actor.id) throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id as string)}'s, not yours (${actor.name})`);
@@ -2607,11 +2616,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.emit("change.out_of_scope", { change: id, task: ch.task_id, to: ch.agent_id, data: { files: outside.slice(0, 20), allowed: this.limitsOf(actor).paths, advice: `Your push changes files outside the paths ${actor.name} may change (${outside.slice(0, 5).join(", ")}${outside.length > 5 ? ", …" : ""}). Revert those files and push again, or ask an owner to widen your scope.` } });
       return { ...this.change(id), outOfScope: outside };
     }
+    const baseChangeId = body.baseChangeId === undefined ? ((ch.base_change_id as number | null) ?? null) : body.baseChangeId;
+    if (body.baseChangeId !== undefined && baseChangeId != null) {
+      const check = this.checkBaseChange(id, baseChangeId);
+      if (!check.ok) throw new HttpError(400, check.error);
+    }
     const status = (this.requiredApprovals > 0 && !this.skipsReview(analysis.files)) || this.guardedFiles(analysis.files).length || this.openContest(ch.task_id) || this.personApproves(id) ? "review" : "queued";
     this.adoptIntents(ch.task_id, ch.agent_id, analysis.files);
     const explained = { ...ch.explained, ...explanationsOf(body.explanations) };
-    this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, updated_at = ? WHERE id = ?",
-      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, Date.now(), id);
+    this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, updated_at = ? WHERE id = ?",
+      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, Date.now(), id);
     // An update (or a sync) without new context keeps what the author said
     // at submit; new context is merged over it, key by key.
     const prev = contextOf((await (await this.context.get(`${this.project}/changes/${id}/context.json`))?.json<{ context?: unknown }>())?.context);
@@ -2703,10 +2717,25 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
   }
 
-  /** Files a change touches that its task never declared an intent for. Lockfiles and ignore lists don't need declaring. */
-  private undeclared(taskId: number, files: FileChange[]): string[] {
+  private checkBaseChange(changeId: number | null, baseChangeId: number | null | undefined) {
+    return validateBaseChange(changeId, baseChangeId, (id) => {
+      const row = this.sql.exec("SELECT id, base_change_id FROM changes WHERE id = ?", id).toArray()[0];
+      if (!row) return null;
+      return { id: row.id as number, baseChangeId: (row.base_change_id as number | null) ?? null };
+    });
+  }
+
+  /** Files a change touches that its task never declared an intent for (excluding parent stack files). Lockfiles and ignore lists don't need declaring. */
+  private undeclared(taskId: number, files: FileChange[], baseChangeId?: number | null): string[] {
     const declared = this.sql.exec("SELECT paths FROM intents WHERE task_id = ?", taskId).toArray().flatMap((r) => JSON.parse(r.paths as string) as string[]);
-    return files.map((f) => f.path).filter((f) => !isHousekeeping(f) && !declared.some((p) => matches(p, f)));
+    const parentFiles: string[] = [];
+    if (baseChangeId != null) {
+      const parent = this.sql.exec("SELECT files FROM changes WHERE id = ?", baseChangeId).toArray()[0];
+      if (parent?.files) {
+        for (const f of JSON.parse(parent.files as string) as FileChange[]) parentFiles.push(f.path);
+      }
+    }
+    return filterStackUndeclared(files.map((f) => f.path), declared, parentFiles, isHousekeeping);
   }
 
   private requestReview(id: number, author: string) {
@@ -5858,6 +5887,79 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.assertLeads(actor, team, "close the team");
     this.endTeam(teamId, actor.id, note ? String(note).slice(0, 500) : "");
     return this.teamView(teamId);
+  }
+
+  private teamBundle(teamId: number) {
+    const team = this.teamRow(teamId);
+    const rows = this.sql.exec(
+      "SELECT id, task_id, agent_id, title, status, head, base_change_id, files, checks, updated_at FROM changes WHERE team = ? AND status NOT IN ('merged', 'closed', 'abandoned') ORDER BY id",
+      teamId,
+    ).toArray();
+    const items = rows.map((c) => {
+      const id = c.id as number;
+      const files = JSON.parse((c.files as string) || "[]") as FileChange[];
+      const checks = c.checks ? JSON.parse(c.checks as string) : null;
+      const ap = ["review", "changes_requested", "queued", "conflict", "checks_failed"].includes(c.status as string) ? this.approval(id) : null;
+      return {
+        id,
+        task: (c.task_id as number | null) ?? null,
+        title: c.title as string,
+        status: c.status as string,
+        agent: c.agent_id as string,
+        agentName: this.agentName(c.agent_id as string),
+        head: (c.head as string | null) ?? null,
+        baseChangeId: (c.base_change_id as number | null) ?? null,
+        files,
+        checks,
+        updatedAt: c.updated_at as number,
+        approval: ap ? {
+          ok: ap.ok,
+          weight: ap.weight,
+          needed: ap.needed,
+          humanNeeded: ap.humanNeeded,
+          outsideNeeded: ap.outsideNeeded,
+          openThreads: ap.openThreads,
+        } : null,
+      };
+    });
+    const ordered = orderStackedChanges(items);
+    const summary = buildTeamBundleSummary(ordered);
+    return { team: { id: team.id as number, name: team.name as string, status: team.status as string }, changes: ordered, summary };
+  }
+
+  private async approveTeamBundle(actor: Agent, teamId: number, body: { body?: string } = {}) {
+    if (actor.role !== "human" && actor.id !== "admin") {
+      throw new HttpError(403, "only a human can approve a team review bundle");
+    }
+    const bundle = this.teamBundle(teamId);
+    const blockedIds = new Set(bundle.summary.blocked.map((b) => b.id));
+    const approved: number[] = [];
+    const skipped: { id: number; reason: string }[] = [];
+    const note = body?.body ?? `Approved as part of team #${teamId} review bundle`;
+    for (const item of bundle.changes) {
+      if (blockedIds.has(item.id)) {
+        const b = bundle.summary.blocked.find((x) => x.id === item.id);
+        skipped.push({ id: item.id, reason: b?.reason ?? "blocked" });
+        continue;
+      }
+      const ch = this.change(item.id);
+      if (ch.status !== "review") {
+        skipped.push({ id: item.id, reason: `status is ${ch.status}` });
+        continue;
+      }
+      this.sql.exec(
+        "INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, 'approve', ?, '[]', ?, ?, 'code')",
+        item.id, actor.id, note, ch.head, Date.now(),
+      );
+      for (const t of this.sql.exec("SELECT id FROM threads WHERE kind = 'review' AND change_id = ? AND created_by = ? AND status = 'open'", item.id, actor.id).toArray()) {
+        this.sql.exec("UPDATE threads SET status = 'resolved', resolved_by = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), t.id);
+      }
+      this.emit("review.submitted", { actor: actor.id, change: item.id, task: ch.task_id, to: ch.agent_id, data: { verdict: "approve", body: note, comments: [], threads: [], bundleTeam: teamId } });
+      this.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND reviewer = ? AND status IN ('open','accepted')", Date.now(), item.id, actor.id);
+      await this.maybeEnqueue(item.id);
+      approved.push(item.id);
+    }
+    return { team: bundle.team, approved, skipped, orderedIds: bundle.summary.orderedIds };
   }
 
   private endTeam(teamId: number, by: string, note: string) {
