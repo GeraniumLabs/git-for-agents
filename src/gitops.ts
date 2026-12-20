@@ -78,6 +78,15 @@ function auth(token: string) {
 
 export class Workspace {
   fs = new MemoryFS();
+  /**
+   * isomorphic-git's object cache, shared by every call on this workspace.
+   * Without it each read (every readTree, readBlob, readCommit) parses every
+   * pack index again and checksums the whole pack: on a 35 MB main that is a
+   * SHA-1 of 35 MB per object read, and analyzing one change does hundreds of
+   * reads, which ran submit_change out of memory and CPU. Packs never change
+   * under a name, so the cache can't go stale.
+   */
+  readonly cache: object = {};
   /** What was fetched, shallow, so the workspace can deepen it when a merge base is further back. */
   private fetched: { remote: string; ref: string; token: string }[] = [];
   private constructor() {}
@@ -103,7 +112,7 @@ export class Workspace {
       await git.writeRef({ fs: w.fs, dir: DIR, ref: `refs/heads/${branch}`, value: known, force: true });
     }
     try {
-      await git.fetch({ fs: w.fs, http, dir: DIR, remote: "origin", ref: branch, singleBranch: true, tags: false, depth: HISTORY, onAuth: auth(origin.token) });
+      await git.fetch({ fs: w.fs, cache: w.cache, http, dir: DIR, remote: "origin", ref: branch, singleBranch: true, tags: false, depth: HISTORY, onAuth: auth(origin.token) });
       w.fetched.push({ remote: "origin", ref: branch, token: origin.token });
       const head = await git.resolveRef({ fs: w.fs, dir: DIR, ref: `refs/remotes/origin/${branch}` });
       await git.writeRef({ fs: w.fs, dir: DIR, ref: `refs/heads/${branch}`, value: head, force: true });
@@ -135,7 +144,7 @@ export class Workspace {
   /** Fetch `branch` from another remote; returns the fetched commit. */
   async fetchFrom(name: string, remote: Remote, branch = "main", depth = HISTORY): Promise<string> {
     await git.addRemote({ fs: this.fs, dir: DIR, remote: name, url: remote.url, force: true });
-    await git.fetch({ fs: this.fs, http, dir: DIR, remote: name, ref: branch, singleBranch: true, tags: false, depth, onAuth: auth(remote.token) });
+    await git.fetch({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: name, ref: branch, singleBranch: true, tags: false, depth, onAuth: auth(remote.token) });
     this.fetched = this.fetched.filter((f) => f.remote !== name).concat({ remote: name, ref: branch, token: remote.token });
     return git.resolveRef({ fs: this.fs, dir: DIR, ref: `refs/remotes/${name}/${branch}` });
   }
@@ -145,7 +154,7 @@ export class Workspace {
     const shallow = await this.fs.readFile(`${DIR}/.git/shallow`, "utf8").catch(() => "");
     if (!String(shallow).trim()) return false;
     for (const f of this.fetched) {
-      await git.fetch({ fs: this.fs, http, dir: DIR, remote: f.remote, ref: f.ref, singleBranch: true, tags: false, depth: 2_000_000_000, onAuth: auth(f.token) });
+      await git.fetch({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: f.remote, ref: f.ref, singleBranch: true, tags: false, depth: 2_000_000_000, onAuth: auth(f.token) });
     }
     return true;
   }
@@ -162,13 +171,13 @@ export class Workspace {
       branch = (refs.find((r) => r.ref === "HEAD")?.target ?? "").replace(/^refs\/heads\//, "") || "main";
     }
     await git.addRemote({ fs: this.fs, dir: DIR, remote: "source", url, force: true });
-    await git.fetch({ fs: this.fs, http, dir: DIR, remote: "source", ref: branch, remoteRef: branch, singleBranch: true, tags: false, onAuth });
+    await git.fetch({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: "source", ref: branch, remoteRef: branch, singleBranch: true, tags: false, onAuth });
     return { branch, head: await git.resolveRef({ fs: this.fs, dir: DIR, ref: `refs/remotes/source/${branch}` }) };
   }
 
   async isAncestor(ancestor: string, descendant: string, deep = false): Promise<boolean> {
     if (ancestor === descendant) return true;
-    const check = () => git.isDescendent({ fs: this.fs, dir: DIR, oid: descendant, ancestor, depth: -1 });
+    const check = () => git.isDescendent({ fs: this.fs, cache: this.cache, dir: DIR, oid: descendant, ancestor, depth: -1 });
     if (!deep) return check();
     // A shallow fetch can hide the answer: on a miss, fetch the rest of history once and ask again.
     const first = await check().catch(() => false);
@@ -177,21 +186,21 @@ export class Workspace {
   }
 
   async mergeBase(a: string, b: string): Promise<string | null> {
-    const bases = await git.findMergeBase({ fs: this.fs, dir: DIR, oids: [a, b] });
+    const bases = await git.findMergeBase({ fs: this.fs, cache: this.cache, dir: DIR, oids: [a, b] });
     if (bases[0]) return bases[0];
     // The base may be older than what was fetched.
     if (!(await this.deepen())) return null;
-    return (await git.findMergeBase({ fs: this.fs, dir: DIR, oids: [a, b] }))[0] ?? null;
+    return (await git.findMergeBase({ fs: this.fs, cache: this.cache, dir: DIR, oids: [a, b] }))[0] ?? null;
   }
 
   /** The tree a commit points at: equal trees are the same files, whatever the history. */
   async treeOf(commit: string): Promise<string> {
-    return (await git.readCommit({ fs: this.fs, dir: DIR, oid: commit })).commit.tree;
+    return (await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid: commit })).commit.tree;
   }
 
   async flatten(commit: string | null): Promise<FlatTree> {
     if (!commit) return new Map();
-    const { commit: c } = await git.readCommit({ fs: this.fs, dir: DIR, oid: commit });
+    const { commit: c } = await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid: commit });
     return this.flattenTree(c.tree);
   }
 
@@ -202,7 +211,7 @@ export class Workspace {
     const out: FlatTree = new Map();
     const walk = async (treeOid: string, prefix: string) => {
       let tree = this.trees.get(treeOid);
-      if (!tree) this.trees.set(treeOid, (tree = (await git.readTree({ fs: this.fs, dir: DIR, oid: treeOid })).tree));
+      if (!tree) this.trees.set(treeOid, (tree = (await git.readTree({ fs: this.fs, cache: this.cache, dir: DIR, oid: treeOid })).tree));
       for (const e of tree) {
         const p = prefix + e.path;
         if (e.type === "tree") await walk(e.oid, p + "/");
@@ -214,12 +223,12 @@ export class Workspace {
   }
 
   async readText(oid: string): Promise<string> {
-    const { blob } = await git.readBlob({ fs: this.fs, dir: DIR, oid });
+    const { blob } = await git.readBlob({ fs: this.fs, cache: this.cache, dir: DIR, oid });
     return dec.decode(blob);
   }
 
   async readBytes(oid: string): Promise<Uint8Array> {
-    return (await git.readBlob({ fs: this.fs, dir: DIR, oid })).blob;
+    return (await git.readBlob({ fs: this.fs, cache: this.cache, dir: DIR, oid })).blob;
   }
 
   async writeText(text: string): Promise<string> {
@@ -259,6 +268,7 @@ export class Workspace {
     await git.writeRef({ fs: this.fs, dir: DIR, ref: `refs/heads/loom-push`, value: commit, force: true });
     const res = await git.push({
       fs: this.fs,
+      cache: this.cache,
       http,
       dir: DIR,
       url: remote.url,
@@ -282,7 +292,7 @@ export class Workspace {
 
   /** Delete `branch` on a remote. */
   async deleteBranch(remote: Remote, branch: string): Promise<void> {
-    const res = await git.push({ fs: this.fs, http, dir: DIR, url: remote.url, remoteRef: branch, delete: true, onAuth: auth(remote.token) });
+    const res = await git.push({ fs: this.fs, cache: this.cache, http, dir: DIR, url: remote.url, remoteRef: branch, delete: true, onAuth: auth(remote.token) });
     if (!res.ok) throw new Error(`delete rejected: ${JSON.stringify(res.refs)}`);
   }
 
@@ -320,7 +330,7 @@ export class Workspace {
     await git.addRemote({ fs: this.fs, dir: DIR, remote: "mirror", url, force: true });
     await git.writeRef({ fs: this.fs, dir: DIR, ref: "refs/heads/loom-mirror", value: commit, force: true });
     const go = async () => {
-      const res = await git.push({ fs: this.fs, http, dir: DIR, remote: "mirror", url, ref: "loom-mirror", remoteRef: branch, force: forced, onAuth });
+      const res = await git.push({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: "mirror", url, ref: "loom-mirror", remoteRef: branch, force: forced, onAuth });
       if (!res.ok) throw new Error(`push rejected: ${[res.error, ...Object.values(res.refs ?? {}).map((r: any) => r.error)].filter(Boolean).join("; ") || "no reason given"}`);
     };
     try {
@@ -343,22 +353,22 @@ export class Workspace {
     const ref = `refs/notes/${name}`;
     try {
       await git.addRemote({ fs: this.fs, dir: DIR, remote: "loom-notes", url: remote.url, force: true });
-      const r = await git.fetch({ fs: this.fs, http, dir: DIR, remote: "loom-notes", ref, singleBranch: true, tags: false, onAuth: auth(remote.token) });
+      const r = await git.fetch({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: "loom-notes", ref, singleBranch: true, tags: false, onAuth: auth(remote.token) });
       if (r.fetchHead) await git.writeRef({ fs: this.fs, dir: DIR, ref, value: r.fetchHead, force: true });
     } catch (e: any) {
       // No notes on the remote yet.
       if (!/Could not find|NotFoundError|empty|404/i.test(String(e?.message ?? e))) throw e;
     }
     for (const n of notes) {
-      await git.addNote({ fs: this.fs, dir: DIR, ref, oid: n.oid, note: n.text, force: true, author: { name: author.name, email: author.email } });
+      await git.addNote({ fs: this.fs, cache: this.cache, dir: DIR, ref, oid: n.oid, note: n.text, force: true, author: { name: author.name, email: author.email } });
     }
-    const res = await git.push({ fs: this.fs, http, dir: DIR, url: remote.url, ref, remoteRef: ref, onAuth: auth(remote.token) });
+    const res = await git.push({ fs: this.fs, cache: this.cache, http, dir: DIR, url: remote.url, ref, remoteRef: ref, onAuth: auth(remote.token) });
     if (!res.ok) throw new Error(`notes push rejected: ${JSON.stringify(res.refs)}`);
   }
 
   /** Commits reachable from `ref`, newest first. */
   async log(ref: string, depth = 50) {
-    const entries = await git.log({ fs: this.fs, dir: DIR, ref, depth });
+    const entries = await git.log({ fs: this.fs, cache: this.cache, dir: DIR, ref, depth });
     return entries.map((e) => ({
       oid: e.oid,
       message: e.commit.message,
@@ -369,11 +379,11 @@ export class Workspace {
 
   /** The blob a path names in a commit's tree, or null when it isn't there. Reads only the trees along the path. */
   async blobAt(commit: string, path: string): Promise<string | null> {
-    let tree = (await git.readCommit({ fs: this.fs, dir: DIR, oid: commit })).commit.tree;
+    let tree = (await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid: commit })).commit.tree;
     const parts = path.split("/");
     for (let i = 0; i < parts.length; i++) {
       let entries = this.trees.get(tree);
-      if (!entries) this.trees.set(tree, (entries = (await git.readTree({ fs: this.fs, dir: DIR, oid: tree })).tree));
+      if (!entries) this.trees.set(tree, (entries = (await git.readTree({ fs: this.fs, cache: this.cache, dir: DIR, oid: tree })).tree));
       const e = entries.find((x) => x.path === parts[i]);
       if (!e) return null;
       if (i === parts.length - 1) return e.type === "blob" ? e.oid : null;
@@ -395,7 +405,7 @@ export class Workspace {
     let complete = false;
     for (let n = 0; at && n < depth; n++) {
       let parent: string | null;
-      try { parent = (await git.readCommit({ fs: this.fs, dir: DIR, oid: at })).commit.parent[0] ?? null; } catch { break; }
+      try { parent = (await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid: at })).commit.parent[0] ?? null; } catch { break; }
       let before: string | null = null;
       let known = true;
       if (parent) { try { before = await this.blobAt(parent, path); } catch { known = false; } }
@@ -449,14 +459,14 @@ export class Workspace {
 
   /** Make sure a commit older than what was fetched is here, deepening if it isn't. */
   async ensure(oid: string): Promise<void> {
-    try { await git.readCommit({ fs: this.fs, dir: DIR, oid }); return; } catch { /* not fetched */ }
+    try { await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid }); return; } catch { /* not fetched */ }
     await this.deepen();
-    await git.readCommit({ fs: this.fs, dir: DIR, oid });
+    await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid });
   }
 
   async parents(oid: string): Promise<string[]> {
     await this.ensure(oid);
-    return (await git.readCommit({ fs: this.fs, dir: DIR, oid })).commit.parent;
+    return (await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid })).commit.parent;
   }
 
   private async threeWay(base: string | null, ours: string, theirs: string | null, resolutions: Record<string, string | null> = {}) {
