@@ -77,6 +77,9 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 |---|---|
 | `run_checks` | Run the project's checks on main plus your workspace |
 | `submit_change` | Propose your workspace (`taskId`, `title`, `summary`, `context`, `explanations`, `baseChangeId`, `approach` for contests) |
+| `submit_deliverable` | Submit a versioned non-code deliverable (`taskId`, `title`, `body`, optional `format`: "html", `html` or `surfaceAttachmentId`, `links`, `checklist`, `context`, `attachmentIds`) |
+| `get_deliverable` | Read a deliverable task's latest (or specified `revision`) submission, history, reviews, and attachments |
+| `review_deliverable` | Human review for a deliverable awaiting review (approved → done, or revision requested with `feedback`; 409 on stale `revision`) |
 | `update_change` | Refresh a change after pushing, or change its summary/context/`baseChangeId` |
 | `withdraw_change` | Take your change out of review and the queue |
 | `attach` | Post a screenshot, build, log or document on a change, task or the project (≤ 25 MB) |

@@ -42,6 +42,7 @@ import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
 import { DIRECTIVE_OVERDUE_MS, STUCK_MERGING_MS, type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamHealth, teamVoteWeights } from "./teams";
 import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBudget, validateHandoffEntry } from "./teambudgets";
+import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 
 const TOKEN_TTL = 6 * 3600;
@@ -396,6 +397,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE teams ADD COLUMN budget TEXT",
       "ALTER TABLE teams ADD COLUMN paused_reason TEXT",
       "ALTER TABLE teams ADD COLUMN paused_at INTEGER",
+      // Non-code deliverables: distinguish code tasks from deliverable tasks.
+      "ALTER TABLE tasks ADD COLUMN kind TEXT DEFAULT 'code'",
+      "UPDATE tasks SET kind = 'code' WHERE kind IS NULL OR kind NOT IN ('code', 'deliverable')",
       "UPDATE agents SET name = 'deputy' WHERE id = 'delegate' AND name = 'jev'",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
@@ -538,6 +542,37 @@ export class ProjectCoordinator extends DurableObject<Env> {
         id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER NOT NULL, task_id INTEGER, author TEXT,
         kind TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS team_handoffs_team ON team_handoffs (team_id, created_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS deliverables (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        format TEXT NOT NULL DEFAULT 'markdown',
+        body TEXT NOT NULL,
+        html TEXT,
+        surface_attachment_id INTEGER,
+        links TEXT DEFAULT '[]',
+        checklist TEXT DEFAULT '[]',
+        context TEXT DEFAULT '{}',
+        attachment_ids TEXT DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'awaiting_review',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (task_id, revision));
+      CREATE INDEX IF NOT EXISTS deliverables_task ON deliverables (task_id, revision DESC);
+      CREATE INDEX IF NOT EXISTS deliverables_status ON deliverables (status);
+      CREATE TABLE IF NOT EXISTS deliverable_reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        deliverable_id INTEGER NOT NULL,
+        task_id INTEGER NOT NULL,
+        reviewer TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        feedback TEXT DEFAULT '',
+        promoted_note_id INTEGER,
+        promoted_decision_id INTEGER,
+        created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS deliverable_reviews_task ON deliverable_reviews (task_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS review_requests_open ON review_requests (status, reviewer);
       CREATE INDEX IF NOT EXISTS events_actor ON events (actor, ts);
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
@@ -1335,6 +1370,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "tasks" && !b) return json(this.listTasks(url.searchParams));
       if (a === "changes" && !b) return json(this.listChanges(url.searchParams, await this.viewer(req)));
       if (a === "tasks" && b && c === "context") return json(await this.handoff(Number(b)));
+      if (a === "tasks" && b && c === "deliverables" && d && parts[4] === "surface") return await this.deliverableSurface(Number(b), Number(d));
+      if (a === "tasks" && b && c === "deliverables" && !d) return json(this.getDeliverable(Number(b), url.searchParams.get("revision")));
       if (a === "tasks" && b && !c) return json(this.taskView(Number(b)));
       if (a === "changes" && b && c === "reviewers") return json({ candidates: this.reviewerCandidates(Number(b), Number(url.searchParams.get("limit") ?? 5)), requested: this.reviewRequests(Number(b)) });
       if (a === "changes" && b && c === "interdiff") return json(await this.interdiff(Number(b), url.searchParams));
@@ -1623,6 +1660,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "tasks" && b && c === "team" && m === "POST") return json(this.setTaskTeam(actor, Number(b), body.team ?? null));
     if (a === "tasks" && b && c === "claim") return json(await this.claim(actor, Number(b)));
     if (a === "tasks" && b && c === "release") return json(this.releaseTask(actor, Number(b), body.reason));
+    if (a === "tasks" && b && c === "deliverables" && !d && m === "POST") return json(this.submitDeliverable(actor, Number(b), body));
+    if (a === "tasks" && b && c === "deliverables" && d === "review" && m === "POST") return this.reviewDeliverable(actor, Number(b), body);
+    if (a === "tasks" && b && c === "deliverables" && d && parts[4] === "review" && m === "POST") return this.reviewDeliverable(actor, Number(b), { ...body, revision: Number(d) });
     if (a === "tasks" && b && c === "priority" && m === "POST") return json(this.setPriority(actor, Number(b), body.priority, body.note));
     if (a === "tasks" && b && c === "difficulty" && m === "POST") return json(this.setDifficulty(actor, Number(b), body.difficulty, body.note));
     if (a === "tasks" && b && c === "dependencies" && m === "POST") return json(this.setDependencies(actor, Number(b), body.dependsOn));
@@ -1926,8 +1966,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── tasks and workspaces ─────────────────────────────────────────────────
 
-  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string; difficulty?: string | null; team?: unknown }) {
+  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string; difficulty?: string | null; team?: unknown; kind?: unknown }) {
     if (!body.title) throw new HttpError(400, "title is required");
+    let kind: "code" | "deliverable";
+    try { kind = parseTaskKind(body.kind); } catch (e) { throw new HttpError(400, (e as Error).message); }
     const priority = this.checkPriority(actor, body.priority ?? "normal");
     const difficulty = this.checkDifficulty(body.difficulty);
     const dependsOn = this.taskIds("dependsOn", body.dependsOn);
@@ -1945,19 +1987,20 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     const attempts = Math.floor(Number(body.attempts ?? 1));
     if (attempts > 5) throw new HttpError(400, "attempts is between 2 and 5");
+    if (kind === "deliverable" && attempts > 1) throw new HttpError(400, "deliverable tasks do not support contests (attempts > 1)");
     // Filing for someone is steering: people choose who works on what; agents file open tasks.
     const assignee = body.assignee ? this.memberOrAgent(body.assignee) : null;
     if (assignee && actor.role !== "human") throw new HttpError(403, "only people assign tasks; leave assignee out and the task goes on the board for any agent");
     if (assignee && attempts > 1) throw new HttpError(400, "a contest is open to several agents; it can't be assigned to one");
     const now = Date.now();
     const row = this.sql
-      .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status, priority, difficulty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      .exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempts, contest_status, status, priority, difficulty, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         body.title, body.description ?? "", JSON.stringify(dependsOn), body.parent ?? null, JSON.stringify(related), actor.id, now, now,
-        attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open", priority, difficulty)
+        attempts > 1 ? attempts : null, attempts > 1 ? "open" : null, attempts > 1 ? "contest" : "open", priority, difficulty, kind)
       .one();
     const id = row.id as number;
     if (team) this.sql.exec("UPDATE tasks SET team = ?, team_since = ? WHERE id = ?", team, now, id);
-    this.emit("task.created", { actor: actor.id, task: id, data: { title: body.title, parent: body.parent ?? null, attempts: attempts > 1 ? attempts : null, ...(priority !== "normal" ? { priority } : {}), ...(difficulty ? { difficulty } : {}), ...(team ? { team } : {}) } });
+    this.emit("task.created", { actor: actor.id, task: id, data: { title: body.title, kind, parent: body.parent ?? null, attempts: attempts > 1 ? attempts : null, ...(priority !== "normal" ? { priority } : {}), ...(difficulty ? { difficulty } : {}), ...(team ? { team } : {}) } });
     // A contest: the same task, attempted independently by several agents. Each attempt is a task of its own.
     for (let k = 1; attempts > 1 && k <= attempts; k++) {
       const child = this.sql.exec("INSERT INTO tasks (title, description, depends_on, parent, related, created_by, created_at, updated_at, attempt, priority, difficulty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) RETURNING id",
@@ -1994,7 +2037,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    */
   private setDependencies(actor: Agent, taskId: number, value: unknown) {
     const task = this.task(taskId);
-    if (task.status === "merged" || task.status === "closed") throw new HttpError(409, `task ${taskId} is ${task.status}; its dependencies no longer matter`);
+    if (task.status === "merged" || task.status === "done" || task.status === "closed") throw new HttpError(409, `task ${taskId} is ${task.status}; its dependencies no longer matter`);
     const id = task.attempt && task.parent ? task.parent : taskId;
     const deps = this.taskIds("dependsOn", value, id);
     // A cycle: some dependency already waits, through others, on this task.
@@ -2087,7 +2130,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (task.attempt && this.contestAttempts(task.parent).some((t) => t.assignee === actor.id && t.id !== taskId)) throw new HttpError(409, `you already hold an attempt at task ${task.parent}; one attempt per agent`);
     if (task.status === "closed") throw new HttpError(409, `task ${taskId} was closed`);
-    if (task.status === "merged") throw new HttpError(409, `task ${taskId} already landed; create a new task for follow-up work`);
+    if (task.status === "merged" || task.status === "done") throw new HttpError(409, `task ${taskId} already landed; create a new task for follow-up work`);
+    if (task.kind === "deliverable" && task.status === "awaiting_review") throw new HttpError(409, `deliverable task ${taskId} is awaiting review; submit a new revision with submit_deliverable or wait for feedback`);
     if (task.assignee !== actor.id) this.assertTeamMay(actor, task);
     // Someone else holds it. A live holder keeps it; one that went quiet doesn't: its
     // work stays in the workspace and its change, and both pass to whoever claims it.
@@ -2112,7 +2156,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     for (const dep of task.depends_on as number[]) {
       const d = this.task(dep);
-      if (d.status !== "merged") {
+      if (d.status !== "merged" && d.status !== "done") {
         const open = this.sql.exec("SELECT id, status FROM changes WHERE task_id = ? AND status NOT IN ('merged','closed','abandoned') ORDER BY id DESC LIMIT 1", dep).toArray()[0];
         throw new HttpError(409, `task ${taskId} waits on task ${dep} (${d.status}${open ? `, change #${open.id} ${open.status}` : ""}); it opens once task ${dep} lands`);
       }
@@ -2120,6 +2164,25 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
     // Hold the task before the first await, so two agents claiming at once can't both get it.
     this.sql.exec("UPDATE tasks SET assignee = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), taskId);
+
+    // Non-code deliverable tasks skip workspace creation entirely.
+    if (task.kind === "deliverable") {
+      const now = Date.now();
+      this.sql.exec("UPDATE tasks SET assignee = ?, status = CASE WHEN status = 'open' THEN 'claimed' ELSE status END, updated_at = ? WHERE id = ?",
+        actor.id, now, taskId);
+      const origin = this.taskFrom(task, actor);
+      this.emit("task.claimed", { actor: actor.id, task: taskId, data: { workspace: null, resumed: task.status === "revision_requested", kind: "deliverable", from: origin.from, ...(actor.human ? { human: actor.human.login } : {}) } });
+      void this.armAlarm(now + RELEASE_MS + 1000);
+      return {
+        task: this.task(taskId),
+        workspace: null,
+        main: { name: this.mainRepo, remote: this.remoteUrl(this.mainRepo), token: null, note: "read-only: only the merge queue writes main" },
+        git: null,
+        context: null,
+        memory: await this.taskMemory(taskId, actor.id),
+        ...origin,
+      };
+    }
 
     // Reuse the task's workspace if it has one (a handoff), else fork main.
     let ws = task.workspace as string | null;
@@ -2168,7 +2231,20 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private releaseTask(actor: Agent, taskId: number, reason?: string) {
-    this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status = 'claimed' THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ? AND assignee = ?", Date.now(), Date.now(), taskId, actor.id);
+    const task = this.task(taskId);
+    if (task.kind === "deliverable" && task.status === "awaiting_review" && actor.role !== "human" && actor.id !== "admin") {
+      throw new HttpError(409, `deliverable task ${taskId} is awaiting review; wait for review or submit a superseding revision`);
+    }
+    const now = Date.now();
+    if (task.kind === "deliverable") {
+      if (actor.role === "human" || actor.id === "admin") {
+        this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status IN ('claimed','revision_requested','awaiting_review') THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ?", now, now, taskId);
+      } else {
+        this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status IN ('claimed','revision_requested') THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ? AND assignee = ?", now, now, taskId, actor.id);
+      }
+    } else {
+      this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status = 'claimed' THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ? AND assignee = ?", now, now, taskId, actor.id);
+    }
     this.emit("task.released", { actor: actor.id, task: taskId, data: { reason: reason ?? "" } });
     return this.task(taskId);
   }
@@ -2537,6 +2613,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string; baseChangeId?: number | null }) {
     const task = this.task(body.taskId);
+    if (task.kind === "deliverable") throw new HttpError(400, `task ${body.taskId} is a deliverable task; use submit_deliverable instead of submit_change`);
     if (task.assignee !== actor.id) throw new HttpError(403, `task ${body.taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name}); claim it first`);
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     // A person comparing several attempts can't read five versions of the same code: each attempt says how it works.
@@ -3346,7 +3423,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (this.checks && Date.now() - passStarted > 60_000) break;
         // A change whose task agreed to land after another task waits its turn.
         const ids = this.sql.exec(`SELECT c.id FROM changes c JOIN tasks t ON t.id = c.task_id
-          WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status = 'merged'))
+          WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))
           ORDER BY c.updated_at, c.id LIMIT ?`, Date.now(), MERGE_BATCH).toArray().map((r) => r.id as number);
         if (!ids.length) break;
         // A change whose last merge failed or was cut off goes on its own. A batch of several changes to a big
@@ -3377,7 +3454,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // the merge that unblocks it picks it up in the loop above. Counting it
     // here re-armed the alarm every 100ms for as long as the wait lasted.
     const retry = this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
-      WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status = 'merged'))`).one().t as number | null;
+      WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))`).one().t as number | null;
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
@@ -3844,10 +3921,226 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const { flagged } = await t.merged(ch.agent_id, commit, `#${ch.id} ${ch.title ?? ""}`.trim(), files.map((f) => f.path));
       this.setMeta("trust_last_merge", JSON.stringify({ change: ch.id, commit, stale: flagged.length }));
     });
+    this.unblockDependents(ch.task_id as number);
+  }
+
+  /** Emit task.unblocked for tasks waiting on a completed code or deliverable task. */
+  private unblockDependents(completedTaskId: number) {
     const unblocked = new Set<number>();
-    for (const r of this.sql.exec("SELECT id FROM tasks WHERE waits_for = ? AND status NOT IN ('merged','closed')", ch.task_id).toArray()) unblocked.add(r.id as number);
-    for (const r of this.sql.exec("SELECT id, depends_on FROM tasks WHERE status = 'open' AND depends_on != '[]'").toArray()) if (readIds(r.depends_on).includes(ch.task_id as number)) unblocked.add(r.id as number);
-    for (const id of unblocked) this.emit("task.unblocked", { task: id, data: { after: ch.task_id } });
+    for (const r of this.sql.exec("SELECT id FROM tasks WHERE waits_for = ? AND status NOT IN ('merged','done','closed')", completedTaskId).toArray()) unblocked.add(r.id as number);
+    for (const r of this.sql.exec("SELECT id, depends_on FROM tasks WHERE status = 'open' AND depends_on != '[]'").toArray()) {
+      if (readIds(r.depends_on).includes(completedTaskId)) unblocked.add(r.id as number);
+    }
+    for (const id of unblocked) this.emit("task.unblocked", { task: id, data: { after: completedTaskId } });
+  }
+
+  // ── deliverables: non-code task outputs and human review ────────────────
+
+  private deliverableView(r: Record<string, SqlStorageValue>) {
+    const taskId = r.task_id as number;
+    const revision = r.revision as number;
+    const format = (r.format as string) || "markdown";
+    const surfaceAttachmentId = (r.surface_attachment_id as number | null) ?? null;
+    return {
+      id: r.id as number,
+      taskId,
+      revision,
+      agentId: r.agent_id as string,
+      agentName: this.agentName(r.agent_id as string),
+      title: r.title as string,
+      format,
+      body: r.body as string,
+      html: (r.html as string | null) ?? null,
+      surfaceAttachmentId,
+      surfaceUrl: format === "html" ? `/api/projects/${encodeURIComponent(this.project)}/tasks/${taskId}/deliverables/${revision}/surface` : null,
+      links: JSON.parse((r.links as string) || "[]"),
+      checklist: JSON.parse((r.checklist as string) || "[]"),
+      context: JSON.parse((r.context as string) || "{}"),
+      attachmentIds: JSON.parse((r.attachment_ids as string) || "[]"),
+      status: r.status as string,
+      createdAt: r.created_at as number,
+      updatedAt: r.updated_at as number,
+    };
+  }
+
+  private deliverableReviewView(r: Record<string, SqlStorageValue>) {
+    return {
+      id: r.id as number,
+      deliverableId: r.deliverable_id as number,
+      taskId: r.task_id as number,
+      reviewer: r.reviewer as string,
+      reviewerName: this.agentName(r.reviewer as string),
+      verdict: r.verdict as string,
+      feedback: (r.feedback as string) || "",
+      promotedNoteId: (r.promoted_note_id as number | null) ?? null,
+      promotedDecisionId: (r.promoted_decision_id as number | null) ?? null,
+      createdAt: r.created_at as number,
+    };
+  }
+
+  private submitDeliverable(actor: Agent, taskId: number, body: any) {
+    const task = this.task(taskId);
+    if (task.kind !== "deliverable") {
+      throw new HttpError(400, `task ${taskId} is a code task; use submit_change instead of submit_deliverable`);
+    }
+    if (task.assignee !== actor.id && actor.role !== "human" && actor.id !== "admin") {
+      throw new HttpError(403, `task ${taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name})`);
+    }
+    if (!["claimed", "awaiting_review", "revision_requested"].includes(task.status as string)) {
+      throw new HttpError(409, `task ${taskId} is ${task.status}; deliverables can only be submitted when claimed, awaiting_review, or revision_requested`);
+    }
+    let validated;
+    try {
+      validated = validateDeliverableInput(body);
+    } catch (e) {
+      if (e instanceof DeliverableValidationError) throw new HttpError(400, e.message);
+      throw e;
+    }
+    if (validated.surfaceAttachmentId !== null) {
+      const att = this.attachmentRow(validated.surfaceAttachmentId);
+      if (att.task_id !== taskId) {
+        throw new HttpError(400, `surfaceAttachmentId #${validated.surfaceAttachmentId} does not belong to task #${taskId}`);
+      }
+      const ct = String(att.content_type ?? "").toLowerCase();
+      const name = String(att.name ?? "").toLowerCase();
+      if (ct !== "text/html" && !name.endsWith(".html") && !name.endsWith(".htm")) {
+        throw new HttpError(400, `surfaceAttachmentId #${validated.surfaceAttachmentId} must be an HTML attachment (text/html)`);
+      }
+    }
+    for (const attId of validated.attachmentIds) {
+      const att = this.attachmentRow(attId);
+      const okTask = att.task_id === taskId;
+      const okProject = att.task_id == null && att.agent_id === actor.id;
+      if (!okTask && !okProject) {
+        throw new HttpError(400, `attachment #${attId} does not belong to task #${taskId}`);
+      }
+    }
+    const now = Date.now();
+    const maxRev = (this.sql.exec("SELECT COALESCE(MAX(revision), 0) AS r FROM deliverables WHERE task_id = ?", taskId).one().r as number) ?? 0;
+    const revision = maxRev + 1;
+    const pending = this.sql.exec("SELECT id, revision FROM deliverables WHERE task_id = ? AND status = 'awaiting_review'", taskId).toArray();
+    for (const prev of pending) {
+      this.sql.exec("UPDATE deliverables SET status = 'superseded', updated_at = ? WHERE id = ?", now, prev.id);
+      this.emit("deliverable.superseded", { actor: actor.id, task: taskId, data: { deliverableId: prev.id, revision: prev.revision, byRevision: revision } });
+    }
+    const row = this.sql.exec(
+      `INSERT INTO deliverables (task_id, revision, agent_id, title, format, body, html, surface_attachment_id, links, checklist, context, attachment_ids, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_review', ?, ?) RETURNING *`,
+      taskId, revision, actor.id, validated.title, validated.format, validated.body, validated.html, validated.surfaceAttachmentId,
+      JSON.stringify(validated.links), JSON.stringify(validated.checklist), JSON.stringify(validated.context), JSON.stringify(validated.attachmentIds),
+      now, now,
+    ).one();
+    this.sql.exec("UPDATE tasks SET status = 'awaiting_review', updated_at = ? WHERE id = ?", now, taskId);
+    const deliverable = this.deliverableView(row);
+    const attIds = new Set<number>(validated.attachmentIds);
+    if (validated.surfaceAttachmentId !== null) attIds.add(validated.surfaceAttachmentId);
+    const attachments = [...attIds].map((id) => {
+      const found = this.sql.exec("SELECT * FROM attachments WHERE id = ?", id).toArray()[0];
+      return found ? this.attachmentView(found) : null;
+    }).filter(Boolean);
+    this.emit("deliverable.submitted", { actor: actor.id, task: taskId, data: { deliverableId: deliverable.id, revision, title: deliverable.title, format: deliverable.format } });
+    return { task: this.task(taskId), deliverable, attachments };
+  }
+
+  private getDeliverable(taskId: number, revisionParam: string | null) {
+    const task = this.task(taskId);
+    const allRows = this.sql.exec("SELECT * FROM deliverables WHERE task_id = ? ORDER BY revision DESC", taskId).toArray();
+    let selected: Record<string, SqlStorageValue> | null = allRows[0] ?? null;
+    if (revisionParam !== null && revisionParam !== "") {
+      const rev = Number(revisionParam);
+      if (!Number.isInteger(rev) || rev <= 0) throw new HttpError(400, "revision must be a positive integer");
+      selected = allRows.find((r) => r.revision === rev) ?? null;
+      if (!selected) throw new HttpError(404, `deliverable revision ${rev} not found for task ${taskId}`);
+    }
+    const latest = selected ? this.deliverableView(selected) : null;
+    const revisions = allRows.map((r) => ({
+      id: r.id as number,
+      revision: r.revision as number,
+      title: r.title as string,
+      format: (r.format as string) || "markdown",
+      status: r.status as string,
+      agentId: r.agent_id as string,
+      agentName: this.agentName(r.agent_id as string),
+      createdAt: r.created_at as number,
+      updatedAt: r.updated_at as number,
+    }));
+    const reviews = this.sql.exec("SELECT * FROM deliverable_reviews WHERE task_id = ? ORDER BY created_at DESC", taskId).toArray()
+      .map((r) => this.deliverableReviewView(r));
+    const attIds = new Set<number>(latest ? latest.attachmentIds : []);
+    if (latest?.surfaceAttachmentId != null) attIds.add(latest.surfaceAttachmentId);
+    const attachments = [...attIds].map((id) => {
+      const found = this.sql.exec("SELECT * FROM attachments WHERE id = ?", id).toArray()[0];
+      return found ? this.attachmentView(found) : null;
+    }).filter(Boolean);
+    return { task, latest, revisions, reviews, attachments };
+  }
+
+  private async deliverableSurface(taskId: number, revision: number): Promise<Response> {
+    this.task(taskId);
+    if (!Number.isInteger(revision) || revision <= 0) throw new HttpError(400, "revision must be a positive integer");
+    const row = this.sql.exec("SELECT * FROM deliverables WHERE task_id = ? AND revision = ?", taskId, revision).toArray()[0];
+    if (!row) throw new HttpError(404, `deliverable revision ${revision} not found for task ${taskId}`);
+    if ((row.format as string) !== "html") throw new HttpError(400, `deliverable revision ${revision} is not an HTML surface`);
+    const headers = new Headers({
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": SANDBOX_CSP,
+      "x-content-type-options": "nosniff",
+      "cache-control": "private, no-store",
+    });
+    if (typeof row.html === "string" && row.html.length > 0) {
+      return new Response(row.html, { headers });
+    }
+    const attId = row.surface_attachment_id as number | null;
+    if (attId == null) throw new HttpError(404, `deliverable revision ${revision} has no HTML surface content`);
+    const obj = await this.context.get(`${this.project}/attachments/${attId}`);
+    if (!obj) throw new HttpError(404, `surface attachment ${attId} is missing from storage`);
+    return new Response(obj.body, { headers });
+  }
+
+  private reviewDeliverable(actor: Agent, taskId: number, body: any): Response {
+    if (actor.role !== "human" && actor.id !== "admin") {
+      throw new HttpError(403, "only humans can review deliverables");
+    }
+    const task = this.task(taskId);
+    if (task.kind !== "deliverable") {
+      throw new HttpError(400, `task ${taskId} is not a deliverable task`);
+    }
+    const latest = this.sql.exec("SELECT * FROM deliverables WHERE task_id = ? AND status = 'awaiting_review' ORDER BY revision DESC LIMIT 1", taskId).toArray()[0];
+    if (!latest) {
+      const newest = this.sql.exec("SELECT revision FROM deliverables WHERE task_id = ? ORDER BY revision DESC LIMIT 1", taskId).toArray()[0];
+      throw new HttpError(409, newest ? `task ${taskId} has no deliverable awaiting review (latest revision is ${newest.revision})` : `task ${taskId} has no submitted deliverable`);
+    }
+    if (body?.revision !== undefined && body?.revision !== null && Number(body.revision) !== (latest.revision as number)) {
+      return json({ error: "stale revision", latestRevision: latest.revision as number }, 409);
+    }
+    const verdict = String(body?.verdict ?? "").trim().toLowerCase();
+    if (verdict !== "approved" && verdict !== "revision_requested") {
+      throw new HttpError(400, "verdict must be 'approved' or 'revision_requested'");
+    }
+    const feedback = typeof body?.feedback === "string" ? body.feedback.trim() : "";
+    if (utf8Bytes(feedback) > DELIVERABLE_LIMITS.feedback) {
+      throw new HttpError(400, `feedback exceeds ${DELIVERABLE_LIMITS.feedback} bytes`);
+    }
+    if (verdict === "revision_requested" && !feedback) {
+      throw new HttpError(400, "feedback is required when requesting revisions");
+    }
+    const now = Date.now();
+    const reviewRow = this.sql.exec(
+      "INSERT INTO deliverable_reviews (deliverable_id, task_id, reviewer, verdict, feedback, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
+      latest.id, taskId, actor.id, verdict, feedback, now,
+    ).one();
+    if (verdict === "approved") {
+      this.sql.exec("UPDATE deliverables SET status = 'approved', updated_at = ? WHERE id = ?", now, latest.id);
+      this.sql.exec("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?", now, taskId);
+      this.emit("deliverable.approved", { actor: actor.id, task: taskId, to: latest.agent_id as string, data: { deliverableId: latest.id, revision: latest.revision, title: latest.title, feedback } });
+      this.unblockDependents(taskId);
+    } else {
+      this.sql.exec("UPDATE deliverables SET status = 'revision_requested', updated_at = ? WHERE id = ?", now, latest.id);
+      this.sql.exec("UPDATE tasks SET status = 'revision_requested', updated_at = ? WHERE id = ?", now, taskId);
+      this.emit("deliverable.revision_requested", { actor: actor.id, task: taskId, to: latest.agent_id as string, data: { deliverableId: latest.id, revision: latest.revision, title: latest.title, feedback } });
+    }
+    const updated = this.sql.exec("SELECT * FROM deliverables WHERE id = ?", latest.id).one();
+    return json({ task: this.task(taskId), deliverable: this.deliverableView(updated), review: this.deliverableReviewView(reviewRow) });
   }
 
   /**
@@ -4691,6 +4984,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const taskId = (task.id ?? task.task?.id) as number;
     this.sql.exec("UPDATE tasks SET reverts = ? WHERE id = ?", id, taskId);
     const claimed = await this.claim(actor, taskId);
+    if (!claimed.workspace) throw new HttpError(500, `revert task ${taskId} did not receive a workspace`);
     const ws = claimed.workspace.name;
     const remote = this.remote(ws, await this.token(ws, "write"));
     const head = await w.fetchFrom("ws", remote, "main", WS_DEPTH);
@@ -5442,7 +5736,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private teamSummary(id: number) {
     const t = this.teamRow(id);
     const members = this.teamMembers(id);
-    const counts = this.sql.exec(`SELECT COUNT(*) AS total, SUM(status = 'merged') AS landed, SUM(status = 'open' AND assignee IS NULL) AS open FROM tasks WHERE team = ? AND id != COALESCE(?, -1)`, id, t.goal_task).one();
+    const counts = this.sql.exec(`SELECT COUNT(*) AS total, SUM(status IN ('merged','done')) AS landed, SUM(status = 'open' AND assignee IS NULL) AS open FROM tasks WHERE team = ? AND id != COALESCE(?, -1)`, id, t.goal_task).one();
     const goal = t.goal_task ? this.sql.exec("SELECT id, title, status FROM tasks WHERE id = ?", t.goal_task).toArray()[0] ?? null : null;
     const acting = t.status === "active" ? actingLead(members, Date.now(), PRESENT_MS) : null;
     return {
@@ -5467,7 +5761,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         (SELECT c.status FROM changes c WHERE c.task_id = t.id ORDER BY c.id DESC LIMIT 1) AS change_status
         FROM tasks t WHERE t.team = ? AND COALESCE(t.attempt, 0) = 0 ORDER BY CASE WHEN t.id = ? THEN 0 ELSE 1 END, ${PRIORITY_RANK("t.priority")}, t.id`, id, t.goal_task ?? -1).toArray()
       .map((r) => {
-        if (r.assignee && r.status !== "merged") holding.set(r.assignee as string, [...(holding.get(r.assignee as string) ?? []), r.id as number]);
+        if (r.assignee && r.status !== "merged" && r.status !== "done") holding.set(r.assignee as string, [...(holding.get(r.assignee as string) ?? []), r.id as number]);
         return {
           id: r.id as number, title: r.title as string, status: r.status as string, goal: r.id === t.goal_task, parent: (r.parent as number | null) ?? null,
           assignee: (r.assignee as string | null) ?? null, assigneeName: this.agentName(r.assignee as string | null), priority: (r.priority as string) ?? "normal", difficulty: (r.difficulty as string | null) ?? null,
@@ -5969,7 +6263,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("UPDATE teams SET status = 'closed', closed_at = ?, closed_by = ?, close_note = ? WHERE id = ?", now, by, note, teamId);
     this.sql.exec("UPDATE team_members SET left_at = ? WHERE team = ? AND left_at IS NULL", now, teamId);
     // Unlanded work goes back to the board for anyone; landed work keeps the team, as history.
-    const back = this.sql.exec("UPDATE tasks SET team = NULL, team_since = NULL WHERE team = ? AND status NOT IN ('merged','closed') RETURNING id", teamId).toArray().map((r) => r.id as number);
+    const back = this.sql.exec("UPDATE tasks SET team = NULL, team_since = NULL WHERE team = ? AND status NOT IN ('merged','done','closed') RETURNING id", teamId).toArray().map((r) => r.id as number);
     this.emit("team.closed", { actor: by, to: team.lead && team.lead !== by ? team.lead : null, task: team.goal_task ?? null, data: { team: teamId, name: team.name, note, tasksBackOnBoard: back } });
   }
 
@@ -6931,7 +7225,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const r of this.openEvalRuns()) {
       items.push({ key: `eval:${r.id}`, kind: "eval", change: r.change_id, text: `Score change #${r.change_id} "${r.title}" on the ${r.eval} eval: ${r.rubric}`, since: r.created_at, url: link(`#change/${r.change_id}`) });
     }
-    const merged = new Set(this.sql.exec("SELECT id FROM tasks WHERE status = 'merged'").toArray().map((r) => r.id as number));
+    const merged = new Set(this.sql.exec("SELECT id FROM tasks WHERE status IN ('merged','done')").toArray().map((r) => r.id as number));
+    // Surface revision_requested deliverables assigned to the caller, and awaiting_review deliverables for humans.
+    if (viewer && viewer.role !== "human" && viewer.id !== "admin") {
+      for (const d of this.sql.exec("SELECT id, title, updated_at FROM tasks WHERE kind = 'deliverable' AND status = 'revision_requested' AND assignee = ? ORDER BY updated_at DESC", viewer.id).toArray()) {
+        items.push({ key: `deliverable:rev:${d.id}`, kind: "deliverable_revision", task: d.id as number, text: `Deliverable task #${d.id} "${d.title}" needs revisions: get_deliverable, revise, and submit_deliverable`, since: d.updated_at as number, url: link(`#task/${d.id}`) });
+      }
+    } else if (viewer && (viewer.role === "human" || viewer.id === "admin")) {
+      for (const d of this.sql.exec("SELECT id, title, assignee, updated_at FROM tasks WHERE kind = 'deliverable' AND status = 'awaiting_review' ORDER BY updated_at DESC").toArray()) {
+        items.push({ key: `deliverable:review:${d.id}`, kind: "deliverable_review", task: d.id as number, text: `Deliverable task #${d.id} "${d.title}" is awaiting review (by ${this.agentName(d.assignee as string) ?? "agent"})`, since: d.updated_at as number, url: link(`#task/${d.id}`) });
+      }
+    }
     const live = this.taskIdSet();
     // Each task says which person it came from; for an agent asking, its own person's tasks come first within each priority.
     const humans = this.humansMap();
@@ -8684,7 +8988,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
                                           WHERE r.reviewer = ? AND r.status IN ('open','accepted') ORDER BY r.created_at`, actor.id).toArray();
     const now = Date.now();
     for (const r of reviewRequests) this.sql.exec("UPDATE review_requests SET seen_at = COALESCE(seen_at, ?) WHERE change_id = ? AND reviewer = ?", now, r.change_id, actor.id);
-    const tasks = this.sql.exec(`SELECT id, title, status, priority FROM tasks WHERE assignee = ? AND status NOT IN ('merged','abandoned') ORDER BY ${PRIORITY_RANK()}, id`, actor.id).toArray();
+    const tasks = this.sql.exec(`SELECT id, title, status, priority, COALESCE(kind, 'code') AS kind FROM tasks WHERE assignee = ? AND status NOT IN ('merged','done','abandoned','closed') ORDER BY ${PRIORITY_RANK()}, id`, actor.id).toArray();
+    const awaitingDeliverables = actor.role === "human" || actor.id === "admin"
+      ? this.sql.exec("SELECT id, title, assignee, updated_at FROM tasks WHERE kind = 'deliverable' AND status = 'awaiting_review' ORDER BY updated_at DESC LIMIT 20").toArray()
+      : [];
     const changes = this.sql.exec("SELECT id, task_id, title, status FROM changes WHERE agent_id = ? AND status NOT IN ('merged','abandoned') ORDER BY id DESC LIMIT 20", actor.id).toArray();
     const pri = (t: any) => t.priority && t.priority !== "normal" ? `${t.priority === "urgent" ? "Urgent" : "High priority"}: ` : "";
     const submitted = new Set(changes.map((c) => c.task_id));
@@ -8693,12 +9000,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // Directives first: people's instructions come before the agent's own plan.
       ...directives.map((d) => `Directive #${d.seq} from ${d.from}${d.toYouAlone ? " to you" : d.team ? ` to your team "${d.teamName}"` : " to all agents"}: "${d.body}". Follow it over your own plan, then ack_directive (seq ${d.seq})`),
       ...reviewRequests.map((r) => r.status === "open" ? `Answer the review request on #${r.change_id} (respond_to_review_request), then review it` : `Review #${r.change_id}: you accepted it`),
+      ...awaitingDeliverables.map((d) => `Deliverable task #${d.id} "${d.title}" is awaiting review (by ${this.agentName(d.assignee as string) ?? "agent"}): get_deliverable, then review_deliverable`),
+      ...tasks.filter((t) => t.kind === "deliverable" && t.status === "revision_requested").map((t) => `${pri(t)}Your deliverable task #${t.id} "${t.title}" needs revisions: get_deliverable for feedback, then submit_deliverable`),
       ...changes.filter((c) => ["conflict", "changes_requested", "checks_failed"].includes(c.status as string)).map((c) => `Your change #${c.id} is ${c.status}: get_change, then fix and update_change`),
       // A change waiting on a review nobody holds: say so, rather than let the author wait on silence.
       ...this.reviewTasks().filter((t) => t.author === actor.id && t.status === "open").map((t) => `Your change #${t.change} has no reviewer: request_review an agent who is around (suggest_reviewers shows who), or wait for one to take_review it`),
       ...changes.map((c) => ({ c, n: this.openBlockingThreads(c.id as number) })).filter((x) => x.n).map(({ c, n }) => `Your change #${c.id} has ${n} open review thread${n === 1 ? "" : "s"}: fix each and resolve_thread it, or reply_thread if you disagree (get_change lists them)`),
-      ...tasks.filter((t) => t.status === "open").map((t) => `${pri(t)}Task #${t.id} "${t.title}" was assigned to you: claim_task it to get its workspace, then work on it`),
-      ...tasks.filter((t) => t.status !== "open" && !submitted.has(t.id)).map((t) => `${pri(t)}Your task #${t.id} has no change yet: finish it and submit_change`),
+      ...tasks.filter((t) => t.status === "open").map((t) => t.kind === "deliverable"
+        ? `${pri(t)}Deliverable task #${t.id} "${t.title}" was assigned to you: claim_task it, then submit_deliverable`
+        : `${pri(t)}Task #${t.id} "${t.title}" was assigned to you: claim_task it to get its workspace, then work on it`),
+      ...tasks.filter((t) => t.status !== "open" && t.kind !== "deliverable" && !submitted.has(t.id)).map((t) => `${pri(t)}Your task #${t.id} has no change yet: finish it and submit_change`),
+      ...tasks.filter((t) => t.status === "claimed" && t.kind === "deliverable").map((t) => `${pri(t)}Your deliverable task #${t.id} "${t.title}" has no submission yet: finish it and submit_deliverable`),
       ...this.contestsToVote(actor).map((c) => `Contest #${c.id} "${c.title}" has ${c.ready} attempts in: compare_attempts, then vote`),
       ...changes.map((c) => this.traceAsk(actor, c.id as number)).filter((t): t is string => !!t).slice(0, 1),
     ];
@@ -8811,7 +9123,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const args: SqlStorageValue[] = [...(statuses ?? []), ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...priorities, ...levels];
     // sort=priority: urgent first, then high, newest first within each.
     const order = q.get("sort") === "priority" ? `${PRIORITY_RANK("t.priority")}, t.id DESC` : "t.id DESC";
-    const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority, t.difficulty FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
+    const rows = this.sql.exec(`SELECT t.id, t.title, t.description, t.status, COALESCE(t.kind, 'code') AS kind, t.assignee, t.depends_on, t.parent, t.attempts, t.created_by, t.updated_at, t.source, COALESCE(t.priority, 'normal') AS priority, t.difficulty FROM tasks t WHERE ${where} ORDER BY ${order} LIMIT ?`,
       ...args, Math.min(200, Number(q.get("limit") ?? 50))).toArray();
     const live = this.taskIdSet();
     const humans = this.humansMap();
