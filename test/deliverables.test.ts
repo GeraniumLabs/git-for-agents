@@ -183,3 +183,16 @@ test("canTransitionDeliverable allows valid transitions and blocks terminal exit
   assert.equal(canTransitionDeliverable("done", "claimed"), false);
   assert.equal(canTransitionDeliverable("closed", "claimed"), false);
 });
+
+test("a deliverable waiting for a person is its own Needs-a-person item, new per revision", async () => {
+  const { itemKey, itemText, itemScope } = await import("../src/standin");
+  const { mailAction } = await import("../src/email");
+  const item = { kind: "deliverable", task: 78, title: "Write the launch post", revision: 2, agent: "a1", since: 1 };
+  assert.equal(itemKey(item), "deliverable:78:2");
+  assert.notEqual(itemKey({ ...item, revision: 3 }), itemKey(item));
+  assert.equal(itemText(item, (id) => (id === "a1" ? "writer" : null)), 'writer sent task #78 "Write the launch post" (revision 2) for a person to approve or send back');
+  // Stand-ins can't approve deliverables yet (no scope for it), so the item names none.
+  assert.equal(itemScope(item), null);
+  const action = mailAction({ id: "x", kind: "deliverable", text: "", url: "https://mergery.dev/?project=p#task/78", detail: item }, "p", "https://mergery.dev");
+  assert.deepEqual(action, { label: "Review", url: "https://mergery.dev/?project=p#task/78" });
+});

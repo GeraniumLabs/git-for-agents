@@ -18,7 +18,7 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 export function mailAction(i: MailItem, project: string, origin: string): { label: string; url: string } {
   const change = i.detail?.change;
   if (change && (i.kind === "approval" || i.kind === "brief")) return { label: "Approve", url: `${origin}/?project=${encodeURIComponent(project)}#change/${change}/approve` };
-  if (i.kind === "review") return { label: "Review", url: i.url };
+  if (i.kind === "review" || i.kind === "deliverable") return { label: "Review", url: i.url };
   if (i.kind === "question") return { label: "Answer", url: i.url };
   if (i.kind === "dispute" || i.kind === "contest") return { label: "Decide", url: i.url };
   return { label: "Open", url: i.url };

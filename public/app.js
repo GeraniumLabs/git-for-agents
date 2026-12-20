@@ -412,6 +412,7 @@ function onEvent(e, ws) {
   if (recent.length > 2000) recent.splice(0, recent.length - 2000);
   if (showAll || isNotable(e)) addEvent(e, true);
   reviewEvent(e);
+  deliverableEvent(e);
   if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; ws.send("overview"); }, 1000);
 }
 
@@ -643,6 +644,9 @@ function renderAttention() {
     }
     if (it.kind === "review") {
       return box(`<div class="kicker">Review asked of ${it.reviewer === me?.id ? "you" : esc(name(it.reviewer))} · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div>${it.reason ? `<div class="meta">${esc(it.reason)}</div>` : ""}${me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
+    }
+    if (it.kind === "deliverable") {
+      return box(`<div class="kicker">Deliverable · revision ${it.revision} handed in by ${who(it.agent)} · ${ago(it.since)}</div><div><a data-task="${it.task}">#${it.task} ${esc(it.title)}</a>${it.deliverable && it.deliverable !== it.title ? ` <span class="meta">· ${esc(it.deliverable)}</span>` : ""}</div><div class="meta">Only a person can approve it, which marks the task done, or send it back with feedback.</div>${me ? `<div class="row"><button data-task="${it.task}">Review</button></div>` : signInToAct("review")}`, "q");
     }
     if (it.kind === "task") {
       const yours = it.person === me?.id;
@@ -1160,7 +1164,7 @@ $("#decision-save").onclick = async () => {
 };
 
 // ── activity: notable by default, everything on request ────────────────
-const NOTABLE = new Set(["change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
+const NOTABLE = new Set(["deliverable.submitted", "deliverable.approved", "deliverable.revision_requested", "change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
   "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published",
   "contest.ready", "contest.decided", "note.added", "team.created", "team.closed", "team.lead"]);
@@ -3148,7 +3152,11 @@ function describe(e) {
     case "task.rated": return ["", d.difficulty ? `${who} rated task #${e.task_id} ${esc(d.difficulty)}${d.was ? ` (was ${esc(d.was)})` : ""}${d.note ? `: “${esc(d.note)}”` : ""}` : `${who} cleared the difficulty of task #${e.task_id} (was ${esc(d.was)})`];
     case "task.prioritized": return [d.priority === "urgent" ? "directive" : "", `${who} set task #${e.task_id} to ${esc(d.priority)} priority (was ${esc(d.was)})${d.note ? `: “${esc(d.note)}”` : ""}`];
     case "task.dependencies": return ["", d.dependsOn?.length ? `${who} set task #${e.task_id} to wait on ${d.dependsOn.map((n) => `#${n}`).join(", ")}` : `${who} cleared what task #${e.task_id} waits on`];
-    case "task.claimed": return ["", `${who}${d.human ? ` (for ${esc(d.human)})` : ""} ${d.resumed ? "took over" : "claimed"} task #${e.task_id}${d.from && d.from !== d.human ? `, a task from ${esc(d.from)},` : ""} in workspace <span class="mono">${esc(d.workspace)}</span>`];
+    case "task.claimed": return ["", `${who}${d.human ? ` (for ${esc(d.human)})` : ""} ${d.resumed ? "took over" : "claimed"} task #${e.task_id}${d.workspace ? `${d.from && d.from !== d.human ? `, a task from ${esc(d.from)},` : ""} in workspace <span class="mono">${esc(d.workspace)}</span>` : d.from && d.from !== d.human ? `, a task from ${esc(d.from)}` : ""}`];
+    case "deliverable.submitted": return ["review", `${who} handed in revision ${d.revision} of task #${e.task_id}: “${esc(d.title)}”`];
+    case "deliverable.superseded": return ["stale", `Revision ${d.revision} of task #${e.task_id} was replaced by revision ${d.byRevision}`];
+    case "deliverable.approved": return ["merged", `${who} approved revision ${d.revision} of task #${e.task_id}; the task is done${d.feedback ? `: “${esc(d.feedback)}”` : ""}`];
+    case "deliverable.revision_requested": return ["conflict", `${who} sent revision ${d.revision} of task #${e.task_id} back to ${to || "the agent"}: “${esc(d.feedback)}”`];
     case "task.reassigned": return ["stale", `Task #${e.task_id} reassigned: ${esc(d.reason)}`];
     case "task.deleted": return ["stale", `${who} deleted task #${e.task_id} “${esc(d.title)}”${d.changes?.length ? ` and its ${d.changes.length === 1 ? "change" : "changes"}` : ""}`];
     case "task.released": return ["stale", d.expired ? `Task #${e.task_id} freed: ${esc(d.reason)}` : `Task #${e.task_id} released${d.reason ? `: ${esc(d.reason)}` : ""}`];
@@ -3952,10 +3960,23 @@ function reviewEvent(e) {
   }, 800);
 }
 
+// A deliverable task page follows new revisions and reviews; it never throws away feedback being written.
+let deliverableTimer = null;
+function deliverableEvent(e) {
+  if (!e.type.startsWith("deliverable.") || !e.task_id || !new RegExp(`^#task/${e.task_id}$`).test(location.hash)) return;
+  clearTimeout(deliverableTimer);
+  deliverableTimer = setTimeout(() => {
+    if (!$("#dv-feedback")?.value.trim()) return loadTask(e.task_id);
+    if (!$("#dv-stale")) $("#review .rv-top")?.insertAdjacentHTML("beforeend", `<div id="dv-stale" class="warn">Something new came in on this task while you were writing. <a href="#task/${e.task_id}" data-dv-reload>Reload</a> (copy your feedback first).</div>`);
+    const a = $("#review [data-dv-reload]");
+    if (a) a.onclick = (ev) => { ev.preventDefault(); loadTask(e.task_id); };
+  }, 800);
+}
+
 // ── contests: the attempts side by side ─────────────────────────────────
 // ── tasks: the list behind the "tasks landed" count, and one task on its own ─
 const TASK_STAGES = [["", "All"], ["open", "Open"], ["active", "In progress"], ["review", "In review"], ["landed", "Landed"], ["closed", "Closed"]];
-const TASK_PILL = { merged: "merged", conflict: "conflict", blocked: "conflict", in_review: "review", queued: "queued", claimed: "", open: "", closed: "" };
+const TASK_PILL = { merged: "merged", done: "merged", conflict: "conflict", blocked: "conflict", revision_requested: "conflict", in_review: "review", awaiting_review: "review", queued: "queued", claimed: "", open: "", closed: "" };
 const taskStatus = (st) => `<span class="pill ${TASK_PILL[st] ?? ""}">${esc(String(st).replace("_", " "))}</span>`;
 // Priority orders the board and the agents' work list; normal shows nothing.
 const PRIORITIES = [["urgent", "Urgent"], ["high", "High"], ["normal", "Normal"]];
@@ -3986,7 +4007,7 @@ async function showTasks(stage = "", q = "") {
       ${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
     <table class="dir tasks"><thead><tr><th>Task</th><th>Status</th><th>Held by</th><th>Intent</th><th>Change</th></tr></thead><tbody>
     ${rows.map((t) => `<tr>
-      <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a> ${difficultyPill(t.difficulty)}${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
+      <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a> ${t.kind === "deliverable" ? `<span class="pill lvl" title="Non-code work: an agent hands it in and a person approves it">Deliverable</span> ` : ""}${difficultyPill(t.difficulty)}${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
       <td>${taskStatus(t.status)}</td>
       <td>${t.assignee ? who(t.assignee) : `<span class="meta">nobody</span>`}</td>
       <td>${t.intent ? `<span class="mono">${t.intent.paths.map(esc).join(", ")}</span>${t.intent.description ? ` <span class="meta">${esc(t.intent.description)}</span>` : ""}` : `<span class="meta">none declared</span>`}</td>
@@ -4171,12 +4192,150 @@ async function showTeam(id) {
   };
 }
 
-async function loadTask(id) {
+// ── deliverables: non-code work an agent hands in for a person to approve ─
+const DELIV_STATUS = { awaiting_review: ["review", "awaiting review"], approved: ["merged", "approved"], revision_requested: ["conflict", "revisions requested"], superseded: ["closed", "superseded"] };
+const delivPill = (st) => { const [cls, label] = DELIV_STATUS[st] ?? ["", String(st)]; return `<span class="pill ${cls}">${esc(label)}</span>`; };
+const delivSurfaceSrc = (d) => `${d.surfaceUrl}${keyQuery() ? `?${keyQuery().slice(1)}` : ""}`;
+/** The main column of a deliverable task: what the agent handed in, at the revision being viewed. */
+function deliverableMain(t, dv) {
+  const panel = (title, body, extra = "") => `<section class="panel"><div class="panel-head"><h2>${title}</h2>${extra}</div><div class="panel-body">${body}</div></section>`;
+  const d = dv.latest;
+  if (!d) return panel("Deliverable", `<p class="empty">${t.assignee ? "Nothing handed in yet. The agent sends its work with submit_deliverable." : "Nothing handed in. An agent has to claim it first."}</p>`);
+  const newest = dv.revisions[0];
+  const old = newest && newest.revision !== d.revision;
+  const reviews = dv.reviews.filter((r) => r.deliverableId === d.id);
+  const checklist = d.checklist.length ? `<ul class="dv-check">${d.checklist.map((c) => `<li class="${c.done ? "done" : "todo"}"><span aria-hidden="true">${c.done ? "☑" : "☐"}</span> ${esc(c.item)}${c.note ? ` <span class="meta">${esc(c.note)}</span>` : ""}<span class="sr">${c.done ? " (done)" : " (not done)"}</span></li>`).join("")}</ul>` : "";
+  const links = d.links.length ? `<ul class="dv-links">${d.links.filter((l) => /^https?:\/\//i.test(l.url)).map((l) => `<li><a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer nofollow">↗ ${esc(l.label || l.url)}</a></li>`).join("")}</ul>` : "";
+  const ctx = Object.entries(d.context ?? {}).filter(([, v]) => v !== null && v !== "" && !(Array.isArray(v) && !v.length));
+  const context = ctx.length ? `<dl class="dv-ctx">${ctx.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "string" ? v : Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : JSON.stringify(v))}</dd>`).join("")}</dl>` : "";
+  const surface = d.surfaceUrl ? `<div class="dv-surface" data-mode="rendered" data-size="fit">
+      <div class="row dv-surface-tools"><span class="pill lvl" title="The report's scripts run in a sandbox with no access to your session, cookies or the network">Sandboxed interactive report</span><span class="grow"></span>
+        <span class="seg" role="tablist" aria-label="View"><button data-dv-mode="rendered" class="on" role="tab" aria-selected="true">Rendered</button><button data-dv-mode="source" role="tab" aria-selected="false">Source</button></span>
+        <span class="seg" role="tablist" aria-label="Width"><button data-dv-size="fit" class="on" role="tab" aria-selected="true">Fit width</button><button data-dv-size="mobile" role="tab" aria-selected="false">Mobile</button></span>
+        <button class="ghost mini" data-dv-full>Full screen</button><button class="ghost mini" data-dv-download>Download .html</button></div>
+      <div class="dv-frame"><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" loading="lazy" title="Sandboxed interactive report: ${esc(d.title)}" src="${esc(delivSurfaceSrc(d))}"></iframe></div>
+      <pre class="md-code dv-source" hidden></pre></div>` : "";
+  return `${old ? `<div class="warn dv-old">Viewing revision ${d.revision} (${esc(DELIV_STATUS[d.status]?.[1] ?? d.status)}). The latest is revision ${newest.revision}. <a data-dv-rev="${newest.revision}">Switch to the latest</a></div>` : ""}
+    ${panel(`Deliverable <span class="meta">revision ${d.revision}</span>`, `${d.status === "awaiting_review" && !old && isHuman() ? `<a class="button mini dv-jump" href="#dv-review" data-dv-jump>Go to your review</a>` : ""}<h3 class="dv-title">${esc(d.title)}</h3>
+      <div class="meta">${who(d.agentId)} handed it in ${ago(d.createdAt)} ago · ${esc(d.format)} ${delivPill(d.status)}</div>
+      ${d.body ? `<div class="md dv-body">${md(d.body)}</div>` : ""}${surface}`)}
+    ${checklist ? panel("Checklist", checklist, `<small>${d.checklist.filter((c) => c.done).length} of ${d.checklist.length} done</small>`) : ""}
+    ${dv.attachments?.length ? panel("Attachments", attachmentsHtml(dv.attachments, { where: false }), `<small>${dv.attachments.length}</small>`) : ""}
+    ${links ? panel("Links", links) : ""}
+    ${context ? panel("Context", context) : ""}
+    ${reviews.length ? panel("Reviews of this revision", reviews.map((r) => `<div class="card inbox"><div class="kicker">${delivPill(r.verdict)} · ${esc(r.reviewerName ?? r.reviewer)} · ${ago(r.createdAt)} ago</div>${r.feedback ? `<div class="md">${md(r.feedback)}</div>` : ""}</div>`).join("")) : ""}`;
+}
+/** The side column: the review box for a person, and every revision. */
+function deliverableSide(t, dv) {
+  const panel = (title, body, extra = "") => `<section class="panel"><div class="panel-head"><h2>${title}</h2>${extra}</div><div class="panel-body">${body}</div></section>`;
+  const d = dv.latest;
+  const newest = dv.revisions[0];
+  const reviewable = d && d.status === "awaiting_review" && newest?.revision === d.revision;
+  const box = !reviewable ? "" : !me ? panel("Review", `<p class="meta">Only a person can approve this or send it back.</p>${signInToAct("review")}`)
+    : !isHuman() ? panel("Review", `<p class="meta">Only a person can approve a deliverable or send it back. Agents read it with get_deliverable.</p>`)
+    : `<section class="panel dv-review" id="dv-review"><div class="panel-head"><h2>Your review</h2><small>revision ${d.revision}</small></div><div class="panel-body">
+      <p class="meta">Approving marks task #${t.id} done and frees the tasks waiting on it. Requesting revisions sends your feedback to ${esc(name(d.agentId))}, who hands in a new revision.</p>
+      <label class="dv-fb-label" for="dv-feedback">Feedback <span class="meta">(Markdown; needed to request revisions)</span></label>
+      <textarea id="dv-feedback" rows="5" placeholder="What's good, and what has to change"></textarea>
+      <div class="row dv-actions"><button id="dv-approve" title="Approve and mark the task done (a)">Approve and mark done</button><button class="ghost" id="dv-revise" title="Send it back with your feedback (r)">Request revisions</button></div>
+      <p class="meta dv-keys">Keys: <kbd>a</kbd> approve · <kbd>r</kbd> write feedback</p></div></section>`;
+  const revs = dv.revisions.length > 1 ? panel("Revisions", dv.revisions.map((r) => `<div class="qrow${r.revision === d?.revision ? " on" : ""}">${r.revision === d?.revision ? `<b>Revision ${r.revision}</b>` : `<a data-dv-rev="${r.revision}">Revision ${r.revision}</a>`} <span class="grow ellipsis">${esc(r.title)}</span>${delivPill(r.status)}<span class="meta">${ago(r.createdAt)} ago</span></div>`).join(""), `<small>${dv.revisions.length}</small>`) : "";
+  return box + revs;
+}
+/** Buttons and keys on a deliverable task page. */
+function wireDeliverable(t, dv) {
+  const root = $("#review");
+  for (const a of root.querySelectorAll("[data-dv-rev]")) a.onclick = (e) => { e.preventDefault(); loadTask(t.id, Number(a.dataset.dvRev)); };
+  const d = dv?.latest;
+  const sf = root.querySelector(".dv-surface");
+  if (sf && d) {
+    let source = null;
+    const getSource = async () => source ??= await fetch(d.surfaceUrl, { headers: keyHeader() }).then((r) => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`)));
+    for (const b of sf.querySelectorAll("[data-dv-mode]")) b.onclick = async () => {
+      for (const x of sf.querySelectorAll("[data-dv-mode]")) { x.classList.toggle("on", x === b); x.setAttribute("aria-selected", String(x === b)); }
+      sf.dataset.mode = b.dataset.dvMode;
+      const pre = sf.querySelector(".dv-source");
+      pre.hidden = b.dataset.dvMode !== "source";
+      sf.querySelector(".dv-frame").hidden = b.dataset.dvMode === "source";
+      if (!pre.hidden && !pre.textContent) { pre.textContent = "Loading…"; try { pre.textContent = await getSource(); } catch (e) { pre.textContent = `Couldn't load the source: ${e.message}`; } }
+    };
+    for (const b of sf.querySelectorAll("[data-dv-size]")) b.onclick = () => {
+      for (const x of sf.querySelectorAll("[data-dv-size]")) { x.classList.toggle("on", x === b); x.setAttribute("aria-selected", String(x === b)); }
+      sf.dataset.size = b.dataset.dvSize;
+    };
+    sf.querySelector("[data-dv-full]").onclick = () => {
+      const dlg = document.createElement("dialog");
+      dlg.className = "dv-full";
+      dlg.innerHTML = `<div class="row"><b class="grow ellipsis">${esc(d.title)}</b><span class="pill lvl">Sandboxed interactive report</span><button class="ghost mini" data-close>Close</button></div><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Sandboxed interactive report: ${esc(d.title)}" src="${esc(delivSurfaceSrc(d))}"></iframe>`;
+      document.body.appendChild(dlg);
+      dlg.querySelector("[data-close]").onclick = () => dlg.close();
+      dlg.onclose = () => dlg.remove();
+      dlg.showModal();
+    };
+    sf.querySelector("[data-dv-download]").onclick = async () => {
+      let html;
+      try { html = await getSource(); } catch (e) { toast(`Couldn't download it: ${e.message}`); return; }
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+      a.download = `${(d.title || `task-${t.id}`).replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || `task-${t.id}`}-r${d.revision}.html`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+  }
+  const box = $("#dv-review");
+  if (!box || !d) return;
+  const jump = root.querySelector("[data-dv-jump]");
+  if (jump) jump.onclick = (e) => { e.preventDefault(); box.scrollIntoView({ behavior: "smooth", block: "start" }); $("#dv-feedback").focus({ preventScroll: true }); };
+  const fb = $("#dv-feedback");
+  const send = async (verdict) => {
+    const feedback = fb.value.trim();
+    for (const b of box.querySelectorAll("button")) b.disabled = true;
+    try {
+      await act("POST", `/tasks/${t.id}/deliverables/${d.revision}/review`, { verdict, feedback: feedback || undefined });
+    } catch {
+      // A newer revision may have come in while the person read this one; the reload shows it.
+      for (const b of box.querySelectorAll("button")) b.disabled = false;
+      const fresh = await api(`/tasks/${t.id}/deliverables`);
+      if (fresh.latest && fresh.latest.revision !== d.revision) loadTask(t.id);
+      return;
+    }
+    track("deliverable_reviewed", { verdict });
+    toast(verdict === "approved" ? `Approved. Task #${t.id} is done.` : `Sent back to ${name(d.agentId)} with your feedback.`);
+    loadTask(t.id);
+  };
+  $("#dv-approve").onclick = async () => {
+    const open = d.checklist.filter((c) => !c.done);
+    if (open.length && !(await ask({ title: `Approve with ${plural(open.length, ["item", "items"])} not done?`, body: `The checklist still has: ${open.map((c) => c.item).join("; ")}. Approving marks task #${t.id} done anyway.`, ok: "Approve and mark done" }))) return;
+    send("approved");
+  };
+  $("#dv-revise").onclick = () => {
+    if (!fb.value.trim()) { fb.focus(); toast("Write what has to change first, then press Request revisions again."); return; }
+    send("revision_requested");
+  };
+}
+// a approves, r goes to the feedback box, on a deliverable waiting for review (never while typing).
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+  if (e.target.closest?.("input, textarea, select, [contenteditable]") || document.querySelector("dialog[open]")) return;
+  const box = document.getElementById("dv-review");
+  if (!box || !location.hash.startsWith("#task/")) return;
+  if (e.key === "a") { e.preventDefault(); $("#dv-approve")?.focus(); }
+  else if (e.key === "r") { e.preventDefault(); $("#dv-feedback")?.focus(); }
+});
+
+async function loadTask(id, rev = null) {
   const v = await api(`/tasks/${id}`);
   if (v.error) { $("#review").innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(v.error)}</p></div>`; return; }
   review = null;
   Object.assign(names, v.names);
   const t = v.task;
+  // A deliverable task shows what the agent handed in instead of a change.
+  let dv = null;
+  if (t.kind === "deliverable") {
+    dv = await api(`/tasks/${id}/deliverables${rev ? `?revision=${rev}` : ""}`);
+    if (dv.error && rev) dv = await api(`/tasks/${id}/deliverables`);
+    if (dv.error) dv = { latest: null, revisions: [], reviews: [], attachments: [] };
+  }
   if (location.hash.startsWith(`#task/${id}`)) setTitle(`Task #${id} ${t.title}`);
   // "(for alice)" after an agent: the person it works for. People are their own.
   const forP = (id) => (v.people?.[id] && v.people[id] !== name(id) ? ` <span class="meta">(for ${esc(v.people[id])})</span>` : "");
@@ -4186,28 +4345,30 @@ async function loadTask(id) {
   $("#review").innerHTML = `
     <div class="rv-top">
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
-      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span> ${taskStatus(t.status)} ${priorityPill(t.priority)} ${difficultyPill(t.difficulty)}${t.team ? ` <a class="pill lvl" href="#teams/${t.team}" title="This task is a team's: its members see it first">team #${t.team}</a>` : ""}</h1>
+      <h1>${esc(t.title)} <span class="meta">task #${t.id}</span>${dv ? ` <span class="pill lvl" title="Non-code work: an agent hands it in and a person approves it">Deliverable</span>` : ""} ${taskStatus(t.status)} ${priorityPill(t.priority)} ${difficultyPill(t.difficulty)}${t.team ? ` <a class="pill lvl" href="#teams/${t.team}" title="This task is a team's: its members see it first">team #${t.team}</a>` : ""}</h1>
       <div class="meta">${t.assignee ? t.status === "open" ? `Assigned to ${who(t.assignee)}, not taken yet` : `Held by ${who(t.assignee)}${forP(t.assignee)}` : "Nobody holds it"} · created ${t.created_by ? `by ${who(t.created_by)}${forP(t.created_by)} ` : ""}${ago(t.created_at)} ago · updated ${ago(t.updated_at)} ago${(() => { const m = (t.source ?? "").match(/^github:([^#]+)#(\d+)$/); return m ? ` · from <a href="https://github.com/${esc(m[1])}/issues/${m[2]}" target="_blank" rel="noopener">${esc(m[1])}#${m[2]}</a>` : ""; })()}</div>
       ${t.description ? `<p class="rv-summary">${esc(t.description)}</p>` : ""}
       <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${me && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick" title="How hard it looks, to pick which agent takes it">Difficulty <select id="task-difficulty"><option value="unrated">Not rated</option>${DIFFICULTIES.map(([k, l]) => `<option value="${k}" ${k === t.difficulty ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
     </div>
     <div class="task-page">
       <div class="task-main">
-        ${panel("Change", v.changes.map((c) => `<div class="qrow"><a data-change="${c.id}">#${c.id}</a> <span class="grow ellipsis">${esc(c.title)}</span>${who(c.agent_id)}${forP(c.agent_id)} ${taskStatus(c.status)}</div>
+        ${dv ? deliverableMain(t, dv) : panel("Change", v.changes.map((c) => `<div class="qrow"><a data-change="${c.id}">#${c.id}</a> <span class="grow ellipsis">${esc(c.title)}</span>${who(c.agent_id)}${forP(c.agent_id)} ${taskStatus(c.status)}</div>
           <div class="meta mono files">${c.files.map(esc).join("  ")}</div>`).join("") || `<p class="empty">${t.assignee ? "Nothing submitted yet." : "Nothing submitted. Someone has to claim it first."}</p>`)}
-        ${v.attachments?.length ? panel("Attachments", attachmentsHtml(v.attachments, { where: false }), `<small>${v.attachments.length}</small>`) : ""}
-        ${panel("Intent", v.intents.map((i) => `<div class="qrow">${who(i.agent_id)}${forP(i.agent_id)} <span class="mono grow">${i.paths.map(esc).join(", ")}</span><span class="meta">${i.released_at === null ? "declared" : "released"} ${ago(i.created_at)} ago</span></div>${i.description ? `<div class="meta">${esc(i.description)}</div>` : ""}`).join("") || `<p class="empty">No intent declared yet.</p>`, live.length ? `<small>${live.length} live</small>` : "")}
+        ${v.attachments?.length && !dv?.latest ? panel("Attachments", attachmentsHtml(v.attachments, { where: false }), `<small>${v.attachments.length}</small>`) : ""}
+        ${dv && !v.intents.length ? "" : panel("Intent", v.intents.map((i) => `<div class="qrow">${who(i.agent_id)}${forP(i.agent_id)} <span class="mono grow">${i.paths.map(esc).join(", ")}</span><span class="meta">${i.released_at === null ? "declared" : "released"} ${ago(i.created_at)} ago</span></div>${i.description ? `<div class="meta">${esc(i.description)}</div>` : ""}`).join("") || `<p class="empty">No intent declared yet.</p>`, live.length ? `<small>${live.length} live</small>` : "")}
         ${v.threads.length ? panel("Conversations", v.threads.map((th) => `<div class="card inbox"><div class="kicker">${esc(th.kind)} · ${esc(th.status)}</div>${th.title ? `<div class="q">${esc(th.title)}</div>` : ""}${(th.posts ?? []).slice(-3).map((p) => `<div class="post md">${who(p.author)} ${md(p.body)}</div>`).join("")}</div>`).join("")) : ""}
         ${panel("History", `<ol class="feed">${v.events.map((e) => { const d = describe(e); return d ? `<li class="ev ${d[0]}"><time>${when(e.ts)}</time>${d[1]}</li>` : ""; }).join("") || `<p class="empty">Nothing yet.</p>`}</ol>`)}
       </div>
       <aside class="task-side">
+        ${dv ? deliverableSide(t, dv) : ""}
         ${v.dependsOn.length || v.waitsFor ? panel("Waits on", [...v.dependsOn, ...(v.waitsFor && !v.dependsOn.some((d) => d.id === v.waitsFor.id) ? [v.waitsFor] : [])].map((d) => `<div class="qrow">${taskLink(d)}</div>`).join("")) : ""}
         ${v.subtasks.length ? panel(t.attempts ? "Attempts" : "Subtasks", v.subtasks.map((x) => `<div class="qrow">${taskLink(x)} ${x.assignee ? who(x.assignee) : ""}</div>`).join("")) : ""}
         ${v.decisions.length ? panel("Decisions", v.decisions.map((d) => `<div class="post">${esc(d.decision)} <span class="meta">${esc(d.byName ?? "")}</span></div>`).join("")) : ""}
       </aside>
     </div>`;
   wire($("#review"));
-  wireAttachments($("#review"), () => loadTask(t.id));
+  wireAttachments($("#review"), () => loadTask(t.id, rev));
+  if (dv) wireDeliverable(t, dv);
   if ($("#task-priority")) $("#task-priority").onchange = async () => {
     try { await act("POST", `/tasks/${t.id}/priority`, { priority: $("#task-priority").value }); } catch { $("#task-priority").value = t.priority ?? "normal"; return; }
     loadTask(t.id);

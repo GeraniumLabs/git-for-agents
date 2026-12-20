@@ -53,6 +53,7 @@ export function itemKey(i: any): string {
     case "brief": return `${i.kind}:${i.change}`;
     case "task": return `task:${i.task}:${i.person}`;
     case "contest": return `contest:${i.contest}`;
+    case "deliverable": return `deliverable:${i.task}:${i.revision}`;
     default: return `${i.kind}:${i.change ?? i.task ?? i.thread ?? i.directive ?? ""}:${String(i.reason ?? "").replace(/ from .*/, "")}`;
   }
 }
@@ -67,6 +68,7 @@ export function itemText(i: any, name: (id: string | null) => string | null): st
     case "brief": return `Change #${i.change} "${i.title}" should have a person look: ${(i.reasons ?? []).join("; ")}`;
     case "contest": return `Contest #${i.contest} "${i.title}": pick the attempt that lands (${i.in} of ${i.attempts} in, ${i.changes.length} flagged for a person)`;
     case "review": return `${name(i.agent) ?? "An agent"} asked ${name(i.reviewer) ?? "a person"} to review #${i.change} "${i.title}"`;
+    case "deliverable": return `${name(i.agent) ?? "An agent"} sent task #${i.task} "${i.title}" (revision ${i.revision}) for a person to approve or send back`;
     case "task": return `${name(i.by) ?? "Someone"} gave ${name(i.person) ?? "a person"} task #${i.task} "${i.title}"`;
     default: return `Stuck: ${i.reason}${i.detail ? ` (${i.detail})` : ""}${i.agents?.length ? `; waiting on ${asker(i.agents)}` : ""}`;
   }

@@ -1046,3 +1046,34 @@ main > .projects-home { grid-column: 1 / -1; width: 100%; max-width: 960px; marg
 /* Sessions: every trace in the project. */
 .sessions-tools { flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
 .sessions-tools select { max-width: 240px; }
+/* Deliverables: non-code work an agent hands in, approved or sent back by a person. */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+#review h3.dv-title { margin: 0 0 2px; font-size: var(--fs-16); text-transform: none; letter-spacing: 0; color: var(--ink); }
+.dv-body { margin-top: 10px; }
+.dv-old { margin: 0; }
+.dv-check, .dv-links { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-13); }
+.dv-check li.todo > span:first-child { color: var(--warn); }
+.dv-check li.done > span:first-child { color: var(--ok); }
+.dv-ctx { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: var(--fs-13); }
+.dv-ctx dt { color: var(--muted); }
+.dv-ctx dd { margin: 0; overflow-wrap: anywhere; }
+.dv-surface { margin-top: 12px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.dv-surface-tools { padding: 6px 8px; border-bottom: 1px solid var(--line); flex-wrap: wrap; gap: 6px; margin: 0; }
+.dv-surface-tools .seg { float: none; }
+.dv-frame { background: #fff; display: flex; justify-content: center; }
+.dv-frame iframe { width: 100%; height: min(70vh, 720px); border: 0; display: block; background: #fff; }
+.dv-surface[data-size="mobile"] .dv-frame { background: var(--chip); padding: 10px 0; }
+.dv-surface[data-size="mobile"] .dv-frame iframe { width: 390px; max-width: 100%; border: 1px solid var(--line); }
+.dv-source { margin: 0; max-height: 70vh; overflow: auto; border-radius: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dv-review { border-color: var(--warn); }
+.dv-review .dv-fb-label { display: block; font-size: var(--fs-13); font-weight: 600; margin: 8px 0 4px; }
+.dv-review textarea { resize: vertical; }
+.dv-actions { flex-wrap: wrap; }
+.dv-keys kbd { font: inherit; font-size: var(--fs-11_5); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+.task-side .qrow.on { font-weight: 600; }
+dialog.dv-full { width: 96vw; height: 94vh; max-width: none; max-height: none; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+dialog.dv-full:not([open]) { display: none; }
+dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+@media (max-width: 900px) { .dv-keys { display: none; } .dv-actions button { flex: 1; } }
+.dv-jump { float: right; }
+@media (min-width: 901px) { a.button.dv-jump { display: none; } }

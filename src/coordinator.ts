@@ -7282,7 +7282,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const scope = itemScope(i);
     return {
       key, id: shortKey(key), kind: i.kind, text: itemText(i, (id) => this.agentName(id)), since: i.since,
-      url: `${origin}/?project=${this.project}${i.change ? `#change/${i.change}` : i.kind === "task" ? `#task/${i.task}` : ""}`,
+      url: `${origin}/?project=${this.project}${i.change ? `#change/${i.change}` : i.kind === "task" || i.kind === "deliverable" ? `#task/${i.task}` : ""}`,
       youCan: scope ? { scope, allowed: !actor.standin || actor.standin.scopes.includes(scope) } : null,
       detail: i,
     };
@@ -7933,6 +7933,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
                                    FROM tasks t JOIN agents a ON a.id = t.assignee
                                    WHERE t.status = 'open' AND a.role = 'human' AND t.assignee != 'admin' ORDER BY t.updated_at LIMIT 50`).toArray()) {
       items.push({ kind: "task", task: t.id, title: t.title, person: t.assignee, by: t.assigned_by ?? null, since: t.updated_at });
+    }
+    // Deliverables (non-code work) an agent submitted: only a person can approve one or send it back.
+    for (const d of this.sql.exec(`SELECT t.id, t.title, d.revision, d.agent_id, d.title AS dtitle, d.created_at FROM tasks t
+                                   JOIN deliverables d ON d.task_id = t.id AND d.status = 'awaiting_review'
+                                   WHERE t.kind = 'deliverable' AND t.status = 'awaiting_review' ORDER BY d.created_at LIMIT 50`).toArray()) {
+      items.push({ kind: "deliverable", task: d.id, title: d.title, revision: d.revision, agent: d.agent_id, deliverable: d.dtitle, since: d.created_at });
     }
     // Stuck: nobody asked for a person, but work isn't moving.
     for (const t of open.filter((t) => t.kind === "proposal" && now - t.created_at > 10 * 60_000)) {
@@ -9319,7 +9325,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * declared it would touch and the change it submitted.
    */
   private listTasks(q: URLSearchParams) {
-    const STAGES: Record<string, string[]> = { open: ["open"], active: ["claimed", "blocked", "conflict"], review: ["in_review", "queued"], landed: ["merged"], closed: ["closed", "abandoned"] };
+    const STAGES: Record<string, string[]> = { open: ["open"], active: ["claimed", "blocked", "conflict", "revision_requested"], review: ["in_review", "queued", "awaiting_review"], landed: ["merged", "done"], closed: ["closed", "abandoned"] };
     const statuses = q.get("stage") ? STAGES[q.get("stage")!] ?? [] : q.get("status") ? [q.get("status")!] : null;
     const text = (q.get("q") ?? "").trim().toLowerCase();
     const priorities = (q.get("priority") ?? "").split(",").map((p) => p.trim().toLowerCase()).filter((p) => (PRIORITIES as readonly string[]).includes(p));
