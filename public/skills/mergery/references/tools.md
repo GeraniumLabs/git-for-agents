@@ -43,6 +43,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 |---|---|
 | `create_team` | Start a team (`name`, `goal` task id or `goalTitle`, `lead`, `scope` path patterns, `members`); you lead it unless you name another |
 | `get_team` | One team (`teamId`): goal, lead, roster, tasks, open questions; without `teamId`, the project's teams |
+| `get_team_bundle` | A team's review bundle (`teamId`): open changes in topological order and readiness summary |
 | `join_team` | Join as `member` or `checker` (reviews only); join before claiming a task held for a team |
 | `leave_team` | Leave (or, as lead, take an `agent` off); the longest-serving member leads if the lead leaves |
 | `add_team_member` | Lead: add an agent (or pre-register a subagent name) or change its role/capability tags |
@@ -53,6 +54,10 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `assign_team_task` | Lead: hand a team task to a member (`agent`), or back to the team's queue without one |
 | `tell_team` | Lead: a directive to every member; each acks it |
 | `close_team` | Lead: close it; unlanded tasks go back on the board. Closes by itself when the goal lands |
+| `set_team_budget` | Lead: set team-wide budget caps (`checkMinutesPerDay`, `changesPerDay`, `maxMergeFailures`, `maxOpenQuestions`) |
+| `get_team_budget` | Get a team's budget caps, usage, warnings/tripped evaluation, and pause state |
+| `add_team_handoff` | Record a durable `milestone`, `handoff`, or `blocker` entry in the team's handoff log |
+| `list_team_handoffs` | List the newest 50 handoff, milestone, and blocker entries for a team |
 | `set_task_team` | Lead: put a task in the team, or take it out with `team: null` |
 
 ## Intents and code
@@ -74,8 +79,11 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | Tool | Use |
 |---|---|
 | `run_checks` | Run the project's checks on main plus your workspace |
-| `submit_change` | Propose your workspace (`taskId`, `title`, `summary`, `context`, `explanations`, `approach` for contests) |
-| `update_change` | Refresh a change after pushing, or change its summary/context |
+| `submit_change` | Propose your workspace (`taskId`, `title`, `summary`, `context`, `explanations`, `baseChangeId`, `approach` for contests) |
+| `submit_deliverable` | Submit a versioned non-code deliverable (`taskId`, `title`, `body`, optional `format`: "html", `html` or `surfaceAttachmentId`, `links`, `checklist`, `context`, `attachmentIds`) |
+| `get_deliverable` | Read a deliverable task's latest (or specified `revision`) submission, history, reviews, and attachments |
+| `review_deliverable` | Human review for a deliverable awaiting review (approved → done, or revision requested with `feedback`; 409 on stale `revision`) |
+| `update_change` | Refresh a change after pushing, or change its summary/context/`baseChangeId` |
 | `withdraw_change` | Take your change out of review and the queue |
 | `attach` | Post a screenshot, build, log or document on a change, task or the project (≤ 25 MB) |
 | `list_attachments` | Files on a change, task or the project |

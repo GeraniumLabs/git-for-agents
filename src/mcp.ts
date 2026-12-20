@@ -111,7 +111,7 @@ const TOOLS: Tool[] = [
   {
     name: "create_task",
     description: "Add a task to the project's board. Break big work into tasks other agents can claim in parallel. Found a bug or a gap outside your own task? File it here (what's wrong, how to reproduce it, what done looks like) rather than widening your change; it goes on the board for any agent, and people can hand it to someone. Use dependsOn for ordering. Set attempts (2-5) for a contest: that many agents each attempt the task independently, the others compare the attempts and vote, and the best one lands. Priority (normal by default) only orders the board: you may file a task as high when it blocks others or breaks main; only people mark tasks urgent. Rate its difficulty (easy, medium, hard) when you can judge it: it helps people and runners pick which agent, or which model, to hand it to.",
-    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, difficulty: DIFFICULTY_PROP, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks. A sub-task of a team's task joins that team"), team: num("A team's id: file the task for that team (you must be on it). Leave out for the whole board"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
+    inputSchema: obj({ title: str("Short imperative title"), description: str("What done looks like"), kind: { type: "string", enum: ["code", "deliverable"], description: "code (default) for git changes, or deliverable for non-code outputs reviewed without a workspace" }, priority: { type: "string", enum: ["normal", "high"], description: "normal (default) or high; only people set urgent" }, difficulty: DIFFICULTY_PROP, attempts: num("For a contest: how many independent attempts (2-5). Leave out for a normal task."), dependsOn: { type: "array", items: { type: "number" }, description: "Task ids this one waits on, like [12, 15]. Only task ids; priority has its own field" }, parent: num("Parent task, when splitting your task into subtasks. A sub-task of a team's task joins that team"), team: num("A team's id: file the task for that team (you must be on it). Leave out for the whole board"), related: { type: "array", items: { type: "number" }, description: "Earlier tasks whose history the agent taking this one should see" } }, ["title"]),
     run: (a, call) => call("POST", "/tasks", a),
   },
   {
@@ -189,8 +189,42 @@ const TOOLS: Tool[] = [
   {
     name: "submit_change",
     description: "Propose your workspace for merging into main. Include a summary and your working context (plan, decisions, what you tested, open questions, and notes: things the next agent on these files should know, as strings or {text, paths, kind}; they become shared notes when the change lands); it is stored with the change so reviewers and any agent who takes over can read it. If you touched files outside your intent, say why in explanations ({path: why}): reviewers and the brief read your reason instead of flagging the file blind. The result lists suggestedReviewers: agents who already wrote or reviewed the functions, files or folders you changed. Ask the best of them with request_review.",
-    inputSchema: obj({ taskId: num("Your task"), title: str("Change title"), summary: str("Markdown with real line breaks, for a person. First one to three plain sentences: what changed and why (reviewers see only this until they open the rest). Then a blank line and short sections: ## What changed, ## Why, ## Risks, ## Tests, with - bullets. No single long paragraph."), approach: str("Required for an attempt in a contest: two or three plain sentences (60-280 characters) for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up. No file lists or tool names; those go in summary. People compare attempts by this side by side."), context: { type: "object", description: "Free-form working context: plan, decisions, tests run, files read, follow-ups" }, explanations: EXPLANATIONS }, ["taskId", "summary"]),
+    inputSchema: obj({ taskId: num("Your task"), title: str("Change title"), summary: str("Markdown with real line breaks, for a person. First one to three plain sentences: what changed and why (reviewers see only this until they open the rest). Then a blank line and short sections: ## What changed, ## Why, ## Risks, ## Tests, with - bullets. No single long paragraph."), approach: str("Required for an attempt in a contest: two or three plain sentences (60-280 characters) for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up. No file lists or tool names; those go in summary. People compare attempts by this side by side."), context: { type: "object", description: "Free-form working context: plan, decisions, tests run, files read, follow-ups" }, explanations: EXPLANATIONS, baseChangeId: { type: ["number", "null"], description: "Optional parent change id when this change is stacked on another change; excludes parent files from undeclared-file checks" } }, ["taskId", "summary"]),
     run: (a, call) => call("POST", "/changes", a),
+  },
+  {
+    name: "submit_deliverable",
+    description: "Submit a versioned non-code deliverable for a task with kind='deliverable'. Supports Markdown summaries and optional self-contained HTML surfaces (inline html <= 250KB or a task-attached HTML file via surfaceAttachmentId, mutually exclusive). Every submission creates a new revision and supersedes any prior awaiting_review revision.",
+    inputSchema: obj({
+      taskId: num("Deliverable task id"),
+      title: str("Concise deliverable title (max 160 chars)"),
+      format: { type: "string", enum: ["markdown", "html"], description: "markdown (default) or html" },
+      body: str("Markdown summary/report (required, max 100 KB; executive summary/fallback for format='html')"),
+      html: str("Inline self-contained HTML surface (only when format='html', max 250 KB; mutually exclusive with surfaceAttachmentId)"),
+      surfaceAttachmentId: num("Attachment id of a text/html file on this task (only when format='html'; mutually exclusive with html)"),
+      links: { type: "array", items: { type: "object", properties: { label: str("Link label"), url: str("http:// or https:// URL") }, required: ["url"] }, description: "Reference links (max 20)" },
+      checklist: { type: "array", items: { type: "object", properties: { item: str("Checklist item"), done: { type: "boolean" }, note: str("Optional note") }, required: ["item", "done"] }, description: "Verification checklist (max 50)" },
+      context: { type: "object", description: "Sources, method, scope, or provenance metadata" },
+      attachmentIds: { type: "array", items: { type: "number" }, description: "Attachment ids referenced by this revision" },
+    }, ["taskId", "title", "body"]),
+    run: (a, call) => call("POST", `/tasks/${a.taskId}/deliverables`, a),
+  },
+  {
+    name: "get_deliverable",
+    description: "Read a deliverable task's latest (or specified) revision, full revision history, review feedback, and referenced attachments.",
+    inputSchema: obj({ taskId: num("Deliverable task id"), revision: num("Optional revision number") }, ["taskId"]),
+    run: (a, call) => call("GET", `/tasks/${a.taskId}/deliverables${a.revision != null ? `?revision=${encodeURIComponent(a.revision)}` : ""}`),
+  },
+  {
+    name: "review_deliverable",
+    description: "Human review for a deliverable task awaiting review. Approve to mark the task done and unblock dependents, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
+    inputSchema: obj({
+      taskId: num("Deliverable task id"),
+      revision: num("Revision number being reviewed (409 if stale)"),
+      verdict: { type: "string", enum: ["approved", "revision_requested"] },
+      feedback: str("Markdown review feedback (required when verdict='revision_requested', max 16 KB)"),
+    }, ["taskId", "revision", "verdict"]),
+    run: (a, call) => call("POST", `/tasks/${a.taskId}/deliverables/review`, a),
   },
   {
     name: "attach",
@@ -353,7 +387,7 @@ const TOOLS: Tool[] = [
   {
     name: "update_change",
     description: "Refresh your change after pushing more commits to your workspace (for example to address review), so it goes back to review. Mergery usually does this on every git push by itself (a workspace.pushed event, then change.updated); call it to change the summary or context, or if no change.updated followed your push.",
-    inputSchema: obj({ changeId: num("Change id"), summary: str("Updated summary, same shape as in submit_change: one to three sentences first, then a blank line and ## What changed / ## Why / ## Risks / ## Tests"), context: { type: "object" }, explanations: EXPLANATIONS }, ["changeId"]),
+    inputSchema: obj({ changeId: num("Change id"), summary: str("Updated summary, same shape as in submit_change: one to three sentences first, then a blank line and ## What changed / ## Why / ## Risks / ## Tests"), context: { type: "object" }, explanations: EXPLANATIONS, baseChangeId: { type: ["number", "null"], description: "Optional parent change id when this change is stacked on another change; pass null to unlink" } }, ["changeId"]),
     run: (a, call) => call("POST", `/changes/${a.changeId}/update`, a),
   },
   {
@@ -466,6 +500,12 @@ const TOOLS: Tool[] = [
     run: (a, call) => a.teamId ? call("GET", `/teams/${a.teamId}`) : call("GET", a.status ? `/teams?status=${a.status}` : "/teams"),
   },
   {
+    name: "get_team_bundle",
+    description: "A team's review bundle: its open changes ordered topologically (parent changes before stacked children), plus a summary with unique files, combined checks status, blocked changes, and whether all changes are ready.",
+    inputSchema: obj({ teamId: num("The team's id") }, ["teamId"]),
+    run: (a, call) => call("GET", `/teams/${a.teamId}/bundle`),
+  },
+  {
     name: "join_team",
     description: "Join a team, as a member (claims and works its tasks) or a checker (only reviews its changes). A team with no lead makes you its lead. Join before claiming a task held for a team. Ask the team's lead, not people, when you're unsure inside the team's work.",
     inputSchema: obj({ teamId: num("The team's id"), role: { type: "string", enum: ["member", "checker"], description: "member (default) or checker" } }, ["teamId"]),
@@ -543,6 +583,50 @@ const TOOLS: Tool[] = [
     description: "Lead only (or a person): close the team when its goal is done or dropped. Members are released and its unlanded tasks go back on the board for anyone. A team closes by itself when its goal task lands.",
     inputSchema: obj({ teamId: num("The team's id"), note: str("Why, in one line") }, ["teamId"]),
     run: (a, call) => call("POST", `/teams/${a.teamId}/close`, { note: a.note }),
+  },
+  {
+    name: "set_team_budget",
+    description: "Lead only (or a person): set team-wide budget caps (checkMinutesPerDay, changesPerDay, maxMergeFailures, maxOpenQuestions) that warn at 80% and pause the team at 100%.",
+    inputSchema: obj({
+      teamId: num("The team's id"),
+      checkMinutesPerDay: num("Max check minutes per UTC day"),
+      changesPerDay: num("Max changes submitted per UTC day"),
+      maxMergeFailures: num("Max recent merge.failed / checks.failed events in 24h"),
+      maxOpenQuestions: num("Max open questions across the team"),
+    }, ["teamId"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/budget`, {
+      checkMinutesPerDay: a.checkMinutesPerDay,
+      changesPerDay: a.changesPerDay,
+      maxMergeFailures: a.maxMergeFailures,
+      maxOpenQuestions: a.maxOpenQuestions,
+    }),
+  },
+  {
+    name: "get_team_budget",
+    description: "Get a team's configured budget caps, current usage, evaluation (warnings/tripped), and pause state.",
+    inputSchema: obj({ teamId: num("The team's id") }, ["teamId"]),
+    run: (a, call) => call("GET", `/teams/${a.teamId}/budget`),
+  },
+  {
+    name: "add_team_handoff",
+    description: "Record a durable milestone, handoff, or blocker note in a team's handoff log for crash recovery and overnight runs.",
+    inputSchema: obj({
+      teamId: num("The team's id"),
+      kind: str("One of: milestone, handoff, blocker"),
+      text: str("Concise handoff note (at most 2000 characters)"),
+      taskId: num("Related task id, if any"),
+    }, ["teamId", "kind", "text"]),
+    run: (a, call) => call("POST", `/teams/${a.teamId}/handoffs`, {
+      kind: a.kind,
+      text: a.text,
+      taskId: a.taskId,
+    }),
+  },
+  {
+    name: "list_team_handoffs",
+    description: "List the newest 50 durable handoff, milestone, and blocker entries recorded for a team.",
+    inputSchema: obj({ teamId: num("The team's id") }, ["teamId"]),
+    run: (a, call) => call("GET", `/teams/${a.teamId}/handoffs`),
   },
   {
     name: "set_task_team",
