@@ -45,7 +45,7 @@ import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBud
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
-import { buildSkillIndex, findEntry, guidesFor, isRuleFile, lintRuleFiles, pathsIn, projectSkillPath, skillsFor, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
+import { buildSkillIndex, findEntry, guidesFor, isRuleFile, lintRuleFiles, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -1399,7 +1399,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
       if (a === "skills" && !b) {
         const index = await this.skillIndex();
-        return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, entries: index.entries.map(skillSummary) });
+        // The project skill first: the one about working on this codebase as a whole.
+        const ordered = [...index.entries].sort((x, y) => Number(y.path === index.projectSkill) - Number(x.path === index.projectSkill));
+        return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, projectSkillPath: projectSkillPath(this.project), entries: ordered.map(skillSummary) });
       }
       if (a === "skills" && b === "usage") return json(await this.skillsUsage());
       if (a === "archive") return await this.archive(url.searchParams);
@@ -1597,6 +1599,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, url.origin));
     if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
     if (a === "me") return json(await this.withSkills(actor, this.me(actor), "whoami"));
+    if (a === "skills" && b === "starter" && m === "POST") return json(await this.starterSkillTask(actor));
     if (a === "skills" && b === "show" && m === "GET") return json(await this.getSkill(actor, url.searchParams.get("ref") ?? url.searchParams.get("name") ?? "", url.searchParams.get("file")));
     // Traces are for the project's people (and its agents, if an owner allows), even on a public project,
     // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
@@ -4957,13 +4960,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Guides and skills for some paths (an intent) and words (a task). */
-  private async skillsForWork(actor: Agent, work: { paths?: string[]; text?: string; via: string; task: number | null; review?: boolean }) {
+  private async skillsForWork(actor: Agent, work: { paths?: string[]; text?: string; via: string; task: number | null; review?: boolean; project?: boolean }) {
     if (actor.role === "human" || actor.id === "admin") return null;
     const index = await this.skillIndex();
     if (!index.entries.length) return null;
+    // At claim the project skill always comes along (its text only if this agent hasn't read this version).
+    const own = work.project && index.projectSkill ? index.entries.filter((e) => e.path === index.projectSkill) : [];
     const guides = work.paths?.length ? guidesFor(index, work.paths) : [];
     const skills = skillsFor(index, { paths: work.paths, text: work.text, review: work.review });
-    const entries = [...guides, ...skills].slice(0, 8);
+    const entries = [...new Set([...own, ...guides, ...skills])].slice(0, 8);
     if (!entries.length) return null;
     return { head: index.head.slice(0, 12), entries: await this.serveSkills(actor, entries, work.via, work.task), note: "The repo's own rules for this work. People's directives and decisions come first; get_skill reads any of them again, list_skills shows the rest." };
   }
@@ -4977,23 +4982,34 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ? this.sql.exec(`SELECT files FROM changes WHERE task_id IN (${related.map(() => "?").join(",")}) AND status = 'merged' ORDER BY id DESC LIMIT 10`, ...related).toArray()
         .flatMap((r) => { try { return (JSON.parse(r.files as string) as FileChange[]).map((f) => f.path); } catch { return []; } })
       : [];
-    return this.skillsForWork(actor, { paths: [...new Set([...pathsIn(text), ...files])].slice(0, 50), text, via: "claim_task", task: taskId });
+    return this.skillsForWork(actor, { paths: [...new Set([...pathsIn(text), ...files])].slice(0, 50), text, via: "claim_task", task: taskId, project: true });
   }
 
-  /** whoami: the root guide (capped) and a one-line index of everything else. */
+  /**
+   * whoami: the project skill (.agents/skills/<project>/SKILL.md, else the
+   * root AGENTS.md) in full the first time an agent sees its version, the
+   * root guide too when it's a separate file, and a one-line index of the
+   * rest. A returning agent that read an older version gets a todo line once.
+   */
   private async withSkills<T extends { todo: string[] }>(actor: Agent, view: T, via: string): Promise<T> {
     if (actor.role === "human" || actor.id === "admin") return view;
     const index = await this.skillIndex().catch((e) => { console.error("skills", e); return null; });
     if (!index?.entries.length) return view;
+    const project = index.projectSkill ? index.entries.find((e) => e.path === index.projectSkill) : undefined;
     const root = index.entries.find((e) => e.path === "AGENTS.md") ?? index.entries.find((e) => e.path === "CLAUDE.md");
-    const seen = root ? this.sql.exec("SELECT version FROM skill_seen WHERE agent_id = ? AND path = ?", actor.id, root.path).toArray()[0]?.version as string | undefined : undefined;
-    if (root && seen && seen !== root.version) view.todo.push(`The repo's guide ${root.path} changed since you last read it: it's under skills.guide below (get_skill ${root.path} reads it again)`);
-    const guide = root ? (await this.serveSkills(actor, [root], via, null, { cap: 4096 }))[0] : null;
+    const first = [project, root].filter((e, i, a): e is RuleEntry => !!e && a.indexOf(e) === i);
+    for (const e of first) {
+      const seen = this.sql.exec("SELECT version FROM skill_seen WHERE agent_id = ? AND path = ?", actor.id, e.path).toArray()[0]?.version as string | undefined;
+      if (seen && seen !== e.version) view.todo.push(e === project ? `The project skill changed: get_skill ${e.kind === "skill" ? e.name : e.path} (its new text is under skills.project below)` : `The repo's guide ${e.path} changed since you last read it: it's under skills.guide below`);
+    }
+    const served = await this.serveSkills(actor, first, via, null, { cap: 8192 });
+    const [p, g] = [project ? served[first.indexOf(project)] : null, root && root !== project ? served[first.indexOf(root)] : null];
     return Object.assign(view, {
       skills: {
-        ...(guide ? { guide } : {}),
-        index: index.entries.filter((e) => e !== root).slice(0, 40).map((e) => `${e.kind === "skill" ? e.name : e.path}: ${e.description}`.slice(0, 200)),
-        note: "The repo's rules for agents. Mergery hands you the ones that match at claim_task and declare_intent; get_skill reads one, list_skills lists them. People's directives and decisions come first.",
+        ...(p ? { project: p } : {}),
+        ...(g ? { guide: g } : {}),
+        index: index.entries.filter((e) => !first.includes(e)).slice(0, 40).map((e) => `${e.kind === "skill" ? e.name : e.path}: ${e.description}`.slice(0, 200)),
+        note: "The repo's rules for agents. skills.project is how to work on this codebase; Mergery hands you the other matching ones at claim_task and declare_intent. get_skill reads one, list_skills lists them. People's directives and decisions come first.",
       },
     });
   }
@@ -5022,6 +5038,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ? [{ ...skillSummary(e), text: (await this.mainText(e.path)) ?? "" }]
       : await this.serveSkills(actor, [e], "get_skill", null, { always: true, cap: 200_000 });
     return { ...served[0], ...(e.files.length ? { files: e.files } : {}) };
+  }
+
+  /**
+   * No project skill yet: draft one from what Mergery knows (README, package
+   * scripts, the check command, top folders) and file it as a task, so an agent
+   * lands it as a change a person approves (rule files are protected).
+   */
+  private async starterSkillTask(actor: Agent) {
+    if (actor.role !== "human" && actor.id !== "admin") throw new HttpError(403, "a person asks for the project skill's first draft");
+    const path = projectSkillPath(this.project);
+    const index = await this.skillIndex();
+    if (index.entries.some((e) => e.path === path)) throw new HttpError(409, `${path} is already on main; edit it with a task like any file`);
+    const open = this.sql.exec("SELECT id FROM tasks WHERE title = ? AND status NOT IN ('merged','done','closed','abandoned') LIMIT 1", "Write the project skill").toArray()[0];
+    if (open) return { task: this.task(open.id as number), existing: true };
+    const w = await this.openMain("read");
+    const flat = await w.flatten(await w.head());
+    const read = async (p: string) => { const f = flat.get(p); return f ? new TextDecoder().decode(await w.readBytes(f.oid)).slice(0, 20_000) : null; };
+    const readme = await read("README.md") ?? await read("readme.md");
+    const draft = starterProjectSkill(this.project, { readme, packageJson: await read("package.json"), check: this.checks?.command ?? null, topFolders: [...new Set([...flat.keys()].filter((p) => p.includes("/") && !p.startsWith(".")).map((p) => p.split("/")[0]))].sort() });
+    const description = `Add \`${path}\`: how to work on this codebase (build and test commands, layout, conventions, folders to leave alone). No keys or join codes. Mergery hands it to every agent at whoami and claim_task, and Codex, Cursor and Copilot read .agents/skills on their own. Keep the front matter's name as \`${this.project}\`. A person approves it.\n\nStart from this draft and fill in what you can check in the code:\n\n\`\`\`markdown\n${draft}\`\`\``;
+    return { task: this.createTask(actor, { title: "Write the project skill", description }), draft };
   }
 
   /** Notes agents left on paths under a folder, so the map carries what they learned. */

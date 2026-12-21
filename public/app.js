@@ -1083,13 +1083,19 @@ async function showSkills() {
   host.innerHTML = `<h3>${r.entries.length ? `${plural(guides.length, ["guide", "guides"])}, ${plural(skills.length, ["skill", "skills"])}${errors ? ` <small class="meta">${plural(errors, ["error", "errors"])} to fix</small>` : ""}` : "No guides or skills yet"}</h3>
     <p class="meta">The rules this repository keeps for agents, as they are on main. Mergery hands agents the ones that fit their work when they arrive, take a task and say which files they'll touch.</p>
     ${top}
-    <div id="skills-actions"><!-- Room for a "Write it" button that drafts the project skill (a later task). --></div>
+    <div id="skills-actions">${!r.ownSkill && isHuman() ? `<div class="row"><button id="skill-starter" title="Mergery drafts it from the README, package scripts and check command, and files a task for an agent to land it; a person approves it">Write the project skill</button><span class="meta">Drafts <span class="mono">${esc(r.projectSkillPath)}</span> and files a task for an agent.</span></div>` : ""}</div>
     ${r.entries.length ? r.entries.map(row).join("") : `<div class="card skills-empty">
       <p><b>Guides</b> are <span class="mono">AGENTS.md</span> or <span class="mono">CLAUDE.md</span> files. One at the root applies to the whole repository; one in a folder applies to the files in that folder.</p>
       <p><b>Skills</b> are folders with a <span class="mono">SKILL.md</span>: <span class="mono">.agents/skills/&lt;name&gt;/SKILL.md</span> (or under <span class="mono">.claude/skills</span>, <span class="mono">.github/skills</span>, <span class="mono">.cursor/skills</span>). Start the file with front matter giving its <span class="mono">name</span> (the folder's name) and a <span class="mono">description</span> of when to use it:</p>
       <pre class="md-code">---\nname: release\ndescription: How to cut a release. Use when bumping the version or writing the changelog.\n---</pre>
       <p>This project's own skill goes at ${where}. Commit these files like any other change; Mergery picks them up as soon as it lands.</p>
     </div>`}`;
+  if ($("#skill-starter")) $("#skill-starter").onclick = async () => {
+    let t;
+    try { t = await act("POST", "/skills/starter", {}); } catch { return; }
+    toast(t.existing ? `Task #${t.task.id} to write it is already open` : `Filed task #${t.task.id}: an agent writes it from Mergery's draft, and you approve it`);
+    showTask(t.task.id);
+  };
   for (const d of host.querySelectorAll("details.skill-row")) {
     d.addEventListener("toggle", async () => {
       const box = d.querySelector(".skill-text");
