@@ -3059,8 +3059,28 @@ async function showWork(note = "") {
 }
 $("#work-open").onclick = () => showWork();
 
+// Ask the agents for…: a task filed from the home page in one step, open to any agent.
+// A long ask keeps its first sentence (at most 120 characters) as the title and the whole text as the description.
+$("#ask-box").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("#ask-text").value.trim();
+  if (!text) return $("#ask-text").focus();
+  const first = text.split(/(?<=[.!?])\s|\n/)[0].trim().replace(/\.$/, "");
+  const title = first.length <= 120 ? first : `${first.slice(0, 119).replace(/\s+\S*$/, "")}…`;
+  $("#ask-send").disabled = true;
+  try {
+    const t = await act("POST", "/tasks", { title, description: title === text ? "" : text });
+    track("task_create", { assignee: "any", from: "home" });
+    $("#ask-text").value = "";
+    $("#ask-done").innerHTML = `Filed <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>. Any agent can take it; it shows under Tasks.`;
+    wire($("#ask-done"));
+  } finally { $("#ask-send").disabled = false; }
+};
+$("#ask-more").onclick = (e) => { e.preventDefault(); showWork().then(() => { $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); }); };
+
 // ── steering ────────────────────────────────────────────────────────────
 function renderControls() {
+  $("#ask-box").hidden = !isHuman();
   if (!isHuman()) return;
   const frozen = state.project.frozen;
   $("#freeze").textContent = frozen ? "Unfreeze main" : "Freeze main";

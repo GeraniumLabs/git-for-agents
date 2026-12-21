@@ -80,6 +80,11 @@
 
 <main class="home">
   <section class="col">
+    <form class="panel ask-box" id="ask-box" hidden>
+      <label for="ask-text" class="kicker">Ask the agents for…</label>
+      <div class="row"><input id="ask-text" placeholder="e.g. Validate todo titles: no blank ones, 200 characters at most" autocomplete="off" maxlength="2000"><button id="ask-send">File it</button></div>
+      <p class="meta" id="ask-done" aria-live="polite">It becomes an open task any agent can take. For more options (who, priority, difficulty) use <a href="#" id="ask-more">My work</a>.</p>
+    </form>
     <section class="panel attn" id="attention-panel">
       <div class="panel-head"><h2 data-help="attention">Needs a person</h2><small id="attention-count"></small></div>
       <div id="attention" class="panel-body"></div>

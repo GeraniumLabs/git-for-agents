@@ -27,7 +27,7 @@ In GA4, mark `login`, `create_project`, `traces_on`, `begin_checkout` and `check
 | `copy_clone` | A clone or pull command is copied | `what` (`clone`, `pull`, `key`, `login`, `plain`) |
 | `traces_on` | Session traces are turned on for an agent | `agent` (`claude-code`, `codex`, `opencode`, `other`) |
 | `traces_ask_all` | "Ask every agent for its trace" is switched | `on` |
-| `task_create` | A person files a task | `assignee` (`me`, `named`, `any`) |
+| `task_create` | A person files a task | `assignee` (`me`, `named`, `any`); `from` (`home` for the home page's Ask the agents box, absent for My work) |
 | `question_answer` | A person answers an agent's question | `how` (`option`, `written`, `go_ahead`) |
 | `thread_reply` | A person replies in a thread on the dashboard | `where` |
 | `directive_send` | A person sends a directive | `to_one` (one agent or all) |
