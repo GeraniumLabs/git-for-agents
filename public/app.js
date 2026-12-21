@@ -1507,7 +1507,7 @@ async function showClone(box, target) {
   for (const b of box.querySelectorAll("[data-copy-cmd]")) b.onclick = () => navigator.clipboard?.writeText(cmds[b.dataset.copyCmd]).then(() => { toast("Copied"); track("copy_clone", { what: slugParam(b.dataset.copyCmd) }); });
 }
 // The code page: #code for main, #code/change/<id> or #code/workspace/<name>
-// for someone's work, then /tree/<folder>, /file/<path> or /history.
+// for someone's work, then /tree/<folder>, /file/<path> or /history. /file/<path>/L34 opens the file at line 34.
 let code = null; // what the page shows: { key, target, q, files, tree, label }
 let codeLoads = 0; // only the newest click on the code page draws
 /** A spinner and what it's waiting on. */
@@ -1560,7 +1560,9 @@ function srcHtml(text, path, blame = null) {
   const lines = text.replace(/\n$/, "").split("\n");
   const shown = codeLines(lines.slice(0, MAX_CODE_LINES).join("\n"), path);
   const gutter = blame ? blameGutter(blame, path) : null;
-  return `<pre class="code-src${gutter ? " blamed" : ""}"><code>${shown.map((l, i) => `<span class="cl${gutter ? ` ${gutter.cls[i]}` : ""}">${gutter ? gutter.html[i] : ""}<span class="ln" data-ln="${i + 1}"></span>${gutter ? `<span class="cc">${l}</span>` : l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
+  // Each line number links to the line. Out of the tab order, so a long file isn't thousands of stops.
+  const href = codeHref(code.target, `file/${encPath(path)}`);
+  return `<pre class="code-src${gutter ? " blamed" : ""}"><code>${shown.map((l, i) => `<span class="cl${gutter ? ` ${gutter.cls[i]}` : ""}" id="L${i + 1}">${gutter ? gutter.html[i] : ""}<a class="ln" data-ln="${i + 1}" href="${href}/L${i + 1}" tabindex="-1" title="Link to line ${i + 1}"></a>${gutter ? `<span class="cc">${l}</span>` : l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
 }
 
 /** A folder: its folders and files, then its README if it has one. */
@@ -1617,8 +1619,17 @@ async function codeFile(path) {
     </div>`;
 }
 
-/** Draw the code page for target ({} = main) and view (tree, file or history). */
-async function loadCode(target, view, path) {
+/** Mark one line of the open file, as a line link asks; 0 clears it. */
+function markLine(n, scroll) {
+  for (const el of $("#code-main").querySelectorAll(".cl.hl")) el.classList.toggle("hl", false);
+  const row = n ? document.getElementById(`L${n}`) : null;
+  if (!row) return;
+  row.classList.add("hl");
+  if (scroll) row.scrollIntoView({ block: "center" });
+}
+
+/** Draw the code page for target ({} = main) and view (tree, file or history), and for a file, the line to mark. */
+async function loadCode(target, view, path, line = 0) {
   const q = target.change ? `change=${target.change}` : target.workspace ? `workspace=${encodeURIComponent(target.workspace)}` : "";
   const key = q || "main";
   const page = $("#review");
@@ -1685,9 +1696,19 @@ async function loadCode(target, view, path) {
   main.innerHTML = html;
   wire(main);
   if ($("#code-copy")) $("#code-copy").onclick = () => navigator.clipboard?.writeText(code.content).then(() => toast("Copied"));
-  if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path); };
+  if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path, line); };
   for (const a of main.querySelectorAll("[data-why]")) a.onclick = () => { blameFocus = { change: Number(a.dataset.why), path: a.dataset.whyPath }; };
-  if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
+  // A line number: mark the line, put its link in the address bar and on the clipboard, without reloading the file.
+  main.onclick = (e) => {
+    const a = e.target.closest?.("a.ln");
+    if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
+    e.preventDefault();
+    history.replaceState(null, "", a.getAttribute("href"));
+    markLine(Number(a.dataset.ln));
+    navigator.clipboard?.writeText(location.href).then(() => toast(`Copied a link to line ${a.dataset.ln}`)).catch(() => {});
+  };
+  if (view === "file" && line) markLine(line, true);
+  else if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
 }
 
 function drawCodeTree() {
@@ -3448,7 +3469,7 @@ function route() {
   }
   delete $("#review").dataset.page;
   const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
-  const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
+  const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?)(?:\/L(\d+))?)?\/?$/.exec(location.hash);
   // A first guess from the link; the change, task or contest page puts its title in once it has loaded.
   setTitle(m ? `${m[1] === "change" ? "" : m[1] === "task" ? "Task " : "Contest "}#${m[2]}` : cm ? codeTitle(cm) : "");
   document.body.classList.toggle("reviewing", !!(m || cm));
@@ -3465,7 +3486,7 @@ function route() {
     review = null;
     const target = cm[1] ? { change: Number(cm[1]) } : cm[2] ? { workspace: decodeURIComponent(cm[2]) } : {};
     const path = cm[5] ? cm[5].split("/").map(decodeURIComponent).join("/") : "";
-    loadCode(target, cm[3] ?? (cm[4] === "file" ? "file" : "tree"), path);
+    loadCode(target, cm[3] ?? (cm[4] === "file" ? "file" : "tree"), path, cm[4] === "file" ? Number(cm[6] ?? 0) : 0);
     return;
   }
   window.scrollTo(0, 0);
