@@ -614,6 +614,7 @@ a.tile-link:hover span { color: var(--accent); text-decoration: underline; }
 .pill.pri-urgent { color: #fff; background: var(--bad); font-weight: 600; } .pill.pri-high { color: var(--warn); border: 1px solid currentColor; }
 .pri-pick select { margin-left: 4px; }
 .pill.lvl { color: var(--muted); border: 1px dashed currentColor; font-weight: 500; } .pill.lvl-hard { color: var(--ink); }
+.pill.rules { color: var(--info); border: 1px solid currentColor; font-weight: 600; }
 table.dir.tasks td:first-child { min-width: 220px; }
 table.dir.tasks .mono { font-size: var(--fs-11_5); }
 #detail:has(table.tasks) { width: min(1100px, 96vw); }

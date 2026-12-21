@@ -2985,3 +2985,32 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.equal(r2.approval.outsideNeeded, false);
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
 });
+
+test("repo rule files (AGENTS.md, skills) wait for a person by default, with a Rules badge; an owner can switch that off", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-rules");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "rules", requiredApprovals: 0, files: { "AGENTS.md": "# Rules\n\nRun the tests.\n", "src/a.js": "a\n" } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const s = await admin.req("POST", "/settings", {});
+  assert.equal(s.rulesProtected, true, "on by default");
+  const work = async (title: string, files: Record<string, string>) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, Object.keys(files), title);
+    await ada.write(ws, files, title);
+    return ada.submit(t.id, title, "", { plan: [title] });
+  };
+  const rules = await work("Change the rules", { "AGENTS.md": "# Rules\n\nRun the tests twice.\n", ".agents/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release.\n---\n" });
+  const c = await admin.change(rules.id);
+  assert.equal(c.status, "review", "with no approvals required, a rule change still waits");
+  assert.equal(c.approval.humanNeeded, true);
+  assert.deepEqual(c.approval.rules.sort(), [".agents/skills/release/SKILL.md", "AGENTS.md"]);
+  const code = await work("Plain code", { "src/a.js": "a2\n" });
+  assert.deepEqual((await admin.change(code.id)).approval.rules, []);
+  assert.equal((await admin.req("POST", "/settings", { rulesProtected: false })).rulesProtected, false);
+  const free = await work("Rules, switch off", { "AGENTS.md": "# Rules\n\nRun the tests once.\n" });
+  const f = await admin.change(free.id);
+  assert.notEqual(f.status, "review", "with the switch off it goes through normal review (none required here)");
+  assert.deepEqual(f.approval.rules, ["AGENTS.md"], "the badge still shows");
+});
