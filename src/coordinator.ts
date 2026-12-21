@@ -45,6 +45,7 @@ import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBud
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
+import { buildSkillIndex, isRuleFile, summary as skillSummary, type SkillIndex } from "./reposkills";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -1394,6 +1395,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const view = mapView(map, url.searchParams.get("path") ?? "", url.searchParams.get("detail") === "1");
         return json({ ...view, notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
       }
+      if (a === "skills" && !b) {
+        const index = await this.skillIndex();
+        return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, entries: index.entries.map(skillSummary) });
+      }
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
@@ -1788,6 +1793,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (body.plan) this.setMeta("plan", body.plan);
     this.setMeta("main_head", commit);
     if (imported) this.setMeta("imported_from", JSON.stringify(imported));
+    // Index the imported repo's guides and skills now, so the first agent gets them without waiting.
+    if (imported) this.ctx.waitUntil(this.skillIndex().catch((e) => console.error("skills", e)));
     this.emit("project.created", { data: { name, commit, owner: body.owner?.login ?? null, jurisdiction: this.jurisdiction, importedFrom: imported } });
     const ownerId = body.owner ? await this.addPerson(body.owner.login, body.owner.id, true, null) : null;
     // Issues come in after the code: a failure here leaves a working project and says why.
@@ -3930,6 +3937,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.setMeta("trust_last_merge", JSON.stringify({ change: ch.id, commit, stale: flagged.length }));
     });
     this.unblockDependents(ch.task_id as number);
+    // Rebuild the repo skills index when a landing touched a guide or skill, so the next agent gets the new text.
+    if (files.some((f) => isRuleFile(f.path))) this.ctx.waitUntil(this.skillIndex().catch((e) => console.error("skills", e)));
   }
 
   /** Emit task.unblocked for tasks waiting on a completed code or deliverable task. */
@@ -4791,6 +4800,47 @@ export class ProjectCoordinator extends DurableObject<Env> {
     })().finally(() => { this.mapBuilding = null; });
     this.mapCache = await this.mapBuilding;
     return this.mapCache;
+  }
+
+  // ── repo skills: the guides and skills main keeps for agents (src/reposkills.ts) ──
+
+  private skillsCache: SkillIndex | null = null;
+  private skillsBuilding: Promise<SkillIndex> | null = null;
+
+  /**
+   * The index of main's guides and skills at its current head. Kept in meta
+   * without the files' text (it's small); rebuilt when main moves (at once
+   * after a landing that touched a rule file, else on first use). Text is
+   * read from main on demand.
+   */
+  private async skillIndex(): Promise<SkillIndex> {
+    const head = this.meta("main_head") ?? "";
+    if (this.skillsCache?.head === head) return this.skillsCache;
+    const saved = this.meta("skills_index");
+    if (saved) {
+      const index = JSON.parse(saved) as SkillIndex;
+      if (index.head === head) return (this.skillsCache = index);
+    }
+    if (this.skillsBuilding) return this.skillsBuilding;
+    this.skillsBuilding = (async () => {
+      const w = await this.openMain("read");
+      const at = (await w.head()) ?? "";
+      const flat = await w.flatten(at || null);
+      const paths = [...flat.keys()];
+      const files: { path: string; text: string; version: string }[] = [];
+      // Only guides and SKILL.md files are read; a skill's other files are listed by path.
+      for (const path of paths.filter((p) => isRuleFile(p) && /(^|\/)(AGENTS|CLAUDE|SKILL)\.md$/.test(p)).slice(0, 500)) {
+        const { oid } = flat.get(path)!;
+        const bytes = await w.readBytes(oid);
+        if (bytes.byteLength > MAX_FILE_BYTES) continue;
+        files.push({ path, text: new TextDecoder().decode(bytes), version: oid });
+      }
+      const index = buildSkillIndex(head || at, this.project, files, paths);
+      this.setMeta("skills_index", JSON.stringify(index));
+      return index;
+    })().finally(() => { this.skillsBuilding = null; });
+    this.skillsCache = await this.skillsBuilding;
+    return this.skillsCache;
   }
 
   /** Notes agents left on paths under a folder, so the map carries what they learned. */
