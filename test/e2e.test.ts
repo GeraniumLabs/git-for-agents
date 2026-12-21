@@ -543,6 +543,31 @@ test("task priority: people set any level, agents only high, urgent leads the wo
   assert.equal((await admin.req("GET", "/attention")).items.length, before);
 });
 
+test("the task board: each task says which of the tasks it depends on haven't landed yet", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-board");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "board", files: SEED, requiredApprovals: 0 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const first = await ada.createTask("Add a schema", "");
+  const second = await ada.createTask("Use the schema", "");
+  const third = await ada.createTask("Document it", "");
+  await admin.req("POST", `/tasks/${third.id}/dependencies`, { dependsOn: [first.id, second.id] });
+  const row = async (id: number) => (await admin.req("GET", "/tasks?stage=open&sort=priority")).find((t: any) => t.id === id);
+  assert.deepEqual((await row(third.id)).waitingOn.sort(), [first.id, second.id].sort());
+  assert.deepEqual((await row(first.id)).waitingOn, []);
+
+  // Once the first lands, the third waits only on the second.
+  const ws = (await ada.claim(first.id)).workspace.name;
+  await ada.write(ws, { "notes/schema.md": "schema\n" }, "schema");
+  const ch = await ada.submit(first.id, first.title, "schema", { plan: ["schema"] });
+  for (let i = 0; i < 60 && (await ada.change(ch.id)).status !== "merged"; i++) await new Promise((r) => setTimeout(r, 500));
+  assert.equal((await ada.change(ch.id)).status, "merged");
+  assert.deepEqual((await row(third.id)).waitingOn, [second.id]);
+  assert.ok((await admin.req("GET", "/tasks?stage=landed")).some((t: any) => t.id === first.id));
+});
+
 test("task difficulty: optional, any agent rates it, the board and work list filter on it, contests follow, and it never needs a person", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const name = project("e2e-difficulty");

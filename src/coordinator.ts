@@ -9344,11 +9344,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ...args, Math.min(200, Number(q.get("limit") ?? 50))).toArray();
     const live = this.taskIdSet();
     const humans = this.humansMap();
+    // waitingOn: the tasks each one depends on that haven't landed yet, so the board can show what's blocked.
+    const deps = new Map(rows.map((t) => [t.id as number, this.liveIds(t.depends_on, live)]));
+    const depIds = [...new Set([...deps.values()].flat())];
+    const landed = new Set(depIds.length ? this.sql.exec(`SELECT id FROM tasks WHERE status IN ('merged', 'done') AND id IN (${depIds.map(() => "?").join(",")})`, ...depIds).toArray().map((r) => r.id as number) : []);
     return rows.map((t) => {
       const intent = this.sql.exec("SELECT paths, description, released_at FROM intents WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       const change = this.sql.exec("SELECT id, title, status FROM changes WHERE task_id = ? ORDER BY id DESC LIMIT 1", t.id).toArray()[0];
       return {
-        ...t, depends_on: this.liveIds(t.depends_on, live), assigneeName: this.agentName(t.assignee as string),
+        ...t, depends_on: deps.get(t.id as number)!, waitingOn: deps.get(t.id as number)!.filter((d) => !landed.has(d)), assigneeName: this.agentName(t.assignee as string),
         from: humans.get(t.created_by as string)?.login ?? null, assigneePerson: t.assignee ? humans.get(t.assignee as string)?.login ?? null : null,
         intent: intent ? { paths: JSON.parse(intent.paths as string), description: intent.description, live: intent.released_at === null } : null,
         change: change ?? null,
