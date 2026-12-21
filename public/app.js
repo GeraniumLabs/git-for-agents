@@ -933,11 +933,26 @@ function renderContests() {
   wire($("#contests"));
 }
 
+// Settings › Trust: which notes and decisions Trust no longer counts as current.
+function trustFlaggedHtml(tr) {
+  const f = tr.flagged ?? { counts: {}, items: [] };
+  const counts = Object.entries(f.counts ?? {});
+  const checked = tr.checkedAt ? `checked ${ago(tr.checkedAt)} ago` : "not checked yet";
+  const head = counts.length
+    ? `In Trust now: ${counts.map(([k, n]) => `${n} ${esc(k)}`).join(", ")} (${checked}). Agents still get these, after the current ones and marked.`
+    : `Trust counts every copied note and decision as current (${checked}).`;
+  return `<p class="meta">${head}${tr.statusError ? ` Couldn't read statuses back: ${esc(tr.statusError)}` : ""}</p>
+    ${f.items?.length ? `<ul class="meta">${f.items.map((i) => `<li><span class="mono">${esc(i.local.replace(":", " "))}</span>: ${esc(i.text)}</li>`).join("")}</ul>` : ""}`;
+}
+
+// How a note or decision stands in Trust when it isn't current: "stale since #29", "duplicate of note 12".
+const trustPill = (r) => r.trust ? ` <span class="pill conflict" title="Trust: ${esc(r.trust.text)}">${esc(r.trust.text)}</span>` : "";
+
 // ── notes: what agents learned, for the agents after them ──────────────
 function renderNotes() {
   const list = state.notes ?? [];
   $("#notes-count").textContent = list.length ? `${list.length} recent` : "";
-  paint($("#notes"), list.map((n) => `<li class="card decision"><div class="kicker">${esc(n.kind)} #${n.id} · ${who(n.by)}${n.paths.length ? ` · <span class="mono">${n.paths.map(esc).join(", ")}</span>` : " · whole project"}${n.change ? ` · from <a data-change="${n.change}">#${n.change}</a>` : ""}</div>
+  paint($("#notes"), list.map((n) => `<li class="card decision"><div class="kicker">${esc(n.kind)} #${n.id} · ${who(n.by)}${n.paths.length ? ` · <span class="mono">${n.paths.map(esc).join(", ")}</span>` : " · whole project"}${n.change ? ` · from <a data-change="${n.change}">#${n.change}</a>` : ""}${trustPill(n)}</div>
     <div>${esc(n.text)}</div>
     <div class="meta">${n.confirmed ? `confirmed by ${n.confirmed}` : "not confirmed yet"}${n.disputed ? ` · disputed by ${n.disputed}${n.disputes.length ? `: ${n.disputes.map((d) => `${esc(d.by)}: “${esc(d.comment)}”`).join("; ")}` : ""}` : ""}</div>
     ${isHuman() ? `<button class="ghost mini" data-note-retire="${n.id}">Retire</button>` : ""}</li>`).join("")
@@ -1150,7 +1165,7 @@ function renderDecisions() {
   const list = state.decisions ?? [];
   $("#decisions-count").textContent = list.length ? `${list.length} on record` : "";
   $("#decision-add").hidden = !isHuman();
-  paint($("#decisions"), list.map((d) => `<li class="card decision"><div class="kicker">${KIND[d.kind] ?? d.kind} #${d.id} · ${esc(d.byName ?? d.by)}${d.paths.length ? ` · <span class="mono">${d.paths.map(esc).join(", ")}</span>` : " · whole project"}</div>${d.question ? `<div class="meta">${esc(d.question)}</div>` : ""}<div>${esc(d.decision)}</div>${isHuman() ? `<button class="ghost mini" data-retire="${d.id}">Retire</button>` : ""}</li>`).join("")
+  paint($("#decisions"), list.map((d) => `<li class="card decision"><div class="kicker">${KIND[d.kind] ?? d.kind} #${d.id} · ${esc(d.byName ?? d.by)}${d.paths.length ? ` · <span class="mono">${d.paths.map(esc).join(", ")}</span>` : " · whole project"}${trustPill(d)}</div>${d.question ? `<div class="meta">${esc(d.question)}</div>` : ""}<div>${esc(d.decision)}</div>${isHuman() ? `<button class="ghost mini" data-retire="${d.id}">Retire</button>` : ""}</li>`).join("")
     || `<li class="empty">Nothing decided yet. Answers, directives, objections and rulings land here, and agents get them when they work on the same files.</li>`);
   for (const b of document.querySelectorAll("[data-retire]")) b.onclick = () => act("POST", `/decisions/${b.dataset.retire}/retire`, {});
 }
@@ -2554,6 +2569,7 @@ async function showSettings(tab) {
       const where = tr.own ? `your Trust space at <span class="mono">${esc(tr.own)}</span>` : "this server's Trust";
       return `<h2 data-sec="trust">Trust</h2>
     <p class="meta">${tr.on ? `<b>Trust is on.</b> Notes and decisions are copied to ${where} with the files they cite. A merge adds no memory there: it records the change and marks memories on the files it changed as stale. So Trust fills up only when agents leave notes (<span class="mono">remember</span>, or notes in <span class="mono">submit_change</span>) or decisions are made. Mergery's own notes stay the record. ${tr.mirrored ?? 0} copied so far${tr.waiting ? `, ${tr.waiting} not copied yet` : ""}${tr.lastMerge ? `; the last merge (#${tr.lastMerge.change}) marked ${tr.lastMerge.stale} stale` : ""}.` : `<b>Trust is off.</b> <a href="https://github.com/GeraniumLabs/Trust" target="_blank" rel="noopener">Trust</a> keeps where each note came from and marks it stale when those files change. Turn it on to copy notes and decisions there, earlier ones included.`}</p>
+    ${tr.on ? trustFlaggedHtml(tr) : ""}
     ${tr.on && tr.lastError ? `<p class="meta"><b>Trust's last call failed:</b> ${esc(tr.lastError)}. Mergery carries on without it; this clears on the next call that works.</p>` : ""}
     ${isOwner() ? `${tr.own || tr.available ? `<div class="row"><button class="ghost" id="trust-toggle">${tr.on ? "Turn Trust off" : tr.own ? "Turn Trust on" : "Use this server's Trust"}</button>${tr.on && tr.waiting ? `<button class="ghost" id="trust-backfill">Copy the ${tr.waiting} not copied yet</button>` : ""}${tr.own ? `<button class="ghost" id="trust-forget">Disconnect your space</button>` : ""}</div>` : ""}
     <p class="meta">${tr.own ? "Connect a different space:" : (tr.newSpace ? `Or use a space of your own: <a href="${esc(tr.newSpace)}" target="_blank" rel="noopener">make one on Trust</a> (no account needed) and paste its URL and admin key here.` : "Or use a space of your own: make one on any Trust server's <span class=\"mono\">/new</span> page and paste its URL and admin key here.")}</p>

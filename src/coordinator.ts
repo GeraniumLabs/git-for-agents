@@ -37,7 +37,7 @@ import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimit
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
-import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
+import { TrustLink, checkSpace, currentFirst, markFor, parseSpaceUrl, sourcesFor, titleFor, type TrustEntryStatus, type TrustMark } from "./trust";
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
 import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
 import { DIRECTIVE_OVERDUE_MS, STUCK_MERGING_MS, type TeamRole, actingLead, parseJoinRole, parseTeamName, reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamHealth, teamVoteWeights } from "./teams";
@@ -404,6 +404,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // Teams phase 3: declarative staffing plan on teams and capability tags on team_members.
       "ALTER TABLE teams ADD COLUMN staffing TEXT",
       "ALTER TABLE team_members ADD COLUMN tags TEXT",
+      // Trust read-back: how each mirrored note or decision stands in Trust (stale, contested, ...),
+      // the change that made it stale, and what it conflicts with or was superseded by.
+      "ALTER TABLE trust_links ADD COLUMN status TEXT",
+      "ALTER TABLE trust_links ADD COLUMN note TEXT",
+      "ALTER TABLE trust_links ADD COLUMN conflict_with TEXT",
+      "ALTER TABLE trust_links ADD COLUMN superseded_by TEXT",
       "UPDATE agents SET name = 'deputy' WHERE id = 'delegate' AND name = 'jev'",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
@@ -1403,11 +1409,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "members") return json(this.members());
       if (a === "threads" && b) return json(this.thread(Number(b)));
       if (a === "threads") return json(this.threads(url.searchParams));
-      if (a === "decisions") return json(this.listDecisions(url.searchParams));
+      if (a === "decisions") { await this.trustFresh(); return json(this.withTrust("decision", this.listDecisions(url.searchParams))); }
       if (a === "directives" && b && c === "acks") return json(this.directiveAcks(Number(b)));
       if (a === "tasks" && b && c === "memory") return json(await this.taskMemory(Number(b)));
       if (a === "contests" && b) return json(await this.contest(Number(b)));
-      if (a === "notes" && !b) return json(this.listNotes(url.searchParams));
+      if (a === "notes" && !b) { await this.trustFresh(); return json(this.withTrust("note", this.listNotes(url.searchParams))); }
       if (a === "attachments" && !b) return json(this.listAttachments(url.searchParams));
       if (a === "attachments" && b && c === "raw") return await this.serveAttachment(Number(b), url.searchParams.get("download") === "1");
       if (a === "attachments" && b && !c) return json(this.attachmentView(this.attachmentRow(Number(b))));
@@ -3765,7 +3771,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private get trustStatus() {
     const mirrored = (this.sql.exec("SELECT COUNT(*) AS n FROM trust_links").one().n as number) ?? 0;
     const lastMerge = this.meta("trust_last_merge");
-    return { available: this.trustAvailable, newSpace: this.env.TRUST_URL ? `${this.env.TRUST_URL.replace(/\/$/, "")}/new/` : null, on: this.trustOn, own: this.meta("trust_url"), space: this.meta("trust_space"), mirrored, waiting: this.trustWaiting().length, lastMerge: lastMerge ? JSON.parse(lastMerge) : null, lastError: this.meta("trust_error") };
+    const checkedAt = Number(this.meta("trust_checked_at")) || null;
+    return { available: this.trustAvailable, newSpace: this.env.TRUST_URL ? `${this.env.TRUST_URL.replace(/\/$/, "")}/new/` : null, on: this.trustOn, own: this.meta("trust_url"), space: this.meta("trust_space"), mirrored, waiting: this.trustWaiting().length, lastMerge: lastMerge ? JSON.parse(lastMerge) : null, lastError: this.meta("trust_error"), flagged: this.trustFlagged(), checkedAt, statusError: this.meta("trust_status_error") };
   }
   /** Live notes and decisions Trust hasn't been sent yet: written before it was on, or whose copy failed. */
   private trustWaiting(): string[] {
@@ -3856,10 +3863,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("DELETE FROM trust_links");
     this.trustLink = null;
   }
-  private trust(label: string, work: (t: TrustLink) => Promise<unknown>) {
-    if (!this.trustOn) return;
+  /** The project's Trust client, made on first use (and again after the space changes). */
+  private trustClient(): TrustLink {
     const own = this.meta("trust_url");
-    this.trustLink ??= new TrustLink({
+    return this.trustLink ??= new TrustLink({
       url: own ?? this.env.TRUST_URL!,
       canCreate: !own,
       // Over a service binding to the server's Trust when there is one: no public hop, and Trust
@@ -3882,7 +3889,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
         link: (local, entry) => void this.sql.exec("INSERT OR REPLACE INTO trust_links (local, entry) VALUES (?, ?)", local, entry),
       },
     });
-    const link = this.trustLink;
+  }
+  private trust(label: string, work: (t: TrustLink) => Promise<unknown>) {
+    if (!this.trustOn) return;
+    const link = this.trustClient();
     this.trustChain = this.trustChain
       .then(() => work(link))
       .then(() => this.setMeta("trust_error", null))
@@ -3892,6 +3902,98 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.setMeta("trust_error", msg);
       });
     this.ctx.waitUntil(this.trustChain);
+  }
+
+  // Trust read-back: how each mirrored note and decision stands in Trust now. Statuses are kept
+  // on trust_links, refreshed from Trust at most once a minute when memory is recalled, and set
+  // straight away for the memories a merge marks stale. Reading fails open: on any trouble,
+  // recall shows what was stored last (or nothing) and never waits long.
+  private static TRUST_STATUS_FRESH_MS = 60_000;
+  private static TRUST_STATUS_WAIT_MS = 1_500;
+  private trustCheckedAt = 0;
+  private trustChecking: Promise<void> | null = null;
+
+  /** Refresh stored statuses when they're over a minute old; wait for that at most `waitMs`. */
+  private async trustFresh(waitMs = ProjectCoordinator.TRUST_STATUS_WAIT_MS): Promise<void> {
+    if (!this.trustOn) return;
+    let p = this.trustChecking;
+    if (!p) {
+      if (Date.now() - this.trustCheckedAt < ProjectCoordinator.TRUST_STATUS_FRESH_MS) return;
+      if (!(this.sql.exec("SELECT COUNT(*) AS n FROM trust_links").one().n as number)) return;
+      this.trustCheckedAt = Date.now();
+      p = this.trustChecking = this.trustClient().statuses()
+        .then((m) => {
+          this.saveTrustStatuses(m);
+          this.setMeta("trust_checked_at", String(Date.now()));
+          this.setMeta("trust_status_error", null);
+        })
+        .catch((e) => {
+          const msg = String(e?.message ?? e).slice(0, 300);
+          console.error("trust status", msg);
+          this.setMeta("trust_status_error", msg);
+        })
+        .finally(() => { this.trustChecking = null; });
+      this.ctx.waitUntil(p);
+    }
+    if (waitMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([p, new Promise<void>((r) => { timer = setTimeout(r, waitMs); })]);
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** Store what Trust said. A memory Trust didn't list (past the pages read) keeps its last status. */
+  private saveTrustStatuses(m: Map<string, TrustEntryStatus>) {
+    for (const r of this.sql.exec("SELECT local, entry, status, note FROM trust_links").toArray()) {
+      const st = m.get(r.entry as string);
+      if (!st) continue;
+      // "Stale since #29" is known only from the merge that flagged it; keep it while it stays stale.
+      const note = st.status === "stale" ? ((r.status === "stale" ? r.note : null) as string | null) : null;
+      this.sql.exec("UPDATE trust_links SET status = ?, note = ?, conflict_with = ?, superseded_by = ? WHERE local = ?",
+        st.status, note, st.conflictWith, st.supersededBy, r.local);
+    }
+  }
+
+  /** Every mirrored note and decision that isn't simply current in Trust, keyed "note:12" / "decision:4". */
+  private trustMarks(): Map<string, TrustMark> {
+    const marks = new Map<string, TrustMark>();
+    if (!this.trustOn) return marks;
+    const rows = this.sql.exec("SELECT local, entry, status, note, conflict_with, superseded_by FROM trust_links ORDER BY rowid").toArray() as any[];
+    // Trust folds a write it judges a duplicate into the existing memory, so two Mergery records
+    // linked to one entry means the later one duplicates the first.
+    const first = new Map<string, string>();
+    for (const r of rows) if (!first.has(r.entry)) first.set(r.entry, r.local);
+    const localOf = (entry: string) => first.get(entry) ?? null;
+    for (const r of rows) {
+      const m = markFor(r.local, r, first.get(r.entry) ?? null, localOf);
+      if (m) marks.set(r.local, m);
+    }
+    return marks;
+  }
+
+  /** Recalled notes or decisions with their Trust mark, current ones first. */
+  private withTrust<T extends { id: number }>(kind: "note" | "decision", rows: T[], marks = this.trustMarks()): (T & { trust?: TrustMark })[] {
+    if (!marks.size) return rows;
+    const out: (T & { trust?: TrustMark })[] = rows.map((r) => {
+      const m = marks.get(`${kind}:${r.id}`);
+      return m ? { ...r, trust: m } : r;
+    });
+    return currentFirst(out);
+  }
+
+  /** Counts for Settings › Trust, and the marked records themselves (live ones, newest first, at most 20). */
+  private trustFlagged() {
+    const counts: Record<string, number> = {};
+    const items: { local: string; status: string; text: string }[] = [];
+    const live = new Set(this.sql.exec(
+      "SELECT 'note:' || id AS l FROM notes WHERE retired_at IS NULL UNION ALL SELECT 'decision:' || id FROM decisions WHERE retired_at IS NULL",
+    ).toArray().map((r) => r.l as string));
+    for (const [local, m] of this.trustMarks()) {
+      if (!live.has(local)) continue;
+      counts[m.status] = (counts[m.status] ?? 0) + 1;
+      items.push({ local, status: m.status, text: m.text });
+    }
+    return { counts, items: items.reverse().slice(0, 20) };
   }
 
   /**
@@ -3928,6 +4030,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.trust(`merge of #${ch.id}`, async (t) => {
       const { flagged } = await t.merged(ch.agent_id, commit, `#${ch.id} ${ch.title ?? ""}`.trim(), files.map((f) => f.path));
       this.setMeta("trust_last_merge", JSON.stringify({ change: ch.id, commit, stale: flagged.length }));
+      if (flagged.length) this.sql.exec("UPDATE trust_links SET status = 'stale', note = ? WHERE entry IN (SELECT value FROM json_each(?))", `#${ch.id}`, JSON.stringify(flagged));
     });
     this.unblockDependents(ch.task_id as number);
   }
@@ -7794,6 +7897,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Projects whose agents died before an alarm was set catch up here.
     this.releaseQuietTasks();
     const now = Date.now();
+    // Notes and decisions show their Trust marks as stored; a refresh, if due, runs in the background.
+    void this.trustFresh(0);
+    const marks = this.trustMarks();
     const agents = this.agentStates();
     const byState: Record<string, number> = {};
     const named = byName(agents);
@@ -7833,9 +7939,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       queue: queued.slice(0, 12).map((q) => ({ id: q.id, title: q.title, agent: q.agent_id, agentName: this.agentName(q.agent_id as string), status: q.status, waitingMs: now - waitedFor(q.id as number) })),
       recentlyMerged: this.sql.exec("SELECT id, title, agent_id, merged_version, updated_at FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 8").toArray()
         .map((c) => ({ id: c.id, title: c.title, agent: c.agent_id, agentName: this.agentName(c.agent_id as string), version: c.merged_version, at: c.updated_at })),
-      decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 30"),
+      decisions: this.withTrust("decision", this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 30"), marks),
       contests: this.contestSummaries(),
-      notes: this.noteRows("retired_at IS NULL ORDER BY id DESC LIMIT 12"),
+      notes: this.withTrust("note", this.noteRows("retired_at IS NULL ORDER BY id DESC LIMIT 12"), marks),
       attachments: this.attachmentsWhere("1 = 1", undefined, 12),
       attachmentCount: this.sql.exec("SELECT COUNT(*) AS n FROM attachments").one().n as number,
       // For a new project's first-run checklist: whether session traces have started coming in, or are set up to.
@@ -8760,7 +8866,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * earlier changes there, and who of those agents is still around to ask.
    */
   private async recall(actor: Agent, paths: string[], taskId: number | null, text: string) {
-    const decisions = this.relevantDecisions(paths, text);
+    await this.trustFresh();
+    const marks = this.trustMarks();
+    const decisions = this.withTrust("decision", this.relevantDecisions(paths, text), marks);
     // Finished work only: changes still in flight show up as overlaps instead.
     const rows = this.sql.exec("SELECT * FROM changes WHERE task_id IS NOT ? AND status IN ('merged','abandoned') ORDER BY id DESC LIMIT 200", taskId).toArray()
       .filter((c) => (JSON.parse(c.files as string) as FileChange[]).some((f) => paths.some((p) => matches(p, f.path))))
@@ -8773,7 +8881,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const fresh = e.files.filter((f) => this.sql.exec("INSERT OR IGNORE INTO consult_hints (a, b, path) VALUES (?, ?, ?) RETURNING a", actor.id, e.agent, f).toArray().length > 0);
       if (fresh.length) consult.push({ agent: e.agent, agentName: e.agentName, change: e.change, files: fresh });
     }
-    const notes = this.relevantNotes(paths, text, 8);
+    const notes = this.withTrust("note", this.relevantNotes(paths, text, 8), marks);
     if (decisions.some((d) => d.paths.length) || pastEfforts.length || notes.length) {
       this.emit("memory.recalled", {
         actor: actor.id, task: taskId,
@@ -8810,7 +8918,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       };
     }));
     const files = related.flatMap((r) => r.changes.flatMap((c) => c.files));
-    return { related, decisions: this.relevantDecisions(files, about), notes: this.relevantNotes(files, about, 8) };
+    await this.trustFresh();
+    const marks = this.trustMarks();
+    return { related, decisions: this.withTrust("decision", this.relevantDecisions(files, about), marks), notes: this.withTrust("note", this.relevantNotes(files, about, 8), marks) };
   }
 
   // ── notes: what agents learned, left for the agents who come after ──────
