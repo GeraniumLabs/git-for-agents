@@ -2323,6 +2323,14 @@ async function showAccount() {
     <p class="meta">An organization owns projects. Everyone you invite to it is a member of all of them, and its owners own them, so you add people once instead of project by project.</p>
     ${a.orgs.length ? a.orgs.map((o) => `<div class="qrow"><a class="grow" href="#org/${esc(o.slug)}">${esc(o.name)}</a><span class="role">${esc(o.role)}</span><span class="meta">${o.projects} project${o.projects === 1 ? "" : "s"}</span></div>`).join("") : `<p class="meta">You aren't in one yet.</p>`}
     <div class="row"><input id="org-name" class="grow" placeholder="New organization's name, e.g. Acme"><input id="org-slug" placeholder="its link: acme" pattern="[a-z0-9-]+"><button class="ghost" id="org-create">Create</button></div>
+    <h2>Personal tokens</h2>
+    <p class="meta">For your own scripts and command-line tools: a token acts as you on the project API (<span class="mono">Authorization: Bearer mergery_pat_…</span>), with the same rights you have. Agents should connect as agents instead, so their work is theirs. Mergery keeps only a hash, so a token is shown once.</p>
+    <div id="acct-tokens"></div>
+    <div class="row"><input id="tok-name" class="grow" placeholder="What will use it, e.g. release script"><select id="tok-days"><option value="30">30 days</option><option value="90">90 days</option><option value="366">1 year</option><option value="">No expiry</option></select><button class="ghost" id="tok-make">Make token</button></div>
+    <div id="tok-out"></div>
+    <h2>Signed-in browsers</h2>
+    <p class="meta">Where you're signed in to Mergery. Sign out any you don't recognize.</p>
+    <div id="acct-sessions"></div>
     <h2>Your projects</h2>
     ${a.projects.length ? `<p>${a.projects.map(projectLink).join(" · ")}</p><p class="meta"><a href="#inbox">See what needs you in each, and how each is doing →</a></p>` : `<p class="meta">None of your own yet.</p>`}
     <div class="row"><button class="ghost" id="acct-new">New project</button></div>`);
@@ -2343,6 +2351,49 @@ async function showAccount() {
     toast($("#acct-email").value.trim() ? "Saved" : "Email address removed");
   };
   $("#acct-new").onclick = () => showNewProject();
+  loadCredentials();
+  $("#tok-make").onclick = async () => {
+    const name = $("#tok-name").value.trim();
+    if (!name) return toast("Name it after what will use it");
+    const days = $("#tok-days").value;
+    let t;
+    try { t = await site("POST", "/account/tokens", { name, days: days ? Number(days) : null }); } catch { return; }
+    $("#tok-name").value = "";
+    $("#tok-out").innerHTML = `<div class="card key-card"><p class="meta">Copy it now: Mergery won't show it again.</p><div class="row"><input class="grow mono" readonly value="${esc(t.token)}" id="tok-new"><button class="ghost" id="tok-copy">Copy</button></div></div>`;
+    $("#tok-copy").onclick = () => navigator.clipboard?.writeText(t.token).then(() => toast("Token copied"));
+    loadCredentials();
+  };
+}
+
+/** The account page's personal tokens and signed-in browsers, each with a way to end it. */
+async function loadCredentials() {
+  const [tokens, sessions] = await Promise.all([site("GET", "/account/tokens").catch(() => null), site("GET", "/account/sessions").catch(() => null)]);
+  const when = (t) => new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  if ($("#acct-tokens") && tokens) {
+    $("#acct-tokens").innerHTML = tokens.length ? tokens.map((t) => `<div class="qrow"><span class="grow"><b>${esc(t.name)}</b> <span class="meta mono">…${esc(t.last4)}</span></span><span class="meta">${t.lastUsed ? `used ${ago(t.lastUsed)} ago` : "not used yet"} · ${t.expiresAt ? `expires ${when(t.expiresAt)}` : "no expiry"}</span><button class="ghost mini" data-tok-revoke="${esc(t.id)}">Revoke</button></div>`).join("") : `<p class="meta">No tokens.</p>`;
+    for (const b of $("#acct-tokens").querySelectorAll("[data-tok-revoke]")) b.onclick = async () => {
+      if (!(await ask({ title: "Revoke this token?", body: "Anything using it stops working right away.", ok: "Revoke", danger: true }))) return;
+      try { await site("DELETE", `/account/tokens/${b.dataset.tokRevoke}`); } catch { return; }
+      toast("Token revoked");
+      loadCredentials();
+    };
+  }
+  if ($("#acct-sessions") && sessions) {
+    const others = sessions.filter((x) => !x.current).length;
+    $("#acct-sessions").innerHTML = (sessions.length ? sessions.map((x) => `<div class="qrow"><span class="grow"><b>${esc(x.device)}</b>${x.current ? ` <span class="role">this browser</span>` : ""}</span><span class="meta">signed in ${when(x.createdAt)} · seen ${ago(x.lastSeen)} ago</span>${x.current ? "" : `<button class="ghost mini" data-sess-end="${esc(x.id)}">Sign out</button>`}</div>`).join("") : `<p class="meta">Sessions from before this list existed aren't shown; "Sign out everywhere else" ends them too.</p>`)
+      + `<div class="row"><button class="ghost" id="sess-others">Sign out everywhere else${others ? ` (${others})` : ""}</button></div>`;
+    for (const b of $("#acct-sessions").querySelectorAll("[data-sess-end]")) b.onclick = async () => {
+      try { await site("DELETE", `/account/sessions/${b.dataset.sessEnd}`); } catch { return; }
+      toast("Signed out there");
+      loadCredentials();
+    };
+    $("#sess-others").onclick = async () => {
+      if (!(await ask({ title: "Sign out everywhere else?", body: "Every other browser signed in as you is signed out, including ones from before this list. This one stays signed in.", ok: "Sign out the others", danger: true }))) return;
+      try { await site("POST", "/account/sessions/others", {}); } catch { return; }
+      toast("Signed out everywhere else");
+      loadCredentials();
+    };
+  }
 }
 
 /** An organization: its people, invite links, projects and plan. */

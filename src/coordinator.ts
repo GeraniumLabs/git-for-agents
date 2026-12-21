@@ -33,6 +33,7 @@ import { needsYouEmail } from "./email";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
+import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
@@ -453,6 +454,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS help_quota (who TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, minute INTEGER NOT NULL DEFAULT 0, mn INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (who, day));
       CREATE TABLE IF NOT EXISTS account_usage (account TEXT NOT NULL, month TEXT NOT NULL, meter TEXT NOT NULL, used REAL NOT NULL DEFAULT 0, warned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, month, meter));
       ${ORG_TABLES}
+      ${PERSONAL_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
         task_id INTEGER, change_id INTEGER, path TEXT, line INTEGER, title TEXT,
@@ -1246,6 +1248,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (m === "GET" && b === "private-count") {
         const p = this.sql.exec("SELECT owner, org FROM projects WHERE name = ?", url.searchParams.get("name")).toArray()[0];
         return json({ count: p ? this.ownedBy(p.org ? `org:${p.org}` : String(p.owner ?? "")).filter((x) => x.private).length : 0 });
+      }
+      // People's own tokens and browser sessions (src/personal.ts).
+      if (b && ["tokens", "token", "sessions", "session"].includes(b)) {
+        try { return json(await personalRegistry(this.sql, m, b, c, url, body)); } catch (e) { if (e instanceof PersonalError) throw new HttpError(e.status, e.message); throw e; }
       }
       // Organizations, their people and invites, and people's own settings (src/orgs.ts).
       if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person", "email-invites", "invite-mail", "mail-optout"].includes(b)) {

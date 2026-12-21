@@ -1,6 +1,6 @@
 import { handleMcp, type Account } from "./mcp";
 import { agentNameOf, handleOAuth, mcpGrant, signInFirst } from "./oauth";
-import { USER_HEADER, githubGrant, handleAuth, isAdmin, sessionUser, type User } from "./auth";
+import { USER_HEADER, forgetSessionChecks, githubGrant, handleAuth, isAdmin, personalToken, sessionId, sessionUser, tokenUser, type User } from "./auth";
 import type { Env } from "./env";
 import { parseJurisdiction, parsePlacement, projectNamespace, type Jurisdiction } from "./residency";
 import { eventsEnabled, projectOfWorkspace, pushOf } from "./events";
@@ -170,6 +170,15 @@ async function forward(env: Env, req: Request, project: string, rest: string): P
   const out = new Request(url, req);
   out.headers.delete(USER_HEADER);
   out.headers.delete(PERSON_AGENT_HEADER);
+  // A personal token acts as its person, exactly as their browser would; the project never sees the token.
+  const pat = personalToken(req);
+  if (pat) {
+    const owner = await tokenUser(env, pat);
+    if (!owner) return Response.json({ error: "this personal token was revoked, has expired, or never existed; make a new one on your account page" }, { status: 401 });
+    out.headers.delete("authorization");
+    out.headers.set(USER_HEADER, JSON.stringify(owner));
+    return (await coordinator(env, project)).fetch(out);
+  }
   const user = await sessionUser(env, req);
   if (user) out.headers.set(USER_HEADER, JSON.stringify(user));
   return (await coordinator(env, project)).fetch(out);
@@ -559,6 +568,26 @@ export default {
           planOf(env, login),
         ]);
         return Response.json({ login: user.login, name: user.name ?? null, avatar: (user as any).avatar ?? null, email: person.email, orgs, projects: own.owned.map((p) => p.name), owner: logins(env.LOOM_OWNERS).includes(login) });
+      }
+      // Personal tokens and signed-in sessions: managed from a browser session only, never with a token.
+      if (path === "/api/account/tokens" && req.method === "GET") return orgCall(env, "GET", "tokens", {}, `login=${encodeURIComponent(login)}`);
+      if (path === "/api/account/tokens" && req.method === "POST") return orgCall(env, "POST", "tokens", { login, name: body.name, days: body.days });
+      const tk = path.match(/^\/api\/account\/tokens\/(pat_[A-Za-z0-9]+)$/);
+      if (tk && req.method === "DELETE") return orgCall(env, "DELETE", "tokens", { login, id: tk[1] });
+      if (path === "/api/account/sessions" && req.method === "GET") {
+        const [list, current] = await Promise.all([orgCall(env, "GET", "sessions", {}, `login=${encodeURIComponent(login)}`).then((r) => r.json<{ sid: string }[]>()), sessionId(env, req)]);
+        return Response.json(list.map(({ sid, ...r }) => ({ ...r, id: sid, current: sid === current })));
+      }
+      if (path === "/api/account/sessions/others" && req.method === "POST") {
+        const res = await orgCall(env, "POST", "sessions/others", { login, keep: await sessionId(env, req) });
+        forgetSessionChecks();
+        return res;
+      }
+      const sm = path.match(/^\/api\/account\/sessions\/([A-Za-z0-9_-]{16,64})$/);
+      if (sm && req.method === "DELETE") {
+        const res = await orgCall(env, "DELETE", "sessions", { login, sid: sm[1] });
+        forgetSessionChecks();
+        return res;
       }
       if (path === "/api/account/email" && req.method === "POST") return orgCall(env, "POST", "person", { login, email: body.email ?? null });
       if (path === "/api/orgs" && req.method === "POST") return orgCall(env, "POST", "orgs", { slug: body.slug, name: body.name, by: login });

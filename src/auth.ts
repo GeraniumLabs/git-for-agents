@@ -9,6 +9,7 @@ import { regions } from "./residency";
 import { seal, unseal } from "./secrets";
 import { githubRepo, repoVisible, sourceUrl, type GitHubRepo } from "./importer";
 import { SAMPLE_PROJECT, sampleFeatured } from "./sample";
+import { TOKEN_PREFIX, deviceOf, hashToken } from "./personal";
 
 export interface User {
   /** Stable identity: "github:<lowercase login>". */
@@ -107,10 +108,60 @@ export async function grantCookie(env: Env, req: Request, user: User, token: str
   return setCookie(req, GRANT, JSON.stringify(sealed), GRANT_MINUTES * 60);
 }
 
-/** The signed-in person, if the request carries a valid session. */
+type Session = User & { exp: number; sid?: string; iat?: number };
+
+/** The registry, which keeps people's sessions and tokens (src/personal.ts). */
+const people = (env: Env, path: string, init?: RequestInit) => env.PROJECT.get(env.PROJECT.idFromName("__registry")).fetch(`https://do/registry/${path}`, init);
+
+/**
+ * Whether a signed cookie still counts: its person may have signed it out from
+ * another browser. Asked of the registry at most once a minute per session in
+ * each isolate; if the registry can't be reached, the signature alone counts.
+ */
+const sessionChecks = new Map<string, { ok: boolean; at: number }>();
+const SESSION_CHECK_MS = 60_000;
+async function sessionLive(env: Env, s: Session): Promise<boolean> {
+  const key = `${s.login}:${s.sid ?? ""}:${s.iat ?? 0}`;
+  const hit = sessionChecks.get(key);
+  if (hit && Date.now() - hit.at < SESSION_CHECK_MS) return hit.ok;
+  try {
+    const q = new URLSearchParams({ login: s.login.toLowerCase(), sid: s.sid ?? "", iat: String(s.iat ?? 0) });
+    const r = await people(env, `session?${q}`).then((r) => r.json<{ ok: boolean }>());
+    if (sessionChecks.size > 5000) sessionChecks.clear();
+    sessionChecks.set(key, { ok: !!r.ok, at: Date.now() });
+    return !!r.ok;
+  } catch {
+    return true;
+  }
+}
+
+/** After a sign-out from the account page: this isolate asks the registry again instead of trusting what it remembered. */
+export function forgetSessionChecks() {
+  sessionChecks.clear();
+}
+
+/** The signed-in person, if the request carries a valid session that hasn't been signed out. */
 export async function sessionUser(env: Env, req: Request): Promise<User | null> {
-  const s = await verified<User & { exp: number }>(env, cookie(req, SESSION));
-  return s ? { id: s.id, login: s.login, name: s.name, avatar: s.avatar } : null;
+  const s = await verified<Session>(env, cookie(req, SESSION));
+  if (!s || !(await sessionLive(env, s))) return null;
+  return { id: s.id, login: s.login, name: s.name, avatar: s.avatar };
+}
+
+/** The id of the browser session a request carries, so the account page can mark it and keep it. */
+export async function sessionId(env: Env, req: Request): Promise<string | null> {
+  return (await verified<Session>(env, cookie(req, SESSION)))?.sid ?? null;
+}
+
+/** Whether a request's bearer token is a personal token (mergery_pat_…), rather than an agent key. */
+export function personalToken(req: Request): string | null {
+  const t = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  return t.startsWith(TOKEN_PREFIX) ? t : null;
+}
+
+/** The person a personal token belongs to, if it's live. Only its hash leaves the Worker. */
+export async function tokenUser(env: Env, token: string): Promise<User | null> {
+  const r = await people(env, `token?hash=${await hashToken(token)}`).then((r) => r.json<{ login: string | null; name?: string; avatar?: string }>()).catch(() => ({ login: null }));
+  return r.login ? { id: `github:${r.login}`, login: r.login, name: r.name ?? r.login, avatar: r.avatar ?? "" } : null;
 }
 
 /** Mergery's own registry, where the GitHub app it created for itself is kept. */
@@ -190,10 +241,15 @@ async function exchangeCode(env: Env, gh: GitHubApp, code: string, redirect_uri:
 
 export const safeReturn = (r: string | null) => (r && r.startsWith("/") && !r.startsWith("//") ? r : "/");
 
+const randomSid = () => b64url(crypto.getRandomValues(new Uint8Array(18)));
+
 async function startSession(env: Env, req: Request, user: User, to: string, registry?: Registry): Promise<Response> {
   // Count the sign-in for the admin page; a failure here never stops anyone signing in.
   if (registry) await registry("/registry/signin", { method: "POST", body: JSON.stringify({ login: user.login, name: user.name, avatar: user.avatar }) }).catch(() => null);
-  const token = await signed(env, { ...user, exp: Date.now() + SESSION_DAYS * 86400_000 });
+  // Each sign-in is a session of its own, listed on the account page, where it can be signed out from anywhere.
+  const sid = randomSid(), iat = Date.now(), exp = iat + SESSION_DAYS * 86400_000;
+  await people(env, "sessions", { method: "POST", body: JSON.stringify({ login: user.login.toLowerCase(), sid, device: deviceOf(req.headers.get("user-agent")), expiresAt: exp }) }).catch(() => null);
+  const token = await signed(env, { ...user, exp, sid, iat });
   const headers = new Headers({ location: to });
   headers.append("set-cookie", setCookie(req, SESSION, token, SESSION_DAYS * 86400));
   headers.append("set-cookie", setCookie(req, STATE, "", 0));
@@ -239,6 +295,9 @@ export async function handleAuth(env: Env, req: Request, registry: Registry): Pr
   }
 
   if (path === "/auth/logout" && req.method === "POST") {
+    // This session can't come back, even if a copy of its cookie is somewhere else.
+    const s = await verified<Session>(env, cookie(req, SESSION));
+    if (s?.sid) { await people(env, `sessions?${new URLSearchParams({ login: s.login.toLowerCase(), sid: s.sid })}`, { method: "DELETE" }).catch(() => null); forgetSessionChecks(); }
     // Expire the session cookie, and ask the browser to drop this site's cookies outright.
     const headers = new Headers({ "cache-control": "no-store", "clear-site-data": '"cookies"' });
     headers.append("set-cookie", setCookie(req, SESSION, "", 0));
