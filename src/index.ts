@@ -8,6 +8,7 @@ import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
 import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
+import { aliasPath, upstreamRequest } from "./gitalias";
 import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
 import { EMAIL, ORG_SLUG, orgAccount, type OrgPeople, type OrgRole } from "./orgs";
 import { optOutAddress, optOutPage, sendInvite, type InviteMail, type MailResult } from "./invites";
@@ -162,6 +163,19 @@ async function gitCredential(env: Env, req: Request): Promise<Response> {
     if (res.status !== 404) break;
   }
   return last ?? text(`no repository ${repo} on this Mergery`, 404);
+}
+
+/** Pass a git request through to the repository's Artifacts remote; the token git sends is what Artifacts checks. */
+async function gitAlias(env: Env, req: Request, repo: string, rest: string): Promise<Response> {
+  for (const project of projectCandidates(repo)) {
+    if (!PROJECT_NAME.test(project) || !(await locate(env, project)).exists) continue;
+    const r = await (await coordinator(env, project)).fetch(`https://do/git-remote?repo=${encodeURIComponent(repo)}`);
+    const remote = r.ok ? (await r.json<{ remote: string | null }>()).remote : null;
+    if (!remote) continue;
+    const res = await fetch(upstreamRequest(req, remote, rest));
+    return new Response(res.body, { status: res.status, headers: res.headers });
+  }
+  return new Response(`no repository ${repo} on this Mergery\n`, { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 }
 
 async function forward(env: Env, req: Request, project: string, rest: string): Promise<Response> {
@@ -696,6 +710,9 @@ export default {
 
     // "git login": git's credential helper asks for a token for one repository; the agent key says who.
     if (path === "/api/git/credential" && req.method === "POST") return gitCredential(env, req);
+    // Git at Mergery's own address, /git/<repo>.git: the same repository as its Artifacts remote (/git/loom/…).
+    const alias = aliasPath(path);
+    if (alias && (req.method === "GET" || req.method === "POST")) return gitAlias(env, req, alias.repo, alias.rest);
 
     let m = path.match(/^\/api\/projects\/([a-z0-9-]+)\/(.*)$/);
     if (m && /^(init|registry|visible|artifacts-event|project|admin-usage)\b/.test(m[2])) return Response.json({ error: "not found" }, { status: 404 });

@@ -10,6 +10,7 @@ import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } fr
 import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
 import { loginCommands } from "./gitlogin";
+import { aliasUrl } from "./gitalias";
 import { contextBucket, artifactsNamespace, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
 import { subscribePushes, unsubscribe, type Push } from "./events";
 import type { Env } from "./env";
@@ -1341,6 +1342,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
     // A preview is reached by its link alone (it carries a token), so it works in a private project too.
     if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await this.servePreview(Number(b), c ?? "", parts.slice(3).join("/"));
+    // From the Worker's /git/<repo>.git alias: where the repository really is (never routed from outside).
+    if (a === "git-remote" && m === "GET" && url.hostname === "do") return json({ remote: this.remoteUrl(url.searchParams.get("repo") ?? "") || null });
     // A private project shows nothing, not even that it exists, to anyone
     // who isn't a member, an owner or one of its agents.
     if (a === "visible") return json({ visible: await this.canRead(req) });
@@ -2413,7 +2416,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // For keys and scripts: a fresh pull command whenever you need one, no browser.
       ...(at || !origin ? {} : { pullWithKey: `curl -fsS -X POST -H "Authorization: Bearer $MERGERY_KEY" -H "content-type: application/json" -d '${JSON.stringify(body.workspace ? { workspace: body.workspace } : body.change ? { change: body.change } : {})}' ${origin}/api/projects/${this.project}/checkout | jq -r .pull | sh` }),
       // Set up once, then plain git works on every repository here: the helper fetches a fresh token per command.
-      ...(origin && remote ? { login: loginCommands(origin, remote), plainClone: `git clone ${remote} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}` } : {}),
+      // Cloned at Mergery's own address (/git/<repo>.git), the same repository as the Artifacts one (/git/loom/…);
+      // the helper answers for both hosts, so claim_task's workspace remotes work with the same login.
+      ...(origin && remote ? { login: loginCommands(origin, remote, aliasUrl(origin, repo)), plainClone: `git clone ${aliasUrl(origin, repo)} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}` } : {}),
       note: "Read-only, valid for an hour. To change code, claim a task: its workspace is yours to push to.",
     };
   }
