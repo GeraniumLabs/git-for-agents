@@ -2430,6 +2430,14 @@ test("git login: plain git reads main and pushes to your own workspace, and noth
   await git(adaKey, `${dir}/ws`, "commit", "--allow-empty", "-m", "bob's");
   await assert.rejects(git(bobKey, `${dir}/ws`, "push", "origin", "HEAD:main"));
   await assert.rejects(git("", `${dir}/ws`, "-c", "mergery.key=", "fetch"), /no agent key/);
+
+  // The same repositories at Mergery's own address (/git/<repo>.git), with the same login.
+  assert.match(co.plainClone, new RegExp(`^git clone ${url}/git/${name}\\.git `));
+  await git(adaKey, dir, "clone", `${url}/git/${name}.git`, "alias");
+  await git(adaKey, dir, "clone", `${url}/git/${claim.workspace.name}.git`, "alias-ws");
+  await git(adaKey, `${dir}/alias-ws`, "commit", "--allow-empty", "-m", "through the alias");
+  await git(adaKey, `${dir}/alias-ws`, "push", "origin", "HEAD:main");
+  await assert.rejects(git(adaKey, `${dir}/alias`, "push", "origin", "HEAD:main"), /merge queue/);
 });
 
 test("a merge cut off after main moved finishes from main; a change whose workspace is gone is withdrawn, not retried", { skip: !url || !/127\.0\.0\.1|localhost/.test(url), timeout: 120_000 }, async () => {

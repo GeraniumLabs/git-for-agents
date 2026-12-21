@@ -14,7 +14,7 @@ workers_dev = true
 directory = "public"
 not_found_handling = "404-page"
 binding = "ASSETS"
-run_worker_first = ["/", "/api/*", "/mcp", "/mcp/*", "/auth/*", "/preview/*", "/oauth/*", "/.well-known/oauth-*", "/.well-known/openid-configuration"]
+run_worker_first = ["/", "/api/*", "/mcp", "/mcp/*", "/auth/*", "/preview/*", "/git/*", "/oauth/*", "/.well-known/oauth-*", "/.well-known/openid-configuration"]
 
 # A Durable Object invocation gets 30 s of CPU by default. A merge pass on a
 # big repository (indexing main's pack in JS, fetching workspaces, merging)
