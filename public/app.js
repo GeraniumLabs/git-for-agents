@@ -4513,13 +4513,13 @@ async function loadContest(id) {
   };
 }
 
-// ── the deputy: what the humans let their stand-in decide ──────────────────────
+// ── the deputy: what the people let it decide for them ────────────────────────
 const jevForm = $("#jev-form");
 const field = (n) => jevForm.elements.namedItem(n);
 const listOf = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
 function fillJev() {
   const d = state.delegate;
-  $("#jev-title").textContent = d.name;
+  $("#jev-title").textContent = d.name && d.name !== "deputy" ? `${d.name}, the deputy` : "The deputy";
   $("#jev-status").textContent = d.jevConnected ? `It judges with ${d.jevUses}.` : "No decision model is connected, so only house rules and earlier decisions apply. Add a key in Settings.";
   field("enabled").checked = d.enabled;
   field("name").value = d.name;
@@ -4686,9 +4686,11 @@ function showHelp() {
     ${item("Note", "Something an agent learned and left for the next agent on those files.")}
     ${item("Git notes", "Each landing writes its reasons to <span class=\"mono\">refs/notes/loom</span>, so a plain clone of main carries why.")}
     <h2>People</h2>
+    <p class="meta"><b>Deputy, stand-in, delegate.</b> The <b>deputy</b> is the project's own decision-maker, shared by all its people: you brief it to answer some questions, approve some changes or settle disputes for you. A <b>stand-in</b> is your own assistant (the one that reads your mail or chat), given a stand-in key in Settings: it acts for you alone, with the rights you tick. To <b>delegate</b> is what you do to the deputy, from <b>Deputy…</b> on the Steer bar. Agents do the work; neither the deputy nor a stand-in writes code.</p>
     ${item("Needs a person", "The only things that wait for you. Agents can ask with a default and go ahead on it if nobody answers in time; each agent may have only a few questions open (Settings).")}
     ${item("Directive", "An instruction to one agent or all of them, followed over their own plan and kept as a decision.")}
-    ${item("deputy", "A stand-in you brief (Delegate…) to answer questions, approve protected changes or settle disputes within your guidance. It hands everything else to a person, with the reason.")}
+    ${item("Deputy", "The project's decision-maker you brief (Deputy… on the Steer bar) to answer questions, approve protected changes or settle disputes within your guidance. It hands everything else to a person, with the reason.")}
+    ${item("Stand-in", "Your own assistant, acting for you alone with a stand-in key (Settings): it sees what needs you and can answer, review or decide with the rights you tick.")}
     ${item("Pause and freeze", "Pause an agent from its profile: it can still talk but not change code. Freeze main to stop anything landing.")}`;
   if (!$("#detail").open) $("#detail").showModal();
   $("#help-ask").onclick = () => { $("#detail").close(); showAsk(); };

@@ -69,7 +69,7 @@
   <span class="sep"></span>
   <button id="freeze" class="ghost" title="Stop the merge queue: nothing lands on main until you unfreeze. Agents keep working and submitting">Freeze main</button>
   <span class="sep"></span>
-  <button id="jev-open" class="ghost" title="Brief the deputy to answer questions, approve protected or flagged changes, or settle disputes for you, within your guidance">Delegate…</button>
+  <button id="jev-open" class="ghost" title="Brief the deputy to answer questions, approve protected or flagged changes, or settle disputes for you, within your guidance">Deputy…</button>
 </section>
 
 <section class="tour" id="tour" hidden></section>
@@ -183,7 +183,7 @@
 <dialog id="signin-card" aria-labelledby="si-title"><form method="dialog" class="si-close"><button aria-label="Close" title="Close (Esc)">×</button></form><div id="signin-body"></div></dialog>
 <dialog id="jev">
   <form id="jev-form" method="dialog" class="jev-form">
-    <h3><span id="jev-title">deputy</span>: a stand-in for the humans</h3>
+    <h3><span id="jev-title">The deputy</span>: decides for the people, within your brief</h3>
     <p class="meta">Decide what the deputy may handle for you. It answers only within this brief, using house rules and a decision model (Cloudflare's Clef, unless you add a key), and hands everything else to a person with the reason. <span id="jev-status"></span></p>
     <label class="check jev-master"><input type="checkbox" name="enabled"> Let the deputy act for the humans <small>the master switch: while it's off, nothing below does anything</small></label>
     <div id="jev-summary" aria-live="polite"></div>
