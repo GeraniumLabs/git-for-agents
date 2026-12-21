@@ -1219,6 +1219,20 @@ async function runSearch() {
   $("#search-results").hidden = false;
   wire($("#search-results"));
   for (const a of $("#search-results").querySelectorAll("a")) a.addEventListener("click", () => ($("#search-results").hidden = true));
+  searchFiles(q);
+}
+
+/** Files on main that match, from the same code search agents use; drawn after the rest so a cold code map never holds them up. */
+async function searchFiles(q) {
+  let r;
+  try { r = await api(`/codemap/search?q=${encodeURIComponent(q)}&limit=5`); } catch { return; }
+  if ($("#search").value.trim() !== q || !r?.results?.length) return;
+  const box = $("#search-results");
+  box.querySelector("p.empty")?.remove();
+  box.querySelector(".search-files")?.remove();
+  box.insertAdjacentHTML("beforeend", `<div class="search-files"><div class="kicker">Files</div>${r.results.map((f) => `<a class="hit" href="${codeHref({}, `file/${encPath(f.path)}`)}"><span class="mono">${esc(f.path)}</span> <span class="meta">${esc(f.why.filter((w) => w !== "path").slice(0, 2).join(", ") || `${f.lines} lines`)}</span></a>`).join("")}</div>`);
+  box.hidden = false;
+  for (const a of box.querySelectorAll("a[href]")) a.addEventListener("click", () => (box.hidden = true));
 }
 
 /** One folder from Where the work is: who is in it, the changes in flight, what landed or conflicted, and a link to its code. */
