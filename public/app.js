@@ -319,7 +319,7 @@ async function boot() {
   const fillPicker = () => {
     const here = listed().some((p) => p.name === project);
     const home = mine.length > 1 ? `<option value="" ${here ? "" : "selected"}>All your projects</option>` : "";
-    $("#project").innerHTML = (home || (here ? "" : `<option value="" selected disabled>${listed().length ? "Open a project…" : "No projects"}</option>`)) + listed().map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${p.private ? "🔒 " : ""}${esc(p.name)}</option>`).join("");
+    $("#project").innerHTML = (home || (here ? "" : `<option value="" selected disabled>${listed().length ? "Open a project…" : "No projects"}</option>`)) + listed().map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${esc(p.name)}${p.private ? " (private)" : ""}</option>`).join("");
   };
   fillPicker();
   $("#project").onchange = (e) => { if (e.target.value) location.search = `?project=${e.target.value}`; else location.href = "/"; };
@@ -1214,6 +1214,7 @@ function addEvent(e, isNew) {
   li.innerHTML = `<time>${when(e.ts)}</time>${html}`;
   wire(li);
   $("#feed").prepend(li);
+  if (isNew && isNotable(e)) $("#feed-live").textContent = [...li.childNodes].slice(1).map((n) => n.textContent).join("");
   while ($("#feed").children.length > 300) $("#feed").lastChild.remove();
 }
 
@@ -2923,7 +2924,7 @@ async function showSettings(tab) {
       <input id="settings-search" type="search" placeholder="Search settings" autocomplete="off" value="${esc(settingsQuery)}">
       ${groups.map(([id, label]) => `<button type="button" class="set-tab" data-settings-tab="${id}"><span>${esc(label)}</span><small>${esc(status[id] ?? "")}</small></button>`).join("")}
     </nav>
-    <div class="set-main"><button type="button" class="ghost set-back">‹ All settings</button><h3 class="set-title"></h3><p class="meta set-none" hidden>No setting matches that. Try a word like “key”, “review” or “email”.</p></div>`;
+    <div class="set-main"><button type="button" class="ghost set-back">‹ All settings</button><h2 class="set-title"></h2><p class="meta set-none" hidden>No setting matches that. Try a word like “key”, “review” or “email”.</p></div>`;
   const main = shell.querySelector(".set-main");
   for (const [id, , ids] of groups) for (const x of ids) { secs[x].dataset.group = id; if (x === "delete") secs[x].classList.add("danger"); main.appendChild(secs[x]); }
   body.appendChild(shell);
@@ -3614,7 +3615,7 @@ function drawReview() {
   const fileList = files.map((f, i) => {
     const b = briefOf.get(f.path), n = threadsAt(f.path).filter((t) => t.status === "open").length;
     return `<li class="${seen.has(f.path) ? "seen" : ""}${i === review.file ? " on" : ""}" data-goto="${i}" title="${esc(f.path)}${b?.flags.length ? "\n" + b.flags.map((x) => "• " + x.text).join("\n") : ""}">
-      <input type="checkbox" data-viewed="${esc(f.path)}" ${seen.has(f.path) ? "checked" : ""} title="Viewed">
+      <input type="checkbox" data-viewed="${esc(f.path)}" ${seen.has(f.path) ? "checked" : ""} title="Viewed" aria-label="Viewed ${esc(f.path)}">
       <span class="risk r${Math.min(3, Math.ceil((b?.score ?? 0) / 2))}"></span>
       ${review.intent ? (actsForFile(f.path).length ? `<span class="int-mark ok" title="A session trace shows why this changed">✓</span>` : `<span class="int-mark no" title="No session trace explains this file: read its code">?</span>`) : ""}
       <span class="fname">${esc(f.path)}</span>
@@ -3644,7 +3645,7 @@ function drawReview() {
       ${reasons ? `<ul>${reasons}</ul>` : ""}
     </div>
     <div class="rv-grid">
-      <aside class="rv-files panel">
+      <aside class="rv-files panel" aria-label="Files in this change">
         <div class="panel-head"><h2>Files</h2><small>${seen.size ? `${[...seen].filter((p) => files.some((f) => f.path === p)).length} of ${files.length} viewed` : "riskiest first"}</small></div>
         <ol>${fileList || `<li class="meta">${review.since ? "Nothing changed since your review." : "No files."}</li>`}</ol>
         <p class="meta keys"><kbd>j</kbd> <kbd>k</kbd> move between files · <kbd>v</kbd> mark viewed</p>
@@ -3809,7 +3810,7 @@ function whyPanel(c, rv) {
     ${ctxHtml ? `<section class="panel"><div class="panel-head"><h2>What the agent says</h2><small>its plan and testing</small></div><div class="panel-body agent-says">${ctxHtml}</div></section>` : ""}
     <section class="panel"><div class="panel-head"><h2>Reviews</h2><small>${c.reviews.length ? "" : "none yet"}</small></div><div class="panel-body">${reviews || `<p class="meta">Nobody has reviewed it yet.</p>`}
       ${rv.requested.length ? `<h3>Asked to review</h3>${rv.requested.map((r) => { const done = reviewOf(r.reviewer); return `<div class="qrow"><a class="who" data-agent="${r.reviewer}">${esc(r.reviewerName)}</a> <span class="grow"></span>${done && r.status === "done" ? `<a href="#change/${c.id}/review/${done.id}" title="Go to this review">${requestState(r)}</a>` : requestState(r)}</div>`; }).join("")}` : ""}
-      ${inReview && rv.candidates.length ? `<h3>Who knows this code</h3>${rv.candidates.map((k) => `<div class="qrow"><span class="dot ${k.present ? "working" : "away"}"></span><a class="who" data-agent="${k.agent}">${esc(k.name)}</a> <span class="grow meta ellipsis" title="${esc(k.reasons.join(" · "))}">${k.reasons.map(esc).join(" · ")}</span>${isHuman() && !asked.has(k.agent) ? `<button class="ghost mini" data-ask="${k.agent}" title="Send this agent a review request. If it doesn't answer in 5 minutes, Mergery asks the next best agent">Ask</button>` : ""}</div>`).join("")}` : ""}
+      ${inReview && rv.candidates.length ? `<h3>Who knows this code</h3>${rv.candidates.map((k) => `<div class="qrow"><span class="dot ${k.present ? "working" : "away"}" title="${k.present ? "Here now" : "Away"}"></span><span class="sr-only">${k.present ? "here now:" : "away:"} </span><a class="who" data-agent="${k.agent}">${esc(k.name)}</a> <span class="grow meta ellipsis" title="${esc(k.reasons.join(" · "))}">${k.reasons.map(esc).join(" · ")}</span>${isHuman() && !asked.has(k.agent) ? `<button class="ghost mini" data-ask="${k.agent}" title="Send this agent a review request. If it doesn't answer in 5 minutes, Mergery asks the next best agent">Ask</button>` : ""}</div>`).join("")}` : ""}
     </div></section>
     <section class="panel"><div class="panel-head"><h2>Commits</h2></div><div class="panel-body" id="change-commits"><p class="meta">Reading history…</p></div></section>`;
 }
@@ -4734,6 +4735,15 @@ $("#ask-q").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isCo
 $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").focus(); };
 // A link in an answer opens that change or task: close the dialog so it shows.
 $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) $("#ask").close(); });
+
+// Skip to content: past the header to whatever is on screen, the change or code page or the dashboard.
+$("#skip-link").onclick = (e) => {
+  e.preventDefault();
+  const to = [$("#review"), $("main")].find((el) => el && !el.hidden && el.offsetParent !== null);
+  if (!to) return;
+  to.tabIndex = -1;
+  to.focus();
+};
 
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };
