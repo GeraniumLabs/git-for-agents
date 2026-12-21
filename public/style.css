@@ -726,7 +726,7 @@ main > .empty form { max-width: 560px; margin: 10px auto; }
 .subnav a:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* Only shown where they're needed: the phone menu's extra items and the Steer button. */
-.menu-only, .menu-btn, .steer-toggle { display: none; }
+.menu-only, .menu-btn, .search-btn, .steer-toggle { display: none; }
 
 /* ── Phones ─────────────────────────────────────────────────────────────
    One row of header (logo, project, live, ☰) with everything else in the menu;
@@ -759,6 +759,10 @@ main > .empty form { max-width: 560px; margin: 10px auto; }
   header.menu #np-open { order: 12; flex: 1 1 100%; text-align: left; }
   header.menu #me { order: 13; flex: 1 1 100%; justify-content: space-between; padding: 4px 0 6px; }
   header.menu .theme { display: inline-block; order: 14; }
+  /* Search: one tap from the header row, without opening the whole menu. */
+  header .search-btn { display: inline-flex; align-items: center; justify-content: center; order: 3; flex: none; width: 44px; padding: 0; }
+  header.menu .search-btn { display: none; }
+  header.searching .finder { display: block; order: 10; flex: 1 1 100%; max-width: none; }
 
   /* The dashboard: what needs a person, then Steer and the numbers, then the rest. */
   body { display: flex; flex-direction: column; }

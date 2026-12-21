@@ -4720,11 +4720,19 @@ $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='
 
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };
-$("#menu-open").onclick = () => menu(!document.querySelector("header").classList.contains("menu"));
+$("#menu-open").onclick = () => { searching(false); menu(!document.querySelector("header").classList.contains("menu")); };
+// Phones: the search icon opens just the search box under the header row (the menu has it too).
+const searching = (open) => {
+  document.querySelector("header").classList.toggle("searching", open);
+  $("#search-open").setAttribute("aria-expanded", String(open));
+  if (open) $("#search").focus();
+};
+$("#search-open").onclick = () => searching(!document.querySelector("header").classList.contains("searching"));
+$("#search-results").addEventListener("click", (e) => { if (e.target.closest("a")) searching(false); });
 // Anything picked from the menu closes it; so does Escape or going to another page.
 $("header").addEventListener("click", (e) => { if (e.target.closest(".nav button, #np-open, #me a, #me button")) menu(false); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") menu(false); });
-window.addEventListener("hashchange", () => menu(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { menu(false); searching(false); } });
+window.addEventListener("hashchange", () => { menu(false); searching(false); });
 // Phones: Steer folds to one button until you open it.
 $("#controls .steer-toggle").onclick = (e) => { const open = $("#controls").classList.toggle("open"); e.currentTarget.setAttribute("aria-expanded", String(open)); };
 
