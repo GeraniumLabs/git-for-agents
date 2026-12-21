@@ -313,12 +313,15 @@ async function boot() {
   const mine = user ? projects.filter((p) => p.mine) : [];
   if (!project) project = user ? (mine.length === 1 ? mine[0].name : undefined) : showcase[0] ?? projects.at(-1)?.name;
   if (!location.hash) setTitle();
-  if (project && !projects.some((p) => p.name === project)) projects.push({ name: project });
   // Signed out, the picker offers the showcase projects rather than everyone's.
-  const listed = !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
+  const listed = () => !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
   // With several projects of your own, the picker leads back to the projects home.
-  const home = mine.length > 1 ? `<option value="" ${project ? "" : "selected"}>All your projects</option>` : "";
-  $("#project").innerHTML = (home || (project ? "" : `<option value="" selected disabled>${listed.length ? "Open a project…" : "No projects"}</option>`)) + listed.map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${p.private ? "🔒 " : ""}${esc(p.name)}</option>`).join("");
+  const fillPicker = () => {
+    const here = listed().some((p) => p.name === project);
+    const home = mine.length > 1 ? `<option value="" ${here ? "" : "selected"}>All your projects</option>` : "";
+    $("#project").innerHTML = (home || (here ? "" : `<option value="" selected disabled>${listed().length ? "Open a project…" : "No projects"}</option>`)) + listed().map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${p.private ? "🔒 " : ""}${esc(p.name)}</option>`).join("");
+  };
+  fillPicker();
   $("#project").onchange = (e) => { if (e.target.value) location.search = `?project=${e.target.value}`; else location.href = "/"; };
   if (!project && mine.length > 1) {
     renderProjectsHome();
@@ -341,16 +344,30 @@ async function boot() {
   // A private project answers 404 to anyone who can't read it.
   const probe = await fetch(`/api/projects/${project}/delegate`, { headers: keyHeader() });
   if (probe.status === 404) {
-    $("#more").hidden = true;
-    $("main").innerHTML = `<p class="empty">${esc(project)} doesn't exist, or it's private. ${user ? "Ask one of its owners to add you." : `<button id="private-signin">Sign in</button>`}</p>`;
-    if ($("#private-signin")) $("#private-signin").onclick = () => showSignIn("Private projects are visible only to their members.");
+    renderProjectMissing(user ? mine : projects.filter((p) => showcase.includes(p.name)));
     renderMe();
     if (location.hash) route();
     return;
   }
+  // A project you can open that the list didn't have (one your agent key reaches): add it to the picker now that
+  // it's known to exist, so a typo never lands there.
+  if (!projects.some((p) => p.name === project)) { projects.push({ name: project }); fillPicker(); }
   connect();
   signIn().then(() => { showNewJoinCode(); routeDialogs(); });
   renderTour(projects, showcase);
+}
+
+/** ?project=<name> that doesn't exist, or that you can't see: the projects you can open, and a way to make it. */
+function renderProjectMissing(others) {
+  $("#more").hidden = true;
+  const slug = String(project).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  $("main").innerHTML = `<div class="empty missing">
+    <p>There's no project called <b>${esc(project)}</b> that you can see. It doesn't exist, or it's private${user ? " and you're not a member: ask one of its owners to add you" : ": sign in if you're a member"}.</p>
+    <div class="row">${user ? "" : `<button id="private-signin">Sign in</button>`}${slug ? `<button class="${user ? "" : "ghost"}" id="missing-create">Create ${esc(slug)}</button>` : ""}</div>
+    ${others.length ? `<p class="meta">${user ? "Your projects" : "Projects you can look at"}:</p><ul class="missing-list">${others.map((p) => `<li>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</li>`).join("")}</ul>` : ""}
+  </div>`;
+  if ($("#private-signin")) $("#private-signin").onclick = () => showSignIn("Private projects are visible only to their members.");
+  if ($("#missing-create")) $("#missing-create").onclick = () => showNewProject({ fields: { "#np-name": slug }, checked: [] });
 }
 
 /** For a first-time, signed-out visitor: what Mergery is, and the projects worth opening. */
