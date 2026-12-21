@@ -1077,3 +1077,4 @@ dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); bor
 @media (max-width: 900px) { .dv-keys { display: none; } .dv-actions button { flex: 1; } }
 .dv-jump { float: right; }
 @media (min-width: 901px) { a.button.dv-jump { display: none; } }
+.audit-row .audit-when { flex: none; min-width: 4.5em; }

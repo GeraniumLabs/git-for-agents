@@ -2494,9 +2494,36 @@ function wireMirror(mir) {
   });
 }
 
+// ── the audit log: who did what to govern the project ──
+const AUDIT_AS = { person: "person", deputy: "deputy", "stand-in": "stand-in", agent: "agent", mergery: "Mergery" };
+async function loadAudit(before) {
+  const list = $("#audit-list"), more = $("#audit-more");
+  if (!list) return;
+  let r;
+  try { r = await act("GET", `/audit${before ? `?before=${before}` : ""}`); } catch { list.innerHTML = `<p class="meta">The audit log couldn't be loaded.</p>`; return; }
+  if (!before) list.innerHTML = "";
+  for (const e of r.entries) if (e.actor && e.actorName && e.type !== "standin.acted") names[e.actor] ??= e.actorName;
+  list.insertAdjacentHTML("beforeend", r.entries.map((e) => {
+    const line = describe(e);
+    if (!line) return "";
+    return `<div class="qrow audit-row"><span class="meta audit-when" title="${esc(new Date(e.ts).toLocaleString())}">${ago(e.ts)} ago</span><span class="role">${esc(AUDIT_AS[e.as] ?? e.as)}</span><span class="grow">${line[1]}</span></div>`;
+  }).join(""));
+  if (!list.children.length) list.innerHTML = `<p class="meta">Nothing yet. Changes to settings, people and keys show up here.</p>`;
+  more.hidden = !r.more;
+  more.onclick = async () => { more.disabled = true; await loadAudit(r.before); more.disabled = false; };
+}
+const SETTING_NAMES = { requiredApprovals: "required approvals", approvalMode: "how approvals count", autoBisect: "automatic bisect", resolveThreads: "resolving threads before merge", checks: "the check command", checkLimits: "the checks' time limit or machine", preview: "previews", questions: "the rules for questions", reviewAgent: "the review agent", traces: "session trace settings", trust: "Trust", model: "the decision model options" };
+function settingChange(c) {
+  const label = SETTING_NAMES[c.setting] ?? c.setting;
+  if (!("to" in c)) return label;
+  const v = (x) => (x === true ? "on" : x === false ? "off" : x === null || x === "" ? "none" : `<span class="mono">${esc(String(x))}</span>`);
+  return `${label} from ${v(c.from)} to ${v(c.to)}`;
+}
+
 const SETTINGS_GROUPS = [
   ["general", "General", ["visibility", "imported", "mirror", "residency", "delete"]],
   ["people", "People", ["people", "organization"]],
+  ["audit", "Audit log", ["audit"]],
   ["agents", "Agents", ["agents", "agent-limits", "questions"]],
   ["review", "Review", ["approvals", "review-agent", "evals"]],
   ["checks", "Checks & previews", ["checks", "previews"]],
@@ -2613,6 +2640,10 @@ async function showSettings(tab) {
     <p class="meta">${org ? `${esc(project)} belongs to <a href="#org/${esc(org)}">${esc(org)}</a>: everyone in it is a member here, its owners own it, and it runs on ${esc(org)}'s plan.` : `${esc(project)} isn't in an organization: its people are the ones above${account ? `, and it runs on its creator's plan. Yours is on <a href="#account">your account page</a>` : ""}.`}</p>
     ${isOwner() && user && (moveTo.length || org) ? `<div class="row"><select id="org-move">${org ? `<option value="">Make it mine, outside ${esc(org)}</option>` : ""}${moveTo.map((o) => `<option value="${esc(o.slug)}">Move it into ${esc(o.name)}</option>`).join("")}</select><button class="ghost" id="org-move-go">Move</button></div>` : ""}
     ${isOwner() && user && !moveTo.length && !org ? `<p class="meta">To share it with a team, <a href="#account">create an organization</a>, then move it in here.</p>` : ""}
+    <h2 data-sec="audit">Audit log</h2>
+    <p class="meta">Who steered or changed the project, newest first: settings, people, keys, freezes, protected paths and visibility, and what people, the deputy and stand-ins approved or answered. Only the project's people can read it.</p>
+    <div id="audit-list" class="audit-list"><p class="meta">Loading…</p></div>
+    <div class="row"><button class="ghost" id="audit-more" hidden>Show older</button></div>
     ${mail ? `<h2 data-sec="email">Email me</h2>
     <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(project)} needs you: a question, an approval, a review or task asked of you, stuck work. Each thing once, and at most one email every 10 minutes. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
     ${mail.email || account?.email ? `<div class="row">${mail.email ? `<button class="ghost" id="mail-off">Stop emailing me about ${esc(project)}</button>${mail.sending ? `<button class="ghost" id="mail-test">Send a test</button>` : ""}` : `<button class="ghost" id="mail-on" data-to="${esc(account.email)}">Email me about ${esc(project)}</button>`}</div>` : ""}` : ""}
@@ -2638,6 +2669,7 @@ async function showSettings(tab) {
     <p class="meta">Removes the repository with all its history, every workspace, and the project's tasks, reviews, attachments, people and keys. Agents' keys stop working. This can't be undone.</p>
     <div class="row"><button class="bad" id="proj-delete">Delete this project…</button></div>` : ""}`;
   for (const id of ["#settings-connect", "#settings-connect2"]) if ($(id)) $(id).onclick = (e) => { e.preventDefault(); showSkill(); };
+  loadAudit();
   if ($("#proj-delete")) $("#proj-delete").onclick = async () => {
     const typed = await ask({ title: `Delete ${project}?`, body: "Everything in it goes, for good. Type the project's name to confirm.", ok: "Delete forever", danger: true, input: { label: "Project name", placeholder: project, required: true } });
     if (typed === null) return;
@@ -2896,6 +2928,7 @@ async function showSettings(tab) {
     traces: p.traces?.public ? "Published" : "Members only",
     models: (() => { const n = s.keys.filter((k) => k.saved).length; return n ? `${n} key${n === 1 ? "" : "s"}` : s.jevUses ? "Server key" : "No keys"; })(),
     integrations: [hooks.length ? `${hooks.length} webhook${hooks.length === 1 ? "" : "s"}` : "", p.trust?.on ? "Trust" : ""].filter(Boolean).join(" · ") || "None",
+    audit: "Who did what",
     you: mail?.email ? "Emailing you" : si.standins.some((x) => !x.revoked && x.for === me?.id) ? "Stand-in set" : "",
   };
   const groups = SETTINGS_GROUPS.map(([id, label, ids]) => [id, label, ids.filter((x) => secs[x])]).filter(([, , ids]) => ids.length);
@@ -3229,6 +3262,21 @@ function describe(e) {
     case "paths.protected": return ["directive", `${who} protected <span class="mono">${d.paths.map(esc).join(", ") || "nothing"}</span>: changes there need a human approval`];
     case "approval.needs_human": return ["question", d.paths?.length ? `#${e.change_id} touches protected <span class="mono">${d.paths.map(esc).join(", ")}</span> and needs a human approval` : `#${e.change_id} needs a person's approval: ${esc(d.reason ?? "")}`];
     case "project.visibility": return ["directive", `${who} made the project ${esc(d.visibility)}`];
+    case "agent.key_rotated": return ["directive", e.actor === e.to_agent ? `${who} replaced their own key` : `${who} replaced ${to}'s key`];
+    case "agent.limits": return ["directive", d.limits ? `${who} set limits for ${to}` : `${who} cleared ${to}'s limits`];
+    case "limits.defaults": return ["directive", d.limits ? `${who} set the default agent limits` : `${who} cleared the default agent limits`];
+    case "join_code.created": return ["directive", `${who} made a join code for ${esc(d.role ?? "builder")}s${d.label ? ` (${esc(d.label)})` : ""}`];
+    case "join_code.revoked": return ["directive", `${who} revoked a join code`];
+    case "mirror.set": return ["directive", `${who} set main to be copied to <span class="mono">${esc(d.repo)}</span>${d.branch && d.branch !== "main" ? ` (${esc(d.branch)})` : ""}${d.newToken ? " with a new token" : ""}`];
+    case "mirror.removed": return ["directive", `${who} stopped copying main to <span class="mono">${esc(d.repo)}</span>`];
+    case "settings.check_secret_saved": return ["directive", `${who} saved the check secret <span class="mono">${esc(d.name)}</span>`];
+    case "settings.check_secret_removed": return ["directive", `${who} removed the check secret <span class="mono">${esc(d.name)}</span>`];
+    case "settings.eval_saved": return ["directive", `${who} saved the eval <b>${esc(d.name)}</b>${d.blocking ? " (blocking)" : ""}`];
+    case "settings.eval_removed": return ["directive", `${who} removed the eval <b>${esc(d.name)}</b>`];
+    case "trace_key.created": return ["directive", `${who} made a trace key`];
+    case "trace_key.revoked": return ["directive", `${who} revoked a trace key`];
+    case "standin.updated": return ["directive", `${who} changed the rights of the stand-in ${esc(d.name)} (${d.scopes?.length ? esc(d.scopes.join(", ")) : "watch only"})`];
+    case "settings.changed": return ["directive", `${who} changed ${(d.changes ?? []).map(settingChange).join(", ")}`];
     case "member.added": return ["directive", `${who} added ${esc(d.login)} to the project${d.owner ? " as an owner" : ""}`];
     case "member.removed": return ["directive", `${who} removed ${esc(d.login)} from the project`];
     case "standin.acted": return ["directive", `${who}, through ${esc(d.name)}: <span class="mono">${esc(d.action)}</span>`];
