@@ -666,6 +666,8 @@ a.who-me:hover { text-decoration: underline; }
 /* ── the dashboard: what needs a person and the live feed up top; reference material in tabs below ── */
 main.home { grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); }
 @media (max-width: 1000px) { main.home { grid-template-columns: 1fr; } }
+.charts-toggle { display: none; }
+@media (max-width: 700px) { .charts-toggle { display: block; width: 100%; } .more-body:not(.charts-open) > .charts { display: none; } }
 .health { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 @media (max-width: 700px) { .health { grid-template-columns: 1fr 1fr; padding: 12px 12px 0; gap: 8px; } }
 .health .warnings { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }

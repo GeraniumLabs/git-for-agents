@@ -512,6 +512,12 @@ for (const b of document.querySelectorAll(".more-tabs [data-tab]")) b.onclick = 
   if (/^#(memory|files)$/.test(location.hash)) { history.replaceState(null, "", `${location.pathname}${location.search}${b.dataset.tab === "work" ? "" : `#${b.dataset.tab}`}`); markSubnav(); }
 };
 try { const t = localStorage.getItem("loom-tab"); if (t && document.querySelector(`.more-body[data-tab="${t}"]`)) showTab(t); } catch {}
+// On a phone, Contributions and Flow stay folded until asked for (the button shows only on narrow screens).
+$("#charts-toggle").onclick = (e) => {
+  const open = e.currentTarget.closest(".more-body").classList.toggle("charts-open");
+  e.currentTarget.setAttribute("aria-expanded", String(open));
+  e.currentTarget.textContent = `${open ? "Hide" : "Show"} contributions and flow`;
+};
 
 // ── health: is the work moving? ─────────────────────────────────────────
 const STATES = [

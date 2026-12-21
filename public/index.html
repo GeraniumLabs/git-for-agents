@@ -128,11 +128,13 @@
       <div class="panel-head"><h2 data-help="areas">Where the work is</h2></div>
       <div id="areas" class="card"></div>
     </section>
-    <section class="panel">
+    <!-- Too small to read on a phone, so folded away there until asked for. -->
+    <button type="button" class="ghost charts-toggle" id="charts-toggle" aria-expanded="false" aria-controls="contrib-panel flow-panel">Show contributions and flow</button>
+    <section class="panel charts" id="contrib-panel">
       <div class="panel-head"><h2 data-help="contrib">Contributions</h2></div>
       <div id="contrib" class="card contrib-card"></div>
     </section>
-    <section class="panel">
+    <section class="panel charts" id="flow-panel">
       <div class="panel-head"><h2 data-help="flow">Flow</h2><small>last 30 minutes</small></div>
       <div id="flow" class="card"></div>
     </section>
