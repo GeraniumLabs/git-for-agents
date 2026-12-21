@@ -1201,6 +1201,19 @@ function addEvent(e, isNew) {
 }
 
 // ── finding agents, tasks, changes and files ────────────────────────────
+const clip = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+/** A decision or an agent's note found by search, whole, with where it came from. Search finds ones the Memory tab's short lists leave out. */
+function showFound(x, decision) {
+  if (!x) return;
+  const from = [x.task ? `<a data-task="${x.task}">task #${x.task}</a>` : "", x.change ? `<a data-change="${x.change}">change #${x.change}</a>` : ""].filter(Boolean).join(" · ");
+  $("#detail-body").innerHTML = `<h3>${decision ? "Decision" : "Note"} #${x.id} <small>${decision ? KIND[x.kind] ?? esc(x.kind) : esc(x.kind)}</small></h3>
+    <p class="meta">${decision ? "Decided" : "Written"} by ${esc(x.byName ?? x.by ?? "someone")}${x.createdAt ? ` · ${ago(x.createdAt)} ago` : ""}${from ? ` · from ${from}` : ""}</p>
+    ${x.question ? `<p class="meta">${esc(x.question)}</p>` : ""}
+    <div class="card">${esc(decision ? x.decision : x.text)}</div>
+    <p class="meta">${x.paths?.length ? `Applies to <span class="mono">${x.paths.map(esc).join(", ")}</span>` : "Applies to the whole project"}. ${decision ? "Agents get it when they declare work on those files." : "The next agent on those files gets it."}</p>`;
+  wire($("#detail-body"));
+  if (!$("#detail").open) $("#detail").showModal();
+}
 let searchTimer;
 $("#search").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 150); };
 $("#search").onkeydown = (e) => { if (e.key === "Escape") { $("#search").value = ""; $("#search-results").hidden = true; } };
@@ -1215,9 +1228,12 @@ async function runSearch() {
     section(`Agents${r.total > r.agents.length ? ` (${r.total}, showing ${r.agents.length})` : ""}`, r.agents.map((a) => `<a class="hit" data-agent="${esc(a.id)}"><span class="dot ${a.state}"></span><b>${esc(a.name)}</b> <span class="meta">${a.under ? `under ${esc(a.under.name)} · ` : ""}${a.state}${a.task ? ` · #${a.task.id} ${esc(a.task.title)}` : ""}</span></a>`).join(""))
     + section("Tasks", r.tasks.map((t) => `<a class="hit" data-task="${t.id}">#${t.id} ${esc(t.title)} <span class="meta">${t.status}${t.assigneeName ? ` · ${esc(t.assigneeName)}` : ""}</span></a>`).join(""))
     + section("Changes", r.changes.map((c) => `<a class="hit" data-change="${c.id}">#${c.id} ${esc(c.title)} <span class="meta">${c.status} · ${esc(c.agentName)}</span></a>`).join(""))
+    + section("Decisions", (r.decisions ?? []).map((d) => `<a class="hit" data-found="d${d.id}">${esc(clip(d.decision, 90))} <span class="meta">${KIND[d.kind] ?? esc(d.kind)} #${d.id} · ${esc(d.byName ?? d.by ?? "")}</span></a>`).join(""))
+    + section("Notes", (r.notes ?? []).map((n) => `<a class="hit" data-found="n${n.id}">${esc(clip(n.text, 90))} <span class="meta">${esc(n.kind)} #${n.id} · ${esc(n.byName ?? n.by ?? "")}</span></a>`).join(""))
     || `<p class="empty">Nothing matches “${esc(q)}”.</p>`;
   $("#search-results").hidden = false;
   wire($("#search-results"));
+  for (const a of $("#search-results").querySelectorAll("[data-found]")) a.onclick = () => showFound(a.dataset.found[0] === "d" ? r.decisions.find((d) => `d${d.id}` === a.dataset.found) : r.notes.find((n) => `n${n.id}` === a.dataset.found), a.dataset.found[0] === "d");
   for (const a of $("#search-results").querySelectorAll("a")) a.addEventListener("click", () => ($("#search-results").hidden = true));
 }
 
