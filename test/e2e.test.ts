@@ -3017,3 +3017,31 @@ test("repo skills: a fresh agent gets the guide at whoami and the release skill 
   const served = (await admin.events(0, 0)).events.filter((e: any) => e.type === "skill.served");
   assert.ok(served.some((e: any) => e.data.skill === "release" && e.data.via === "claim_task" && e.task_id === t.id), JSON.stringify(served.map((e: any) => e.data)));
 });
+
+test("repo skills: the Skills page's usage lists served counts and agents, lint findings, and the project skill", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-skillpage");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "skills page", requiredApprovals: 1, files: {
+    "AGENTS.md": "# Acme\n\nRun `npm test` before you submit. See [the docs](docs/missing.md).\n",
+    ".agents/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release - bump the version, write the changelog, tag it.\n---\n\nBump package.json first.\n",
+    ".agents/skills/broken/SKILL.md": "No front matter here.\n",
+  } });
+  const empty = await admin.req("GET", "/skills/usage");
+  assert.equal(empty.projectSkill, "AGENTS.md");
+  assert.equal(empty.ownSkill, false);
+  assert.equal(empty.projectSkillPath, `.agents/skills/${name}/SKILL.md`);
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  await ada.me();
+  const t = await ada.createTask("Cut the 2.1 release", "");
+  await ada.claim(t.id);
+  const u = await admin.req("GET", "/skills/usage");
+  const by = (p: string) => u.entries.find((e: any) => e.path === p);
+  assert.equal(by("AGENTS.md").served.count, 1);
+  assert.equal(by("AGENTS.md").served.agents[0].name, "ada");
+  assert.equal(by(".agents/skills/release/SKILL.md").served.count, 1);
+  assert.equal(by(".agents/skills/broken/SKILL.md").served.count, 0);
+  assert.ok(by(".agents/skills/broken/SKILL.md").lint.some((f: any) => f.level === "error" && /front matter/.test(f.message)));
+  assert.ok(by("AGENTS.md").lint.some((f: any) => /docs\/missing\.md/.test(f.message)));
+  assert.deepEqual(by(".agents/skills/release/SKILL.md").lint, []);
+});

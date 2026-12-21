@@ -1077,3 +1077,21 @@ dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); bor
 @media (max-width: 900px) { .dv-keys { display: none; } .dv-actions button { flex: 1; } }
 .dv-jump { float: right; }
 @media (min-width: 901px) { a.button.dv-jump { display: none; } }
+
+/* Skills page: one card per guide or skill; the summary is the row, the text opens under it. */
+.skill-row > summary { list-style: none; cursor: pointer; display: grid; gap: 4px; min-width: 0; }
+.skill-row > summary::-webkit-details-marker { display: none; }
+.skill-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.skill-head b { min-width: 0; }
+.pill.guide { color: var(--info); } .pill.skill { color: var(--ok); }
+.skill-desc { margin: 0; }
+.skill-facts { display: flex; flex-wrap: wrap; gap: 2px 14px; min-width: 0; }
+.skill-facts > span { min-width: 0; overflow-wrap: anywhere; }
+.skill-lint { margin: 2px 0; padding-left: 1.2em; font-size: var(--fs-12); }
+.skill-lint .lint-error { color: var(--bad); } .skill-lint .lint-warn { color: var(--warn); }
+.skill-served { font-size: var(--fs-12); overflow-wrap: anywhere; }
+.skill-text:not(:empty) { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); min-width: 0; }
+.skill-text .md > p:first-of-type { display: block; }
+.skill-text pre.md-code, .skills-empty pre.md-code { overflow-x: auto; white-space: pre; max-width: 100%; }
+.skills-empty p { margin: 6px 0; }
+.skills-empty .mono, .skills-page > p .mono { overflow-wrap: anywhere; }

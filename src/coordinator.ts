@@ -45,7 +45,7 @@ import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBud
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
-import { buildSkillIndex, findEntry, guidesFor, isRuleFile, pathsIn, skillsFor, summary as skillSummary, type RuleEntry, type SkillIndex } from "./reposkills";
+import { buildSkillIndex, findEntry, guidesFor, isRuleFile, lintRuleFiles, pathsIn, projectSkillPath, skillsFor, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -1401,6 +1401,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const index = await this.skillIndex();
         return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, entries: index.entries.map(skillSummary) });
       }
+      if (a === "skills" && b === "usage") return json(await this.skillsUsage());
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
@@ -4855,6 +4856,74 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const w = await this.openMain("read");
     const f = (await w.flatten(await w.head())).get(path);
     return f ? new TextDecoder().decode(await w.readBytes(f.oid)) : null;
+  }
+
+  private skillsLintCache: { head: string; findings: LintFinding[] } | null = null;
+
+  /** Lint every guide and SKILL.md on main as if all had changed; cached per head. */
+  private async skillsLint(index: SkillIndex): Promise<LintFinding[]> {
+    if (this.skillsLintCache?.head === index.head) return this.skillsLintCache.findings;
+    const w = await this.openMain("read");
+    const flat = await w.flatten(await w.head());
+    const files: { path: string; text: string }[] = [];
+    for (const e of index.entries) {
+      const f = flat.get(e.path);
+      if (f) files.push({ path: e.path, text: new TextDecoder().decode(await w.readBytes(f.oid)) });
+    }
+    const findings = lintRuleFiles(files.map((f) => f.path), files, [...flat.keys()]);
+    this.skillsLintCache = { head: index.head, findings };
+    return findings;
+  }
+
+  /**
+   * The Skills page: every entry with how often it was served and to whom
+   * (from skill.served events), the last merged change that touched it, and
+   * its lint findings.
+   */
+  private async skillsUsage() {
+    const index = await this.skillIndex();
+    const own = projectSkillPath(this.project);
+    const base = { head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, projectSkillPath: own, ownSkill: index.projectSkill === own };
+    if (!index.entries.length) return { ...base, entries: [] };
+    const lint = await this.skillsLint(index).catch((e) => { console.error("skills lint", e); return [] as LintFinding[]; });
+    // Served: one pass over skill.served events (indexed by type), tallied per path and agent.
+    const served = new Map<string, { count: number; last: number; agents: Map<string, { count: number; last: number }> }>();
+    for (const r of this.sql.exec("SELECT ts, actor, data FROM events WHERE type = 'skill.served' ORDER BY seq DESC LIMIT 20000").toArray()) {
+      let path: string | undefined;
+      try { path = JSON.parse(r.data as string)?.path; } catch {}
+      if (!path) continue;
+      const s = served.get(path) ?? { count: 0, last: 0, agents: new Map() };
+      s.count++;
+      s.last = Math.max(s.last, r.ts as number);
+      const a = s.agents.get(r.actor as string) ?? { count: 0, last: 0 };
+      a.count++;
+      a.last = Math.max(a.last, r.ts as number);
+      s.agents.set(r.actor as string, a);
+      served.set(path, s);
+    }
+    // Last change: the newest of the last 300 merged changes whose files include the path.
+    const want = new Set(index.entries.map((e) => e.path));
+    const lastChange = new Map<string, { id: number; title: string; at: number }>();
+    for (const r of this.sql.exec("SELECT id, title, files, updated_at FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 300").toArray()) {
+      let files: FileChange[] = [];
+      try { files = JSON.parse(r.files as string); } catch {}
+      for (const f of files) if (want.has(f.path) && !lastChange.has(f.path)) lastChange.set(f.path, { id: r.id as number, title: (r.title as string) ?? "", at: r.updated_at as number });
+      if (lastChange.size === want.size) break;
+    }
+    return {
+      ...base,
+      entries: index.entries.map((e) => {
+        const s = served.get(e.path);
+        return {
+          ...skillSummary(e), lines: e.lines, files: e.files,
+          lastChange: lastChange.get(e.path) ?? null,
+          lint: lint.filter((f) => f.path === e.path).map(({ level, message }) => ({ level, message })),
+          served: s
+            ? { count: s.count, last: s.last, agentCount: s.agents.size, agents: [...s.agents].sort((x, y) => y[1].last - x[1].last).slice(0, 10).map(([id, a]) => ({ id, name: this.agentName(id), count: a.count, last: a.last })) }
+            : { count: 0, last: null, agentCount: 0, agents: [] },
+        };
+      }),
+    };
   }
 
   /**
