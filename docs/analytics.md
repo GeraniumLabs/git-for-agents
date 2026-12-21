@@ -25,6 +25,8 @@ In GA4, mark `login`, `create_project`, `traces_on`, `begin_checkout` and `check
 | `join_code_create` | A join code is made | `role` |
 | `copy_skill` | The skill or its install command is copied | `what` (`skill`, `install_command`), `join_code` |
 | `copy_clone` | A clone or pull command is copied | `what` (`clone`, `pull`, `key`, `login`, `plain`) |
+| `tag_draft` | An owner drafts release notes from what landed since the last tag | none |
+| `tag_created` | An owner tags a version of main on the Releases tab | none |
 | `traces_on` | Session traces are turned on for an agent | `agent` (`claude-code`, `codex`, `opencode`, `other`) |
 | `traces_ask_all` | "Ask every agent for its trace" is switched | `on` |
 | `task_create` | A person files a task | `assignee` (`me`, `named`, `any`) |

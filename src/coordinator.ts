@@ -46,6 +46,7 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
 import { buildSkillIndex, isRuleFile, summary as skillSummary, type SkillIndex } from "./reposkills";
+import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -578,6 +579,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         promoted_decision_id INTEGER,
         created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS deliverable_reviews_task ON deliverable_reviews (task_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS tags (name TEXT PRIMARY KEY, version INTEGER NOT NULL, commit_sha TEXT, notes TEXT DEFAULT '', created_by TEXT, created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS review_requests_open ON review_requests (status, reviewer);
       CREATE INDEX IF NOT EXISTS events_actor ON events (actor, ts);
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
@@ -1409,6 +1411,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "threads" && b) return json(this.thread(Number(b)));
       if (a === "threads") return json(this.threads(url.searchParams));
       if (a === "decisions") return json(this.listDecisions(url.searchParams));
+      if (a === "tags" && b === "draft") return json(this.tagDraft(url.searchParams.get("version")));
+      if (a === "tags" && !b) return json(this.listTags());
       if (a === "directives" && b && c === "acks") return json(this.directiveAcks(Number(b)));
       if (a === "tasks" && b && c === "memory") return json(await this.taskMemory(Number(b)));
       if (a === "contests" && b) return json(await this.contest(Number(b)));
@@ -1459,6 +1463,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (!need) throw new HttpError(403, `a stand-in key can't ${m} /${parts.join("/")}; ask ${actor.name} to do it in Mergery`);
       if (need !== "watch" && !actor.standin.scopes.includes(need)) throw new HttpError(403, `this stand-in key doesn't have the "${need}" right (${SCOPES[need].toLowerCase()}); ${actor.name} can grant it in Settings`);
       if (need !== "watch") this.standinActs.set(req, { id: actor.standin.id, name: actor.standin.name, person: actor.id, action: `${m} /${parts.join("/")}` });
+    }
+    if (a === "tags" && !b && m === "POST") {
+      ownerOnly("tag a version of main");
+      return json(await this.createTag(actor, body));
+    }
+    if (a === "tags" && b && !c && m === "DELETE") {
+      ownerOnly("delete tags");
+      return json(this.deleteTag(actor, decodeURIComponent(b)));
     }
     if (a === "tasks" && b && !c && m === "DELETE") {
       ownerOnly("delete tasks");
@@ -5067,6 +5079,60 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The landed history of main, oldest first: one entry per commit that moved it. */
+  /** Tags on main, newest first: the version and commit each marks, its notes, and how many changes landed in it. */
+  private listTags() {
+    const rows = this.sql.exec("SELECT name, version, commit_sha, notes, created_by, created_at FROM tags ORDER BY version DESC, created_at DESC").toArray();
+    return {
+      mainVersion: this.mainVersion,
+      tags: rows.map((t, i) => {
+        const prev = (rows.slice(i + 1).find((r) => (r.version as number) < (t.version as number))?.version as number | undefined) ?? 0;
+        return {
+          name: t.name, version: t.version, commit: t.commit_sha, notes: t.notes ?? "", createdBy: t.created_by, createdByName: t.created_by ? this.agentName(t.created_by as string) : null, createdAt: t.created_at,
+          changes: this.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE status = 'merged' AND merged_version > ? AND merged_version <= ?", prev, t.version).one().n as number,
+        };
+      }),
+    };
+  }
+
+  /** What landed after the newest tag below version (default main) up to it, and release notes drafted from it. */
+  private tagDraft(at: string | null) {
+    const version = at ? Math.trunc(Number(at)) : this.mainVersion;
+    if (!Number.isFinite(version) || version < 0 || version > this.mainVersion) throw new HttpError(400, `version is a version of main, 0 to ${this.mainVersion}`);
+    const since = this.sql.exec("SELECT name, version FROM tags WHERE version < ? ORDER BY version DESC LIMIT 1", version).toArray()[0] ?? null;
+    const from = (since?.version as number | undefined) ?? 0;
+    const changes = this.sql.exec("SELECT id, title, task_id, merged_version FROM changes WHERE status = 'merged' AND merged_version > ? AND merged_version <= ? ORDER BY merged_version DESC, id DESC LIMIT 500", from, version).toArray()
+      .map((c) => ({ id: c.id as number, title: c.title as string, taskId: (c.task_id as number) ?? null, version: c.merged_version as number }));
+    const changeIds = changes.map((c) => c.id), taskIds = [...new Set(changes.map((c) => c.taskId).filter((t): t is number => !!t))];
+    const decisions = changeIds.length ? this.sql.exec(`SELECT id, question, decision, change_id, task_id FROM decisions WHERE retired_at IS NULL AND (change_id IN (${changeIds.map(() => "?").join(",")})${taskIds.length ? ` OR task_id IN (${taskIds.map(() => "?").join(",")})` : ""}) ORDER BY id`, ...changeIds, ...taskIds).toArray()
+      .map((d) => ({ id: d.id as number, question: d.question as string | null, decision: d.decision as string, changeId: d.change_id as number | null, taskId: d.task_id as number | null })) : [];
+    return { version, since: since ? { name: since.name, version: since.version } : null, changes, decisions, notes: draftNotes(changes, decisions) };
+  }
+
+  /** Owners only (checked by the caller): mark a version of main (default the current one) with a name and notes. */
+  private async createTag(actor: Agent, body: { name?: unknown; notes?: unknown; version?: unknown }) {
+    const name = validTagName(body?.name);
+    if (!name) throw new HttpError(400, "a tag name is letters, digits, dots, dashes and underscores, like v1.2.0");
+    if (this.sql.exec("SELECT 1 FROM tags WHERE name = ?", name).toArray().length) throw new HttpError(409, `there's already a tag ${name}; delete it first to move it`);
+    const notes = String(body?.notes ?? "").trim();
+    if (notes.length > MAX_TAG_NOTES) throw new HttpError(400, `release notes are at most ${MAX_TAG_NOTES.toLocaleString()} characters`);
+    const version = body?.version === undefined || body?.version === null || body?.version === "" ? this.mainVersion : Math.trunc(Number(body.version));
+    if (!Number.isFinite(version) || version < 1 || version > this.mainVersion) throw new HttpError(400, this.mainVersion ? `version is a version of main, 1 to ${this.mainVersion}` : "nothing has landed on main yet, so there's no version to tag");
+    let commit: string | null = null;
+    if (version === this.mainVersion) commit = await (await this.openMain("read")).head().catch(() => null) ?? null;
+    if (!commit) commit = (this.sql.exec("SELECT merged_commit FROM changes WHERE status = 'merged' AND merged_version = ? AND merged_commit IS NOT NULL ORDER BY id DESC LIMIT 1", version).toArray()[0]?.merged_commit as string | undefined) ?? null;
+    this.sql.exec("INSERT INTO tags (name, version, commit_sha, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)", name, version, commit, notes, actor.id, Date.now());
+    this.emit("tag.created", { actor: actor.id, data: { name, version } });
+    return this.listTags().tags.find((t) => t.name === name);
+  }
+
+  private deleteTag(actor: Agent, name: string) {
+    const row = this.sql.exec("SELECT version FROM tags WHERE name = ?", name).toArray()[0];
+    if (!row) throw new HttpError(404, `no tag ${name}`);
+    this.sql.exec("DELETE FROM tags WHERE name = ?", name);
+    this.emit("tag.deleted", { actor: actor.id, data: { name, version: row.version } });
+    return { ok: true, name };
+  }
+
   private landedHistory(): { change: number; title: string; commit: string; version: number; agent: string }[] {
     const seen = new Set<string>();
     return this.sql.exec("SELECT id, title, merged_commit, merged_version, agent_id FROM changes WHERE status = 'merged' AND merged_commit IS NOT NULL ORDER BY merged_version, id").toArray()

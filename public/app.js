@@ -1660,7 +1660,7 @@ async function loadCode(target, view, path) {
         <a class="button ghost mini" href="${target.change ? `#change/${target.change}` : "#"}">← ${target.change ? `Change #${target.change}` : "Dashboard"}</a>
         <h1>Code <span class="meta">${label}</span></h1>
         <div class="row code-bar">
-          <span class="seg code-tabs" role="tablist"><a role="tab" id="ct-files" href="${codeHref(target)}" title="Browse the files">Files</a><a role="tab" id="ct-history" href="${codeHref(target, "history")}" title="Every commit: merge commits for each landing, with the author's own commits under them">History</a></span>
+          <span class="seg code-tabs" role="tablist"><a role="tab" id="ct-files" href="${codeHref(target)}" title="Browse the files">Files</a><a role="tab" id="ct-history" href="${codeHref(target, "history")}" title="Every commit: merge commits for each landing, with the author's own commits under them">History</a>${other ? "" : `<a role="tab" id="ct-releases" href="#code/releases" title="Versions of main tagged with a name like v1.2.0, and their release notes">Releases</a>`}</span>
           <span class="grow"></span>
           ${other ? `<a class="button ghost mini" href="#code" title="The project's main branch">Main</a>` : ""}
           <a class="button ghost mini" href="/api/projects/${project}/archive?${q}${keyQuery()}" download title="A snapshot of these files, without history">Download zip</a>
@@ -1684,14 +1684,16 @@ async function loadCode(target, view, path) {
     };
     window.scrollTo(0, 0);
   }
-  code.at = view === "history" ? "" : path;
-  $("#ct-files").className = view === "history" ? "" : "on";
+  code.at = view === "history" || view === "releases" ? "" : path;
+  $("#ct-files").className = view === "history" || view === "releases" ? "" : "on";
   $("#ct-history").className = view === "history" ? "on" : "";
-  $(".code-grid").classList.toggle("wide", view === "history");
+  if ($("#ct-releases")) $("#ct-releases").className = view === "releases" ? "on" : "";
+  $(".code-grid").classList.toggle("wide", view === "history" || view === "releases");
   $(".code-grid").classList.toggle("reading", view === "file");
   drawCodeTree();
   const main = $("#code-main");
   main.innerHTML = loadingHtml(view === "history" ? "Reading the history…" : view === "file" ? `Reading ${esc(path.split("/").at(-1))}…` : "Reading…");
+  if (view === "releases") { if (load === codeLoads) await drawReleases(main); return; }
   const html = view === "history"
     ? historyHtml(await api(`/commits?${q}`), !target.change && !target.workspace, target.change && /landed/.test(code.label))
     : view === "file" ? await codeFile(path) : await codeFolder(path);
@@ -1702,6 +1704,57 @@ async function loadCode(target, view, path) {
   if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path); };
   for (const a of main.querySelectorAll("[data-why]")) a.onclick = () => { blameFocus = { change: Number(a.dataset.why), path: a.dataset.whyPath }; };
   if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
+}
+
+/**
+ * Releases: the tags on main, newest first, with their notes. An owner tags the current version, with notes that can
+ * start from a draft of the changes and decisions that landed since the last tag.
+ */
+async function drawReleases(main) {
+  const r = await api("/tags");
+  if (r.error) { main.innerHTML = `<p class="empty">${esc(r.error)}</p>`; return; }
+  const latest = r.tags[0];
+  const tagged = latest && latest.version === r.mainVersion;
+  main.innerHTML = `
+    ${isOwner() ? `<details class="tag-new"${r.tags.length ? "" : " open"}><summary>Tag main as it is now (v${r.mainVersion})</summary>
+      ${r.mainVersion ? `${tagged ? `<p class="meta">This version is already tagged ${esc(latest.name)}. You can give it another name too.</p>` : ""}
+      <div class="row"><input id="tag-name" placeholder="Name, e.g. v1.2.0" value="${esc(nextTagName(latest?.name))}" aria-label="Tag name" maxlength="64"><button class="ghost mini" id="tag-draft" title="Write notes from the changes and decisions that landed since the last tag">Draft notes from what landed</button></div>
+      <textarea id="tag-notes" rows="8" placeholder="Release notes (markdown)" aria-label="Release notes"></textarea>
+      <div class="row"><button id="tag-save">Tag v${r.mainVersion}</button><span class="meta">Tags are kept in Mergery. They aren't pushed to git yet.</span></div>`
+      : `<p class="meta">Nothing has landed on main yet, so there's no version to tag.</p>`}</details>` : ""}
+    ${r.tags.length ? r.tags.map((t) => `<article class="release">
+      <div class="release-head"><h2 class="mono">${esc(t.name)}</h2><span class="meta">main v${t.version}${t.commit ? ` · <span class="mono" title="${esc(t.commit)}">${esc(t.commit.slice(0, 7))}</span>` : ""} · ${plural(t.changes, ["change", "changes"])} · tagged ${t.createdByName ? `by ${esc(t.createdByName)} ` : ""}${ago(t.createdAt)} ago</span><span class="grow"></span>${isOwner() ? `<button class="ghost mini bad-text" data-tag-delete="${esc(t.name)}">Delete</button>` : ""}</div>
+      ${t.notes ? `<div class="md release-notes">${md(t.notes)}</div>` : `<p class="meta">No notes.</p>`}</article>`).join("")
+    : `<p class="empty">No releases yet.${isOwner() ? "" : " The project's owners tag versions of main here."}</p>`}`;
+  wire(main);
+  if ($("#tag-draft")) $("#tag-draft").onclick = async () => {
+    const d = await api("/tags/draft");
+    if (d.error) return toast(d.error);
+    if (!d.notes) return toast(d.since ? `Nothing landed since ${d.since.name}` : "Nothing has landed yet");
+    const box = $("#tag-notes");
+    if (box.value.trim() && !confirm("Replace the notes you've written with the draft?")) return;
+    box.value = d.notes;
+    track("tag_draft", {});
+  };
+  if ($("#tag-save")) $("#tag-save").onclick = async () => {
+    const name = $("#tag-name").value.trim();
+    if (!name) return $("#tag-name").focus();
+    try { await act("POST", "/tags", { name, notes: $("#tag-notes").value, version: r.mainVersion }); } catch { return; }
+    track("tag_created", {});
+    toast(`Tagged v${r.mainVersion} as ${name}`);
+    drawReleases(main);
+  };
+  for (const b of main.querySelectorAll("[data-tag-delete]")) b.onclick = async () => {
+    if (!confirm(`Delete the tag ${b.dataset.tagDelete}? Its notes go with it.`)) return;
+    try { await act("DELETE", `/tags/${encodeURIComponent(b.dataset.tagDelete)}`); } catch { return; }
+    drawReleases(main);
+  };
+}
+/** A guess at the next tag's name: v1.1.1 after v1.1.0, blank if the last one doesn't end in a number. */
+function nextTagName(last) {
+  if (!last) return "v0.1.0";
+  const m = /^(.*?)(\d+)$/.exec(last);
+  return m ? `${m[1]}${Number(m[2]) + 1}` : "";
 }
 
 function drawCodeTree() {
@@ -3165,6 +3218,8 @@ function describe(e) {
     case "task.created": return ["", `${who} created${d.priority ? ` ${d.priority === "urgent" ? "urgent" : "high-priority"}` : ""} task #${e.task_id} “${esc(d.title)}”`];
     case "task.rated": return ["", d.difficulty ? `${who} rated task #${e.task_id} ${esc(d.difficulty)}${d.was ? ` (was ${esc(d.was)})` : ""}${d.note ? `: “${esc(d.note)}”` : ""}` : `${who} cleared the difficulty of task #${e.task_id} (was ${esc(d.was)})`];
     case "task.prioritized": return [d.priority === "urgent" ? "directive" : "", `${who} set task #${e.task_id} to ${esc(d.priority)} priority (was ${esc(d.was)})${d.note ? `: “${esc(d.note)}”` : ""}`];
+    case "tag.created": return ["", `${who} tagged main v${d.version} as <a href="#code/releases">${esc(d.name)}</a>`];
+    case "tag.deleted": return ["", `${who} deleted the tag ${esc(d.name)}`];
     case "task.dependencies": return ["", d.dependsOn?.length ? `${who} set task #${e.task_id} to wait on ${d.dependsOn.map((n) => `#${n}`).join(", ")}` : `${who} cleared what task #${e.task_id} waits on`];
     case "task.claimed": return ["", `${who}${d.human ? ` (for ${esc(d.human)})` : ""} ${d.resumed ? "took over" : "claimed"} task #${e.task_id}${d.workspace ? `${d.from && d.from !== d.human ? `, a task from ${esc(d.from)},` : ""} in workspace <span class="mono">${esc(d.workspace)}</span>` : d.from && d.from !== d.human ? `, a task from ${esc(d.from)}` : ""}`];
     case "deliverable.submitted": return ["review", `${who} handed in revision ${d.revision} of task #${e.task_id}: “${esc(d.title)}”`];
@@ -3461,6 +3516,8 @@ function route() {
     return;
   }
   delete $("#review").dataset.page;
+  // #code/releases: main's tags and their notes, a tab of the code page.
+  if (/^#code\/releases\/?$/.test(location.hash)) { setTitle("Releases · Code"); document.body.classList.add("reviewing"); $("#review").hidden = false; review = null; loadCode({}, "releases", ""); return; }
   const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
   const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
   // A first guess from the link; the change, task or contest page puts its title in once it has loaded.
