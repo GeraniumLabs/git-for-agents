@@ -86,7 +86,7 @@ export class MemoryFS {
     return n;
   }
   promises = {
-    readFile: this.readFile.bind(this),
+    readFile: this.readPack.bind(this),
     writeFile: this.writeFile.bind(this),
     unlink: this.unlink.bind(this),
     readdir: this.readdir.bind(this),
@@ -105,6 +105,19 @@ export class MemoryFS {
     if (node.kind !== "file") throw fsError("EISDIR", path);
     const enc = typeof opts === "string" ? opts : opts?.encoding;
     return enc === "utf8" || enc === "utf-8" ? new TextDecoder().decode(node.data) : node.data;
+  }
+
+  /**
+   * readFile for isomorphic-git. It wraps what it reads in Buffer.from(),
+   * which copies a Uint8Array but shares an ArrayBuffer, so a pack (tens of
+   * MB, read whole to pull out one object) comes back as its ArrayBuffer:
+   * one copy of each pack in memory instead of one more per read. Packs are
+   * never written in place, so sharing the bytes is safe.
+   */
+  private async readPack(path: string, opts?: { encoding?: string } | string): Promise<any> {
+    const out = await this.readFile(path, opts);
+    if (out instanceof Uint8Array && path.endsWith(".pack") && out.byteOffset === 0 && out.byteLength === out.buffer.byteLength) return out.buffer;
+    return out;
   }
 
   async writeFile(path: string, data: Uint8Array | string, opts?: { mode?: number } | string): Promise<void> {
