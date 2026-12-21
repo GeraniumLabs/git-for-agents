@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintRuleFiles, parseFrontMatter, pathsIn, skillsFor, starterProjectSkill } from "../src/reposkills";
+import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, parseFrontMatter, pathsIn, skillsFor, starterProjectSkill } from "../src/reposkills";
 import { matches } from "../src/paths";
 
 const RELEASE = `---
@@ -94,6 +94,15 @@ test("lint: front matter, name vs folder, size, links and near-duplicate descrip
   // Only touched files are linted; a change to a reference file lints its skill.
   assert.deepEqual(lintRuleFiles(["src/a.ts"], files, all), []);
   assert.ok(lintRuleFiles([".agents/skills/release/references/checklist.md"], files, all).some((f) => f.path === ".agents/skills/release/SKILL.md"));
+});
+
+test("lint view: errors first, counted; lint reads only guides and SKILL.md", () => {
+  assert.equal(lintView(null), null);
+  const v = lintView({ findings: [{ path: "AGENTS.md", level: "warn", message: "big" }, { path: ".agents/skills/a/SKILL.md", level: "error", message: "no name" }] })!;
+  assert.deepEqual([v.errors, v.warnings], [1, 1]);
+  assert.equal(v.findings[0].level, "error");
+  assert.ok(lintReads("src/CLAUDE.md") && lintReads(".claude/skills/x/SKILL.md"));
+  assert.ok(!lintReads(".claude/skills/x/references/a.md") && !lintReads("src/SKILL.md"));
 });
 
 test("starter project skill: front matter named for the project, scripts and check", () => {

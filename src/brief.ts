@@ -35,6 +35,8 @@ export interface BriefInput {
   openThreads: number;
   /** The decision model's judgment of whether the diff does what its intent declared, if the project asks for one. */
   intentCheck?: { score: number; model: string } | null;
+  /** Repo skill lint findings on the guides and skills the change touches. Advisory: never adds to the score. */
+  skillLint?: { findings: { path: string; level: string }[]; errors: number; warnings: number } | null;
 }
 
 export interface BriefFile extends FileStat {
@@ -134,6 +136,11 @@ export function buildBrief(i: BriefInput): Brief {
     if (i.intentCheck.score < 0.5) { score += 3; reasons.push({ kind: "intent", text: `${i.intentCheck.model} doubts the diff does what its intent declared (${p}%)` }); }
     else if (i.intentCheck.score < 0.85) { score += 1; reasons.push({ kind: "intent", text: `${i.intentCheck.model} isn't sure the diff sticks to its declared intent (${p}%)` }); }
     else reasons.push({ kind: "ok", text: `${i.intentCheck.model} finds the diff matches its declared intent (${p}%)` });
+  }
+  if (i.skillLint && (i.skillLint.errors || i.skillLint.warnings)) {
+    const n = (k: number, w: string) => `${k} ${w}${k === 1 ? "" : "s"}`;
+    const counts = [i.skillLint.errors ? n(i.skillLint.errors, "error") : "", i.skillLint.warnings ? n(i.skillLint.warnings, "warning") : ""].filter(Boolean).join(", ");
+    reasons.push({ kind: "skills", text: `Repo skill lint: ${counts}`, files: [...new Set(i.skillLint.findings.map((f) => f.path))] });
   }
   if (i.sentBack >= 2) { score += 1; reasons.push({ kind: "churn", text: `Sent back ${i.sentBack} times` }); }
   if (i.openThreads) reasons.push({ kind: "threads", text: `${i.openThreads} open thread${i.openThreads === 1 ? "" : "s"} must be resolved before it merges` });

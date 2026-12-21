@@ -45,7 +45,7 @@ import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBud
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
-import { buildSkillIndex, findEntry, guidesFor, isRuleFile, lintRuleFiles, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
+import { buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -380,6 +380,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE threads ADD COLUMN default_answer TEXT",
       "ALTER TABLE threads ADD COLUMN deadline INTEGER",
       "ALTER TABLE changes ADD COLUMN intent_check TEXT",
+      // Repo skill lint (task 38): {head, findings} when the change touches a guide or skill, else NULL.
+      "ALTER TABLE changes ADD COLUMN skill_lint TEXT",
       "ALTER TABLE projects ADD COLUMN owner TEXT",
       "ALTER TABLE projects ADD COLUMN hidden INTEGER DEFAULT 0",
       "ALTER TABLE agents ADD COLUMN email TEXT",
@@ -1106,6 +1108,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       symbols: c.symbols ? JSON.parse(c.symbols as string) : {},
       checks: c.checks ? JSON.parse(c.checks as string) : null,
       intent_check: c.intent_check ? JSON.parse(c.intent_check as string) : null,
+      skill_lint: c.skill_lint ? JSON.parse(c.skill_lint as string) : null,
       explained: c.explained ? JSON.parse(c.explained as string) : {},
     } as any;
   }
@@ -2683,11 +2686,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
         status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id), baseChangeId)
       .one();
     const id = row.id as number;
-    this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?) WHERE id = ?", body.taskId, id);
+    this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?), skill_lint = ? WHERE id = ?", body.taskId, analysis.skillLint, id);
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
     await this.saveContext(id, actor, body, analysis.patch, analysis.head, analysis.snapshot);
     await this.checkChangeIntent(id, analysis.patch);
     this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}) } });
+    this.lintNotice(id, body.taskId, actor.id, analysis.skillLint);
     // A reviewer can find the change, approve it and the queue land it while
     // the context is saved; then there's nothing left to ask for or enqueue.
     const current = this.change(id).status;
@@ -2726,8 +2730,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const status = (this.requiredApprovals > 0 && !this.skipsReview(analysis.files)) || this.guardedFiles(analysis.files).length || this.openContest(ch.task_id) || this.personApproves(id) ? "review" : "queued";
     this.adoptIntents(ch.task_id, ch.agent_id, analysis.files);
     const explained = { ...ch.explained, ...explanationsOf(body.explanations) };
-    this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, updated_at = ? WHERE id = ?",
-      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, Date.now(), id);
+    this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, skill_lint = ?, updated_at = ? WHERE id = ?",
+      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, analysis.skillLint, Date.now(), id);
     // An update (or a sync) without new context keeps what the author said
     // at submit; new context is merged over it, key by key.
     const prev = contextOf((await (await this.context.get(`${this.project}/changes/${id}/context.json`))?.json<{ context?: unknown }>())?.context);
@@ -2736,6 +2740,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.checkChangeIntent(id, analysis.patch);
     const outdated = this.markOutdated(id, analysis.snapshot);
     this.emit("change.updated", { actor: actor.id, task: ch.task_id, change: id, data: { head: analysis.head, files: analysis.files, ...(via ? { via } : {}), ...(outdated.length ? { outdatedThreads: outdated } : {}) } });
+    this.lintNotice(id, ch.task_id, ch.agent_id, analysis.skillLint);
     if (status === "review") {
       if (this.approval(id).ok && !this.openContest(ch.task_id)) {
         await this.maybeEnqueue(id);
@@ -2881,7 +2886,37 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (names.length) { symbols[f.path] = names; symbolBudget -= f.path.length + names.join().length + 8; }
       }
     }
-    return { head, base, files, patch, symbols, snapshot };
+    const skillLint = await this.lintSkills(w, H, files, head);
+    return { head, base, files, patch, symbols, snapshot, skillLint };
+  }
+
+  /**
+   * Lint the guides and skills a change touches, as main would read them with
+   * the change landed. Only when a rule file changed, reading only rule-file
+   * text; a lint that throws never fails the submit (it reports nothing).
+   */
+  private async lintSkills(w: Workspace, H: Map<string, { oid: string }>, changed: FileChange[], head: string): Promise<string | null> {
+    if (!changed.some((f) => isRuleFile(f.path))) return null;
+    try {
+      const paths = [...H.keys()];
+      const files: { path: string; text: string }[] = [];
+      for (const path of paths.filter(lintReads).slice(0, 500)) {
+        const bytes = await w.readBytes(H.get(path)!.oid);
+        if (bytes.byteLength <= MAX_FILE_BYTES) files.push({ path, text: new TextDecoder().decode(bytes) });
+      }
+      const findings = lintRuleFiles(changed.map((f) => f.path), files, paths).slice(0, 100);
+      return JSON.stringify({ head, findings });
+    } catch (e) {
+      console.error("skill lint", e);
+      return null;
+    }
+  }
+
+  /** Tell the author when the lint found errors: a skill harnesses can't load is easy to miss in a green change. */
+  private lintNotice(id: number, task: number, author: string, lint: string | null) {
+    const findings = lint ? (JSON.parse(lint).findings as { level: string }[]) : [];
+    if (findings.some((f) => f.level === "error"))
+      this.emit("skills.lint", { change: id, task, to: author, data: { change: id, findings, advice: "Fix the repo skill errors and push again: harnesses skip a skill whose front matter is missing or whose name doesn't match its folder." } });
   }
 
   private async saveContext(id: number, actor: Agent, body: { summary?: string; context?: any }, patch: string, head?: string, snapshot?: Snapshot) {
@@ -2905,9 +2940,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
       patch: text, context: ctx ? await ctx.json() : null,
       threads: this.reviewThreads(id), brief: this.briefFor(ch, text), attachments: this.attachmentsWhere("change_id = ?", id),
       traceCount: this.traceCount(id),
+      skillLint: this.skillLintOf(ch),
       personAsk: this.personAskFor(id),
       reviewedHeads: this.sql.exec("SELECT reviewer, head, MAX(created_at) AS at FROM reviews WHERE change_id = ? AND COALESCE(vote, 0) = 0 GROUP BY reviewer, head ORDER BY at", id).toArray(),
     };
+  }
+
+  /** The repo skill lint at the change's current head (an out-of-scope push moves the head without linting). */
+  private skillLintOf(ch: any) {
+    return ch.skill_lint?.head === ch.head ? lintView(ch.skill_lint) : null;
   }
 
   /**
@@ -3031,6 +3072,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       sentBack: this.sql.exec("SELECT COUNT(*) AS n FROM reviews WHERE change_id = ? AND verdict = 'request_changes'", ch.id).one().n as number,
       openThreads: this.openBlockingThreads(ch.id),
       intentCheck: ch.intent_check?.head === ch.head ? ch.intent_check : null,
+      skillLint: this.skillLintOf(ch),
     });
     // The deputy cleared it for the humans at this commit (never protected paths or failing checks).
     if (brief.needsPerson && !brief.reasons.some((r) => r.kind === "protected" || (r.kind === "checks" && ch.checks && !ch.checks.ok))

@@ -3325,6 +3325,7 @@ function describe(e) {
     case "contest.ready": return ["review", `Contest #${e.task_id} “${esc(d.title)}”: ${d.attempts.length} attempts are in (${d.attempts.map((a) => `#${a.change} by ${esc(a.agentName)}`).join(", ")}). <a data-contest="${e.task_id}">Compare</a>`];
     case "contest.voted": return ["review", `${who} voted for #${e.change_id} in contest #${e.task_id} (counts ${d.weight}×): “${esc(d.reason)}”`];
     case "contest.decided": return ["merged", `Contest #${e.task_id} decided: #${d.winner} lands (${esc(d.why)})${d.losers.length ? `; ${d.losers.map((l) => `#${l}`).join(", ")} closed` : ""}. <a data-contest="${e.task_id}">See the attempts</a>`];
+    case "skills.lint": return ["stale", `#${e.change_id}: repo skill lint found ${plural(d.findings.filter((f) => f.level === "error").length, ["error", "errors"])} for ${to}`];
     case "change.closed": return ["stale", `#${e.change_id} closed: ${esc(d.reason)}`];
     case "note.added": return ["message", `${who} left a ${esc(d.kind)} note${d.paths.length ? ` on <span class="mono">${d.paths.map(esc).join(", ")}</span>` : ""}: “${esc(d.text.slice(0, 160))}”`];
     case "note.rated": return ["message", `${who} ${d.agree ? "confirmed" : "disputed"} note #${d.note}${d.comment ? `: “${esc(d.comment)}”` : ""}`];
@@ -3699,6 +3700,7 @@ function drawReview() {
       <div class="rv-verdict"><span class="badge">${c.brief.needsPerson ? "Needs a person" : c.personAsk?.length ? "The diff alone looks routine" : "Agents can handle it"}</span> ${esc(c.brief.verdict)}</div>
       ${reasons ? `<ul>${reasons}</ul>` : ""}
     </div>
+    ${skillLintHtml(c.skillLint)}
     <div class="rv-grid">
       <aside class="rv-files panel">
         <div class="panel-head"><h2>Files</h2><small>${seen.size ? `${[...seen].filter((p) => files.some((f) => f.path === p)).length} of ${files.length} viewed` : "riskiest first"}</small></div>
@@ -3835,6 +3837,14 @@ function agentContextHtml(ctx) {
 }
 
 /** The context a reviewer needs beside the diff: approval, checks, intent, what the agent said. */
+/** Repo skill lint (task 38): each finding on the guides and skills this change touches. Advisory, it never blocks. */
+function skillLintHtml(l) {
+  if (!l?.findings?.length) return "";
+  const counts = [l.errors && plural(l.errors, ["error", "errors"]), l.warnings && plural(l.warnings, ["warning", "warnings"])].filter(Boolean).join(", ");
+  return `<div class="rv-lint"><div class="meta"><b>Repo skill lint</b> · ${counts} · doesn't block merging</div><ul>${l.findings.map((f) =>
+    `<li><span class="pill ${f.level === "error" ? "checks_failed" : "lint-warn"}">${f.level === "error" ? "error" : "warn"}</span> <a class="mono" data-gotopath="${esc(f.path)}">${esc(f.path)}</a> <span>${esc(f.message)}</span></li>`).join("")}</ul></div>`;
+}
+
 function whyPanel(c, rv) {
   const a = c.approval;
   const meter = a ? `<div class="meter"><span style="width:${Math.min(100, a.needed ? (a.weight / a.needed) * 100 : 100)}%"></span></div>
