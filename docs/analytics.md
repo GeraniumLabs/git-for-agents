@@ -27,6 +27,8 @@ In GA4, mark `login`, `create_project`, `traces_on`, `begin_checkout` and `check
 | `copy_clone` | A clone or pull command is copied | `what` (`clone`, `pull`, `key`, `login`, `plain`) |
 | `traces_on` | Session traces are turned on for an agent | `agent` (`claude-code`, `codex`, `opencode`, `other`) |
 | `traces_ask_all` | "Ask every agent for its trace" is switched | `on` |
+| `chat_hook_add` | An owner adds a Slack or Discord webhook for what needs a person | `to` (`slack`, `discord`, `other`) |
+| `email_prefs` | A person changes how often, or about what, Mergery emails them | `what` (`digest`, `kinds`) |
 | `task_create` | A person files a task | `assignee` (`me`, `named`, `any`); `from` (`home` for the home page's Ask the agents box, absent for My work) |
 | `question_answer` | A person answers an agent's question | `how` (`option`, `written`, `go_ahead`) |
 | `thread_reply` | A person replies in a thread on the dashboard | `where` |

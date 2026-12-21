@@ -30,12 +30,13 @@ import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, s
 import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
+import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
-import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
+import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
@@ -385,6 +386,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE agents ADD COLUMN email TEXT",
       "ALTER TABLE agents ADD COLUMN email_seen TEXT",
       "ALTER TABLE agents ADD COLUMN emailed_at INTEGER",
+      // Which kinds of "Needs a person" item email someone (null: all), and whether once a day instead of as they come.
+      "ALTER TABLE agents ADD COLUMN email_kinds TEXT",
+      "ALTER TABLE agents ADD COLUMN email_digest INTEGER DEFAULT 0",
+      // A webhook asking for "attention": the Needs a person items it was already sent.
+      "ALTER TABLE runner_hooks ADD COLUMN attention_seen TEXT",
       "ALTER TABLE projects ADD COLUMN org TEXT",
       "ALTER TABLE agents ADD COLUMN via_org INTEGER DEFAULT 0",
       // Agent teams: which team a task or change belongs to, and when a team task last opened to the team.
@@ -1500,6 +1506,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "me" && b === "email") {
       if (m === "GET") return json(this.emailView(actor));
       if (m === "POST" && c === "test") return json(await this.testEmail(actor, url.origin));
+      if (m === "POST" && c === "prefs") return json(this.setEmailPrefs(actor, body));
       if (m === "POST") return json(this.setEmail(actor, body.email));
     }
     if (a === "agents" && b && c === "limits") {
@@ -7421,7 +7428,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** POST what newly needs a person to each stand-in's webhook. Each item goes once while it stays open. */
   private async notifyWatchers() {
     const hooks = this.sql.exec("SELECT * FROM standins WHERE webhook IS NOT NULL AND revoked_at IS NULL").toArray();
-    const emails = this.mailer ? this.sql.exec("SELECT id, name, identity, email, email_seen, emailed_at FROM agents WHERE role = 'human' AND email IS NOT NULL").toArray() : [];
+    const emails = this.mailer ? this.sql.exec("SELECT id, name, identity, email, email_seen, emailed_at, email_kinds, email_digest FROM agents WHERE role = 'human' AND email IS NOT NULL").toArray() : [];
     if (!hooks.length && !emails.length) return;
     const origin = this.meta("origin") ?? "";
     const all = this.attention(this.agentStates());
@@ -7555,7 +7562,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private hookView(r: Record<string, SqlStorageValue>) {
-    return { id: r.id, url: r.url, events: JSON.parse(r.events as string), github: isGitHubDispatch(r.url as string), signed: !!r.secret, authorization: !!r.auth,
+    return { id: r.id, url: r.url, events: JSON.parse(r.events as string), github: isGitHubDispatch(r.url as string), chat: isSlackHook(r.url as string) ? "slack" : isDiscordHook(r.url as string) ? "discord" : null, signed: !!r.secret, authorization: !!r.auth,
       lastDelivery: r.last_delivery ? JSON.parse(r.last_delivery as string) : null, createdBy: this.agentName(r.created_by as string), createdAt: r.created_at };
   }
 
@@ -7582,11 +7589,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = `hook_${randomId(6)}`;
     // What's already waiting counts as sent, and events start from now, so a new hook doesn't start with a flood.
     const seen = this.work(this.meta("origin") ?? "").items.map((i) => shortKey(i.key));
+    const attentionSeen = events.includes("attention") ? this.hookAttention(this.meta("origin") ?? "").map((i) => i.id) : [];
     const last = (this.sql.exec("SELECT MAX(seq) AS s FROM events").one().s as number) ?? 0;
-    this.sql.exec("INSERT INTO runner_hooks (id, url, events, secret, auth, seen, last_seq, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      id, url, JSON.stringify(events), hook.sealed, sealedAuth ? JSON.stringify({ ct: sealedAuth.ct, iv: sealedAuth.iv, sealed_by: sealedAuth.by }) : null, JSON.stringify(seen), last, actor.id, Date.now());
+    this.sql.exec("INSERT INTO runner_hooks (id, url, events, secret, auth, seen, attention_seen, last_seq, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      id, url, JSON.stringify(events), hook.sealed, sealedAuth ? JSON.stringify({ ct: sealedAuth.ct, iv: sealedAuth.iv, sealed_by: sealedAuth.by }) : null, JSON.stringify(seen), JSON.stringify(attentionSeen), last, actor.id, Date.now());
     this.hasHooks = null;
-    this.emit("hook.created", { actor: actor.id, data: { id, events, github: isGitHubDispatch(url) } });
+    this.emit("hook.created", { actor: actor.id, data: { id, events, github: isGitHubDispatch(url), chat: isSlackHook(url) ? "slack" : isDiscordHook(url) ? "discord" : null } });
     return { ...this.hookView(this.sql.exec("SELECT * FROM runner_hooks WHERE id = ?", id).one()), secret: hook.secret,
       howTo: `Shown once. Check deliveries with it: x-loom-signature is sha256=<hex HMAC-SHA256 of the body>. ${seen.length ? `${seen.length} item${seen.length === 1 ? " is" : "s are"} already waiting and won't be sent; GET /work lists them.` : ""}`.trim() };
   }
@@ -7602,6 +7610,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async testHook(id: string, origin: string) {
     const h = this.sql.exec("SELECT * FROM runner_hooks WHERE id = ? AND revoked_at IS NULL", id).toArray()[0];
     if (!h) throw new HttpError(404, `no webhook ${id}`);
+    if ((JSON.parse(h.events as string) as string[]).includes("attention"))
+      return this.deliverHook(h, "attention", { attention: [{ id: shortKey("test"), kind: "test", text: `Test from Mergery: this channel will hear when something on ${this.project} needs a person.`, since: Date.now(), url: `${origin}/?project=${this.project}` }] }, origin);
     return this.deliverHook(h, "work", { work: [{ key: "test", id: shortKey("test"), kind: "test", text: `Test from Mergery: runners for ${this.project} will hear here when there's work.`, since: Date.now(), url: `${origin}/?project=${this.project}` }] }, origin);
   }
 
@@ -7624,9 +7634,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!hooks.length) return;
     const origin = this.meta("origin") ?? "";
     let work: ReturnType<ProjectCoordinator["work"]> | null = null;
+    let attention: ReturnType<ProjectCoordinator["hookAttention"]> | null = null;
     let fresh = false;
     for (const h of hooks) {
       const events = JSON.parse(h.events as string) as string[];
+      if (events.includes("attention")) {
+        attention ??= this.hookAttention(origin);
+        const seen = new Set(JSON.parse((h.attention_seen as string) ?? "[]"));
+        const newer = attention.filter((i) => !seen.has(i.id));
+        this.sql.exec("UPDATE runner_hooks SET attention_seen = ? WHERE id = ?", JSON.stringify(attention.map((i) => i.id)), h.id);
+        if (newer.length) await this.deliverHook(h, "attention", { attention: newer }, origin);
+      }
       if (events.includes("work")) {
         work ??= this.work(origin);
         const items = work.items.map((i) => ({ ...i, id: shortKey(i.key) }));
@@ -7636,7 +7654,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.sql.exec("UPDATE runner_hooks SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
         if (newer.length) { fresh = true; await this.deliverHook(h, "work", { work: newer }, origin); }
       }
-      const types = events.filter((e) => e !== "work");
+      const types = events.filter((e) => e !== "work" && e !== "attention");
       if (types.length) {
         const all = types.includes("*");
         const rows = this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE seq > ? AND type NOT LIKE 'hook.%' ORDER BY seq LIMIT 200", h.last_seq ?? 0).toArray());
@@ -7650,7 +7668,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (work?.items.length || fresh) await this.armAlarm(Date.now() + PRESENT_MS + 60_000);
   }
 
-  private async deliverHook(h: Record<string, SqlStorageValue>, kind: "work" | "events", what: { work?: unknown[]; events?: unknown[] }, origin: string) {
+  /** What needs a person, project-wide, as a webhook asking for "attention" gets it: the text and link of each item. */
+  private hookAttention(origin: string) {
+    const viewer: Agent = { id: "admin", name: "admin", role: "human", owner: true };
+    return this.attention(this.agentStates()).map((i) => this.feedItem(i, viewer, origin)).map(({ id, kind, text, url, since }) => ({ id, kind, text, url, since }));
+  }
+
+  private async deliverHook(h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
     const secret = h.secret ? await unseal(this.env, this.project, JSON.parse(h.secret as string)) : null;
     const auth = h.auth ? await unseal(this.env, this.project, JSON.parse(h.auth as string)) : null;
     const body = JSON.stringify(hookBody(h.url as string, kind, { project: this.project, dashboard: `${origin}/?project=${this.project}`, mcp: `${origin}/mcp/${this.project}`, ...what }));
@@ -7670,7 +7694,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     } catch (e: any) {
       result = { at: Date.now(), status: null, error: String(e?.message ?? e).slice(0, 200) };
     }
-    this.sql.exec("UPDATE runner_hooks SET last_delivery = ? WHERE id = ?", JSON.stringify({ ...result, kind, items: (what.work ?? what.events ?? []).length }), h.id);
+    this.sql.exec("UPDATE runner_hooks SET last_delivery = ? WHERE id = ?", JSON.stringify({ ...result, kind, items: (what.work ?? what.events ?? what.attention ?? []).length }), h.id);
     return result;
   }
 
@@ -7685,8 +7709,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private emailView(actor: Agent) {
-    const r = this.sql.exec("SELECT email, emailed_at FROM agents WHERE id = ?", actor.id).toArray()[0];
-    return { email: (r?.email as string) ?? null, lastSent: (r?.emailed_at as number) ?? null, sending: !!this.mailer };
+    const r = this.sql.exec("SELECT email, emailed_at, email_kinds, email_digest FROM agents WHERE id = ?", actor.id).toArray()[0];
+    const kinds = r?.email_kinds ? JSON.parse(r.email_kinds as string) as string[] : null;
+    return {
+      email: (r?.email as string) ?? null, lastSent: (r?.emailed_at as number) ?? null, sending: !!this.mailer,
+      digest: !!r?.email_digest, kinds: EMAIL_KINDS.map(([key, label]) => ({ key, label, on: !kinds || kinds.includes(key) })),
+    };
+  }
+
+  /** A person's own choices: which kinds of item email them, and as they come or in a daily digest. */
+  private setEmailPrefs(actor: Agent, body: { kinds?: unknown; digest?: unknown }) {
+    if (actor.role !== "human" || actor.standin || actor.id === "admin") throw new HttpError(403, "only people get email, and they choose it for themselves");
+    if (body?.kinds !== undefined) {
+      let kinds: string[] | null;
+      try { kinds = parseEmailKinds(body.kinds); } catch (e: any) { throw new HttpError(400, e.message); }
+      this.sql.exec("UPDATE agents SET email_kinds = ? WHERE id = ?", kinds ? JSON.stringify(kinds) : null, actor.id);
+    }
+    if (body?.digest !== undefined) {
+      if (typeof body.digest !== "boolean") throw new HttpError(400, "digest is true (one email a day) or false (as things come)");
+      this.sql.exec("UPDATE agents SET email_digest = ? WHERE id = ?", body.digest ? 1 : 0, actor.id);
+    }
+    return this.emailView(actor);
   }
 
   /** Where to email a person: the address on their Mergery account, else the one they gave this project. */
@@ -7712,13 +7755,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** One email for what newly needs a person, at most every EMAIL_GAP; each item goes once while it stays open. */
   private async emailPerson(p: Record<string, SqlStorageValue>, all: any[], origin: string) {
     const actor: Agent = { id: p.id as string, name: p.name as string, role: "human" };
-    const items = this.attentionFor(actor.id, all).map((i) => this.feedItem(i, actor, origin));
+    // Only the kinds this person chose to be emailed about.
+    const kinds = p.email_kinds ? JSON.parse(p.email_kinds as string) as string[] : null;
+    const items = this.attentionFor(actor.id, all).filter((i) => wantsEmail(kinds, i.kind)).map((i) => this.feedItem(i, actor, origin));
     const seen = new Set(JSON.parse((p.email_seen as string) ?? "[]"));
     const fresh = items.filter((i) => !seen.has(i.id));
     // Closed items drop out of seen, so they'd go again if they come back.
     if (!fresh.length) { this.sql.exec("UPDATE agents SET email_seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), actor.id); return; }
-    if (p.emailed_at && Date.now() - (p.emailed_at as number) < EMAIL_GAP) return; // the next sweep sends them
-    const mail = needsYouEmail(this.project, actor.name, fresh, items.length, origin);
+    // A daily digest waits a day between emails; what came meanwhile and is still open goes in the next one.
+    const digest = !!p.email_digest;
+    if (p.emailed_at && Date.now() - (p.emailed_at as number) < (digest ? DIGEST_GAP : EMAIL_GAP)) return; // the next sweep sends them
+    const mail = needsYouEmail(this.project, actor.name, fresh, items.length, origin, digest);
     try {
       const to = await this.addressOf((p.identity as string) ?? null, p.email as string);
       await this.mailer!.send({ from: { email: this.env.LOOM_EMAIL_FROM!, name: "Mergery" }, to, ...mail });
