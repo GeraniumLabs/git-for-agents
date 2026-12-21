@@ -583,6 +583,7 @@ function renderHealth() {
   const inReview = (h.reviewTasks?.open ?? 0) + (h.reviewTasks?.assigned ?? 0) + (h.reviewTasks?.in_progress ?? 0);
   // Problems show as warnings beside the numbers, not as tiles of their own.
   const warnings = [
+    state.project.archived ? `<span class="warning bad" title="Archived projects are kept and readable, but nothing changes until an owner unarchives it in Settings">archived: read-only</span>` : "",
     state.project.frozen ? `<span class="warning bad" title="Nothing lands on main until someone unfreezes it">main is frozen</span>` : "",
     h.conflictRate > 0.2 ? `<span class="warning bad" title="Share of merge attempts in the last hour that hit a conflict. Look at Where the work is, under Work">${Math.round(h.conflictRate * 100)}% of merges conflicted this hour</span>` : "",
     state.project.checks ? "" : `<span class="warning" title="Set a check command and the merge queue runs it on main with each change before main moves, so a change that breaks the build goes back to its author instead of landing">No checks: main isn't tested before it moves${state.project.mainTests === 0 ? ", and has no tests" : ""}${state.project.suggestedCheck && isOwner() ? ` <button class="ghost mini" data-use-check title="${esc(state.project.suggestedCheck)}">Use <span class="mono">${esc(state.project.suggestedCheck)}</span></button>` : isOwner() ? " · set one in Settings" : ""}</span>`,
@@ -2509,7 +2510,7 @@ function wireMirror(mir) {
 }
 
 const SETTINGS_GROUPS = [
-  ["general", "General", ["visibility", "imported", "mirror", "residency", "delete"]],
+  ["general", "General", ["name", "visibility", "imported", "mirror", "residency", "transfer", "archive", "delete"]],
   ["people", "People", ["people", "organization"]],
   ["agents", "Agents", ["agents", "agent-limits", "questions"]],
   ["review", "Review", ["approvals", "review-agent", "evals"]],
@@ -2539,6 +2540,9 @@ async function showSettings(tab) {
   const host = openPage("settings");
   if (!host) return;
   host.innerHTML = `
+    <h2 data-sec="name">Name</h2>
+    <p class="meta">The name people see. The project's id, <span class="mono">${esc(project)}</span>, stays the same: links, git remotes and agents' settings use it, so they keep working.</p>
+    ${isOwner() ? `<div class="row"><input id="proj-name" class="grow" maxlength="80" placeholder="${esc(project)}" value="${esc(state?.project?.displayName ?? "")}"><button class="ghost" id="proj-name-save">Save</button></div>` : `<p>${esc(state?.project?.displayName || project)}</p>`}
     <h2 data-sec="visibility">Visibility</h2>
     <p class="meta">${vis === "private" ? "<b>Private.</b> Only members, owners and the project's agents can see it; to everyone else it doesn't exist." : "<b>Public.</b> Anyone can see the work. Only members can act on it."}</p>
     ${isOwner() ? `<div class="row"><button class="ghost" id="vis-toggle">Make it ${vis === "private" ? "public" : "private"}</button></div>` : ""}
@@ -2648,10 +2652,36 @@ async function showSettings(tab) {
       ${k.saved && !k.saved.readable ? `<div class="warn">The secret that sealed this key is gone, so it can't be read. Save it again.</div>` : ""}
       <div class="row"><input type="password" autocomplete="off" data-key-input="${k.kind}" placeholder="${esc(k.hint)}"><button data-key-save="${k.kind}" ${s.canSave ? "" : "disabled"}>${k.saved ? "Replace" : "Save"}</button>${k.saved ? `<button class="ghost" data-key-remove="${k.kind}">Remove</button>` : ""}</div>
     </div>`).join("")}
+    ${isOwner() && !org ? `<h2 data-sec="transfer">Hand it to someone else</h2>
+    <p class="meta">Pick one of the project's people. They become an owner, and the project counts against their plan instead of yours. You stay an owner until you remove yourself under People. To share it with a team, move it into an organization instead.</p>
+    ${people.some((x) => x.id !== me.id) ? `<div class="row"><select id="xfer-to">${people.filter((x) => x.id !== me.id).map((x) => `<option value="${esc(x.login)}">${esc(x.login)}</option>`).join("")}</select><button class="ghost" id="xfer-go">Hand it over…</button></div>` : `<p class="meta">Add them under People first.</p>`}` : ""}
+    ${isOwner() ? `<h2 data-sec="archive">${state?.project?.archived ? "Unarchive project" : "Archive project"}</h2>
+    <p class="meta">${state?.project?.archived ? `Archived ${state.project.archived.byName ? `by ${esc(state.project.archived.byName)} ` : ""}on ${when(state.project.archived.at)}. Everything is kept and readable, nothing can change, and it doesn't count against the plan. Unarchive it to work on it again.` : "Keeps everything and makes it read-only: agents and people can still read it, but nothing can change and the merge queue stops. It doesn't count against the plan, and you can unarchive it any time. The safe choice before deleting."}</p>
+    <div class="row"><button class="ghost" id="proj-archive">${state?.project?.archived ? "Unarchive" : "Archive…"}</button></div>` : ""}
     ${isOwner() ? `<h2 data-sec="delete">Delete project</h2>
     <p class="meta">Removes the repository with all its history, every workspace, and the project's tasks, reviews, attachments, people and keys. Agents' keys stop working. This can't be undone.</p>
     <div class="row"><button class="bad" id="proj-delete">Delete this project…</button></div>` : ""}`;
   for (const id of ["#settings-connect", "#settings-connect2"]) if ($(id)) $(id).onclick = (e) => { e.preventDefault(); showSkill(); };
+  if ($("#proj-name-save")) $("#proj-name-save").onclick = async () => {
+    try { const r = await act("POST", "/settings", { displayName: $("#proj-name").value.trim() || null }); state.project.displayName = r.displayName; } catch { return; }
+    toast("Name saved");
+    setTitle("Settings");
+  };
+  if ($("#xfer-go")) $("#xfer-go").onclick = async () => {
+    const to = $("#xfer-to").value;
+    if (!(await ask({ title: `Hand ${project} to ${to}?`, body: `${to} becomes an owner and the project counts against their plan. You stay an owner until you remove yourself.`, ok: "Hand it over", danger: true }))) return;
+    try { await site("POST", `/projects/${project}/transfer`, { login: to }); } catch { return; }
+    toast(`${project} is ${to}'s now`);
+    showSettings();
+  };
+  if ($("#proj-archive")) $("#proj-archive").onclick = async () => {
+    const on = !state?.project?.archived;
+    if (on && !(await ask({ title: `Archive ${project}?`, body: "It becomes read-only: nothing changes and the merge queue stops until an owner unarchives it. Nothing is deleted.", ok: "Archive" }))) return;
+    try { await site("POST", `/projects/${project}/archive`, { archived: on }); } catch { return; }
+    toast(on ? `${project} is archived` : `${project} is back`);
+    if (state?.project) state.project.archived = on ? { at: Date.now(), byName: user?.login ?? null } : null;
+    showSettings();
+  };
   if ($("#proj-delete")) $("#proj-delete").onclick = async () => {
     const typed = await ask({ title: `Delete ${project}?`, body: "Everything in it goes, for good. Type the project's name to confirm.", ok: "Delete forever", danger: true, input: { label: "Project name", placeholder: project, required: true } });
     if (typed === null) return;
@@ -2902,7 +2932,7 @@ async function showSettings(tab) {
   const p = state?.project ?? {};
   const ra = p.reviewAgent ?? { enabled: true };
   const status = {
-    general: `${vis === "private" ? "Private" : "Public"}${mir?.mirror ? " · mirrored" : ""}`,
+    general: `${p.archived ? "Archived · " : ""}${vis === "private" ? "Private" : "Public"}${mir?.mirror ? " · mirrored" : ""}`,
     people: `${people.length} ${people.length === 1 ? "person" : "people"}${org ? ` · ${org}` : ""}`,
     agents: p.agentLimits ? "Limits set" : "No limits",
     review: `${p.approvalMode === "count" ? "Counted" : "Weighted"} · reviewer ${ra.enabled ? "on" : "off"}`,
@@ -3263,6 +3293,10 @@ function describe(e) {
     case "paths.protected": return ["directive", `${who} protected <span class="mono">${d.paths.map(esc).join(", ") || "nothing"}</span>: changes there need a human approval`];
     case "approval.needs_human": return ["question", d.paths?.length ? `#${e.change_id} touches protected <span class="mono">${d.paths.map(esc).join(", ")}</span> and needs a human approval` : `#${e.change_id} needs a person's approval: ${esc(d.reason ?? "")}`];
     case "project.visibility": return ["directive", `${who} made the project ${esc(d.visibility)}`];
+    case "project.renamed": return ["directive", d.to ? `${who} renamed the project “${esc(d.to)}”${d.from ? ` (was “${esc(d.from)}”)` : ""}` : `${who} cleared the project's display name`];
+    case "project.archived": return ["directive", `${who} archived the project: it's read-only until an owner unarchives it`];
+    case "project.unarchived": return ["directive", `${who} unarchived the project`];
+    case "project.transferred": return ["directive", `${who} handed the project to ${to}`];
     case "member.added": return ["directive", `${who} added ${esc(d.login)} to the project${d.owner ? " as an owner" : ""}`];
     case "member.removed": return ["directive", `${who} removed ${esc(d.login)} from the project`];
     case "standin.acted": return ["directive", `${who}, through ${esc(d.name)}: <span class="mono">${esc(d.action)}</span>`];
@@ -3459,7 +3493,7 @@ async function showReport(days, summarize = false) {
 /** The tab title: the view, then the project, then Mergery ("#3 Add a limiter · ratekeeper · Mergery"), so tabs,
  * history and bookmarks say what they are. Account and org pages aren't in a project: `own` leaves it out. */
 function setTitle(view = "", own = false) {
-  document.title = [view, own ? "" : project, "Mergery"].filter(Boolean).join(" · ");
+  document.title = [view, own ? "" : state?.project?.displayName || project, "Mergery"].filter(Boolean).join(" · ");
 }
 
 function route() {

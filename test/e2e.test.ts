@@ -2985,3 +2985,49 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.equal(r2.approval.outsideNeeded, false);
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
 });
+
+test("an owner renames, archives and hands over a project: the id stays, archived is read-only and reversible, only owners can", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-life");
+  const tag = Date.now().toString(36).slice(-5);
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "rename, archive, transfer", requiredApprovals: 1 });
+  const ann = `ann${tag}`, mia = `mia${tag}`;
+  await admin.req("POST", "/members", { login: ann, owner: true });
+  await admin.req("POST", "/members", { login: mia });
+  await admin.req("POST", "/members", { login: "jonathanherr" });
+  const cookieOf = async (login: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const as = (cookie: string) => (method: string, path: string, body?: unknown) => fetch(`${url}/api/projects/${name}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const owner = as(await cookieOf(ann)), member = as(await cookieOf(mia));
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+
+  // Rename: a display name only; the id in links and git stays.
+  assert.equal((await member("POST", "/settings", { displayName: "Todo service" })).status, 403);
+  assert.equal((await owner("POST", "/settings", { displayName: "x".repeat(81) })).status, 400);
+  assert.equal((await owner("POST", "/settings", { displayName: "  Todo   service " })).body.displayName, "Todo service");
+  const st = (await owner("GET", "/state")).body;
+  assert.equal(st.project.name, name);
+  assert.equal(st.project.displayName, "Todo service");
+
+  // Archive: owners only; read-only for everyone until unarchived.
+  assert.equal((await member("POST", "/archive", {})).status, 403, "a member can't archive");
+  assert.equal((await owner("POST", "/archive", {})).status, 200);
+  assert.ok((await owner("GET", "/state")).body.project.archived, "the project says it's archived");
+  await assert.rejects(ada.createTask("After the archive", ""), /archived/);
+  assert.equal((await owner("POST", "/settings", { requiredApprovals: 2 })).status, 403, "settings are read-only too");
+  assert.ok(Array.isArray(await ada.req("GET", "/tasks")), "reading still works");
+  assert.equal((await owner("POST", "/archive", { archived: false })).status, 200);
+  assert.ok((await ada.createTask("After unarchiving", "")).id, "work goes on once it's back");
+
+  // Transfer: to one of the project's people who may own projects here, by an owner only.
+  assert.equal((await member("POST", "/transfer", { login: "jonathanherr" })).status, 403);
+  assert.equal((await owner("POST", "/transfer", { login: `nobody${tag}` })).status, 404, "not in the project");
+  const refused = await owner("POST", "/transfer", { login: mia });
+  assert.equal(refused.status, 409, "someone this server doesn't let own projects can't be handed one");
+  const done = await owner("POST", "/transfer", { login: "jonathanherr" });
+  assert.equal(done.status, 200);
+  assert.equal(done.body.owner, "jonathanherr");
+  assert.ok(done.body.members.find((p: any) => p.login === "jonathanherr").owner, "the new owner owns it");
+  assert.ok(done.body.members.find((p: any) => p.login === ann).owner, "the one who handed it over stays an owner");
+  assert.equal((await owner("POST", "/transfer", { login: "jonathanherr" })).status, 409, "already theirs");
+});
