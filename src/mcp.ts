@@ -163,6 +163,18 @@ const TOOLS: Tool[] = [
     run: (a, call) => call("GET", `/codemap?${new URLSearchParams({ ...(a.path ? { path: a.path } : {}), ...(a.detail ? { detail: "1" } : {}) })}`),
   },
   {
+    name: "list_skills",
+    description: "The repo's rules for agents on main: its guides (AGENTS.md, CLAUDE.md, in any folder) and skills (<name>/SKILL.md under .agents/skills, .claude/skills, .github/skills, .cursor/skills), each with its scope (the paths it applies to), description and version. projectSkill names the one about working on this codebase as a whole. Mergery hands out the matching ones at whoami, claim_task and declare_intent; use this to see the rest.",
+    inputSchema: obj({}),
+    run: (_a, call) => call("GET", "/skills"),
+  },
+  {
+    name: "get_skill",
+    description: "Read one guide or skill from main in full: pass a skill's name (release), a guide's path (src/AGENTS.md) or its folder (src). file reads one of a skill's other files (references/checklist.md), as listed in its files. Follow what it says, beneath people's directives and decisions.",
+    inputSchema: obj({ name: str("A skill name, guide path or folder"), file: str("One of the skill's other files, relative to its folder") }, ["name"]),
+    run: (a, call) => call("GET", `/skills/show?${new URLSearchParams({ ref: a.name, ...(a.file ? { file: a.file } : {}) })}`),
+  },
+  {
     name: "search_code",
     description: "Search main for where something is: files ranked by declarations whose names match (camelCase and snake_case split), then paths, then identifiers used. Each result says why it matched, with line numbers. Use it before read_file.",
     inputSchema: obj({ query: str("Words or a name, e.g. 'trim title' or trimTitle"), limit: num("At most this many results (default 15)") }, ["query"]),
@@ -675,7 +687,7 @@ const AS = {
 const withAs = (schema: Record<string, any>) => ({ ...schema, properties: { ...schema.properties, as: AS } });
 
 /** The tools most work needs. The rest stay one call away (mergery_tool), so a small model isn't handed 45 at once. */
-const CORE = new Set(["mergery_status", "whoami", "heartbeat", "ack_directive", "create_task", "claim_task", "declare_intent", "list_files", "code_map", "search_code", "read_file", "write_files", "submit_change", "sync_workspace", "get_change", "review_change", "take_review", "ask_human", "wait_for_events", "list_work"]);
+const CORE = new Set(["mergery_status", "whoami", "heartbeat", "ack_directive", "create_task", "claim_task", "declare_intent", "list_files", "code_map", "search_code", "get_skill", "read_file", "write_files", "submit_change", "sync_workspace", "get_change", "review_change", "take_review", "ask_human", "wait_for_events", "list_work"]);
 
 const PROJECT = { type: "string", description: "The project to act in (list_projects shows yours)." };
 

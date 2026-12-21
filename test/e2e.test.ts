@@ -2985,3 +2985,35 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.equal(r2.approval.outsideNeeded, false);
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
 });
+
+test("repo skills: a fresh agent gets the guide at whoami and the release skill at claim without asking; skill.served is logged", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-skills");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "skills", requiredApprovals: 1, files: {
+    "AGENTS.md": "# Acme\n\nRun `npm test` before you submit.\n",
+    "src/AGENTS.md": "# src\n\nNo default exports.\n",
+    "src/a.js": "a\n",
+    ".agents/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release - bump the version, write the changelog, tag it.\n---\n\nBump package.json first.\n",
+    ".agents/skills/release/references/checklist.md": "1. tag\n",
+  } });
+  const index = await admin.req("GET", "/skills");
+  assert.deepEqual(index.entries.map((e: any) => e.path), ["AGENTS.md", "src/AGENTS.md", ".agents/skills/release/SKILL.md"]);
+  assert.equal(index.projectSkill, "AGENTS.md");
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const me = await ada.me();
+  assert.match(me.skills.guide.text, /Run `npm test`/);
+  assert.ok(me.skills.index.some((l: string) => l.startsWith("release: Cut a release")));
+  assert.equal((await ada.me()).skills.guide.text, undefined, "the same version isn't sent twice");
+  const t = await ada.createTask("Cut the 2.1 release", "");
+  const claimed = await ada.claim(t.id);
+  const rel = claimed.skills.entries.find((e: any) => e.name === "release");
+  assert.match(rel.text, /Bump package\.json first/);
+  assert.deepEqual(rel.files, ["references/checklist.md"]);
+  const intent = await ada.intent(t.id, ["src/a.js"], "edit");
+  assert.ok(intent.skills.entries.some((e: any) => e.path === "src/AGENTS.md" && /No default exports/.test(e.text)));
+  const got = await ada.req("GET", "/skills/show?ref=release&file=references/checklist.md");
+  assert.equal(got.text, "1. tag\n");
+  const served = (await admin.events(0, 0)).events.filter((e: any) => e.type === "skill.served");
+  assert.ok(served.some((e: any) => e.data.skill === "release" && e.data.via === "claim_task" && e.task_id === t.id), JSON.stringify(served.map((e: any) => e.data)));
+});
