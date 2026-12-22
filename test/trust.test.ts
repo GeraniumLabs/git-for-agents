@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MERGE_PATHS_MAX, TrustLink, sourcesFor, titleFor, type TrustStore } from "../src/trust.ts";
+import { MERGE_PATHS_MAX, TrustLink, currentFirst, markFor, sourcesFor, titleFor, type TrustStore } from "../src/trust.ts";
 
 // A stand-in for Trust's HTTP API: just enough to check what the add-on sends.
 function fakeTrust() {
@@ -169,4 +169,63 @@ test("a merge reports at most MERGE_PATHS_MAX files", async () => {
   const link = new TrustLink({ url: "http://trust.test", canCreate: true, project: "demo", store, fetch: t.f });
   await link.merged("agent-a", "abc", "#9 Big", Array.from({ length: MERGE_PATHS_MAX + 5 }, (_, i) => `f${i}.ts`));
   assert.equal(t.calls.filter((c) => c.path.endsWith("/source-changed")).length, MERGE_PATHS_MAX);
+});
+
+// ── reading statuses back (task #58) ─────────────────────────────────────
+
+test("statuses reads the project scope's graph with the admin token, a page at a time", async () => {
+  const calls: { path: string; search: string; auth: string; method: string }[] = [];
+  const f = (async (url: string, init: any) => {
+    const u = new URL(url);
+    calls.push({ path: u.pathname, search: u.search, auth: (init.headers.authorization ?? "").replace("Bearer ", ""), method: init.method });
+    const after = u.searchParams.get("after");
+    const page = !after
+      ? { entries: [{ id: "e1", status: "active" }, { id: "e2", status: "stale", updated_at: 5 }], next: "c1" }
+      : { entries: [{ id: "e3", status: "contested", conflict: { id: "c-1", with: "e1", reason: "says the opposite" } }, { id: "e4", status: "superseded", superseded_by: "e3" }], next: null };
+    return new Response(JSON.stringify({ sessions: [], graphs: { project: page } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const store = memoryStore();
+  await store.saveSpace("sp1", "adm");
+  const link = new TrustLink({ url: "http://trust.test", project: "demo", store, fetch: f });
+  const m = await link.statuses();
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((c) => c.method === "GET" && c.path === "/api/spaces/sp1/graph" && c.auth === "adm"));
+  assert.match(calls[0].search, /scope=project/);
+  assert.match(calls[1].search, /after=c1/);
+  assert.equal(m.get("e1")!.status, "active");
+  assert.equal(m.get("e2")!.status, "stale");
+  assert.deepEqual([m.get("e3")!.conflictWith, m.get("e3")!.conflictReason], ["e1", "says the opposite"]);
+  assert.equal(m.get("e4")!.supersededBy, "e3");
+});
+
+test("statuses stops after the page limit and throws on a refusal, so recall can fail open", async () => {
+  let n = 0;
+  const f = (async () => { n++; return new Response(JSON.stringify({ graphs: { project: { entries: [{ id: `e${n}`, status: "active" }], next: `c${n}` } } }), { status: 200 }); }) as unknown as typeof fetch;
+  const store = memoryStore();
+  await store.saveSpace("sp1", "adm");
+  const m = await new TrustLink({ url: "http://trust.test", project: "demo", store, fetch: f }).statuses(3);
+  assert.equal(n, 3);
+  assert.equal(m.size, 3);
+  const refused = (async () => new Response('{"error":"admin only"}', { status: 403 })) as unknown as typeof fetch;
+  await assert.rejects(new TrustLink({ url: "http://trust.test", project: "demo", store, fetch: refused }).statuses(), /HTTP 403: admin only/);
+});
+
+test("markFor says how a recalled note stands, naming the Mergery record it points at", () => {
+  const localOf = (e: string) => ({ e1: "decision:4", e2: "note:12" } as Record<string, string>)[e] ?? null;
+  const row = (status: string | null, extra: Record<string, string | null> = {}) => ({ entry: "e9", status, note: null, ...extra });
+  assert.equal(markFor("note:3", row("active"), "note:3", localOf), null);
+  assert.equal(markFor("note:3", row(null), null, localOf), null);
+  assert.deepEqual(markFor("note:3", { ...row("stale"), note: "#29" }, "note:3", localOf), { status: "stale", text: "stale since #29" });
+  assert.equal(markFor("note:3", row("stale"), "note:3", localOf)!.text, "stale: a file it cites has changed");
+  assert.deepEqual(markFor("note:20", row("active"), "note:12", localOf), { status: "duplicate", text: "duplicate of note 12", of: "note:12" });
+  assert.deepEqual(markFor("note:3", row("contested", { conflict_with: "e1" }), "note:3", localOf), { status: "contradicts", text: "contradicts decision 4", of: "decision:4" });
+  assert.equal(markFor("note:3", row("contested", { conflict_with: "e77" }), "note:3", localOf)!.status, "contested");
+  assert.deepEqual(markFor("note:3", row("superseded", { superseded_by: "e2" }), "note:3", localOf), { status: "superseded", text: "superseded by note 12", of: "note:12" });
+  assert.equal(markFor("note:3", row("quarantined"), "note:3", localOf)!.status, "quarantined");
+  assert.equal(markFor("note:3", row("retracted"), "note:3", localOf)!.status, "retracted");
+});
+
+test("currentFirst puts marked notes last and keeps each group's order", () => {
+  const rows = [{ id: 1, trust: { status: "stale" as const, text: "stale" } }, { id: 2 }, { id: 3, trust: null }, { id: 4, trust: { status: "duplicate" as const, text: "d" } }];
+  assert.deepEqual(currentFirst(rows).map((r) => r.id), [2, 3, 1, 4]);
 });

@@ -133,7 +133,7 @@ The video runs about 9 minutes in eight beats, which leaves a minute of slack un
 2. New task, For: a teammate. It lands in their Needs a person and goes to their own agent.
 3. Steer: pick one agent from the dropdown of agents working now and send it a directive. Then send one to all ("Don't add new dependencies"). Stuck lists who hasn't acknowledged yet, and the busy agent picks it up on its next call.
 4. Protect `package.json`, then Freeze main, confirmed in Loom's own dialog.
-5. Delegate…: the deputy panel. Show the guidance, the summary of what it will and won't do, and the project snapshot it judges with. Back on code-review, the deputy clears the change the brief flagged for a person.
+5. Deputy…: the deputy panel. Show the guidance, the summary of what it will and won't do, and the project snapshot it judges with. Back on code-review, the deputy clears the change the brief flagged for a person.
 6. Settings, Your agent: a stand-in key with scopes, for your own agent to watch what needs you.
 
 **Say:**

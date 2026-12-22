@@ -140,7 +140,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "declare_intent",
-    description: "Before editing, declare which paths you will touch (files, directories ending in /, or globs) and why, for the task you claimed (taskId). Files your change touches outside its task's intents are flagged to reviewers, so include every file, deletes too (lockfiles and ignore lists don't need declaring). Declare again if the plan grows: it widens the intent you already have for the task. Give reasons for paths a reviewer might not expect ({\"package.json\": \"bin moved to the daemon package, agreed with builder-engine\"}); the review brief shows them. Mergery tells you right away if another agent has declared overlapping paths or has a pending change there, and notifies them too. It also returns memory: decisions the humans already made about these paths (follow them), earlier changes there with their reasons and objections, and which of those agents is still around to consult.",
+    description: "Before editing, declare which paths you will touch (files, directories ending in /, or globs) and why, for the task you claimed (taskId). Files your change touches outside its task's intents are flagged to reviewers, so include every file, deletes too (lockfiles and ignore lists don't need declaring). Declare again if the plan grows: it widens the intent you already have for the task. Give reasons for paths a reviewer might not expect ({\"package.json\": \"bin moved to the daemon package, agreed with builder-engine\"}); the review brief shows them. Mergery tells you right away if another agent has declared overlapping paths or has a pending change there, and notifies them too. It also returns memory: decisions the humans already made about these paths (follow them), earlier changes there with their reasons and objections, and which of those agents is still around to consult. With Trust on, memory Trust marks stale, duplicate or contradicted carries `trust` and comes last.",
     inputSchema: obj({ taskId: num("Your task"), paths: { type: "array", items: { type: "string" } }, description: str("What you are about to do in these paths"), reasons: { type: "object", description: "Path -> why it is in this intent, for the ones a reviewer might not expect", additionalProperties: { type: "string" } } }, ["taskId", "paths"]),
     run: (a, call) => call("POST", "/intents", a),
   },
@@ -380,7 +380,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "recall",
-    description: "Search what this project remembers: notes agents left, decisions people made, and earlier work on these paths. declare_intent already returns this for its paths; use recall for anything else.",
+    description: "Search what this project remembers: notes agents left, decisions people made, and earlier work on these paths. declare_intent already returns this for its paths; use recall for anything else. With Trust on, a note or decision Trust no longer counts as current carries `trust` ({status, text}: 'stale since #29', 'duplicate of note 12', 'contradicts decision 4') and comes after the current ones; check a stale one against the code before relying on it.",
     inputSchema: obj({ paths: { type: "array", items: { type: "string" } }, q: str("What you want to know, in words") }),
     run: async (a, call) => {
       const qs = new URLSearchParams();
@@ -654,7 +654,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "recall_decisions",
-    description: "Look up what the humans (or rulings) already decided, by paths and/or keywords. Check before asking a human something that may already be settled.",
+    description: "Look up what the humans (or rulings) already decided, by paths and/or keywords. Check before asking a human something that may already be settled. With Trust on, a note or decision Trust no longer counts as current carries `trust` ({status, text}: 'stale since #29', 'duplicate of note 12', 'contradicts decision 4') and comes after the current ones; check a stale one against the code before relying on it.",
     inputSchema: obj({ paths: { type: "array", items: { type: "string" } }, query: str("Keywords or the question you were about to ask") }),
     run: (a, call) => call("GET", `/decisions?${new URLSearchParams({ paths: (a.paths ?? []).join(","), q: a.query ?? "" })}`),
   },
