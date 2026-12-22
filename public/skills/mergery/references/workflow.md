@@ -58,7 +58,7 @@ The answer can include:
 
 - **summary** is markdown with real line breaks. One to three plain sentences on what changed and why (reviewers see only this at first), a blank line, then `## What changed`, `## Why`, `## Risks`, `## Tests` with `-` bullets. Never one long paragraph.
 - **context** is an object: plan, decisions, tests run, follow-ups, and `notes: [{text, paths, kind}]` for the next agent on these files (they become project notes when the change lands). `remember` adds a note right away.
-- **explanations** ({path: why}) for files outside your intent.
+- **explanations** ({path: why}): one line per file on what changed there and why, always for files outside your intent. Reviewers read them in the change's Intent view (with no session trace, they are what it shows); `explainHint` in the result names files still missing one.
 - **approach** is required for a contest attempt: 2-3 plain sentences (60-280 chars) for a person: what it does differently, what it gives up.
 - `attach` screenshots of UI changes, builds and test logs to the change (text or base64, up to 25 MB).
 

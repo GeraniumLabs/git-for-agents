@@ -1768,12 +1768,42 @@ test("a change's intent: the person's asks and decisions, the agent's acts and r
   const it = await admin.req("GET", `/changes/${ch.id}/intent`);
   assert.deepEqual(it.paths, ["src/db.js"]);
   assert.deepEqual(it.person.map((p: any) => [p.kind, p.text]), [["ask", "Trim titles before saving"], ["review", "approved: Trimming at the source is right"]]);
-  assert.deepEqual(it.agent.map((a: any) => a.kind), ["edit", "command"], "the push in the turn that edited db.js; not the later one");
+  assert.equal(it.traced, true);
+  assert.deepEqual(it.agent.filter((a: any) => !a.stated).map((a: any) => a.kind), ["edit", "command"], "the push in the turn that edited db.js; not the later one");
+  assert.deepEqual(it.agent.filter((a: any) => a.stated).map((a: any) => [a.kind, a.what]), [["loom", `Submitted change #${ch.id}`]], "the agent's own account comes along");
   assert.match(it.agent[0].why, /keeps every caller covered/);
   assert.equal(it.agent[0].trace, tr.id);
   assert.deepEqual(it.evidence.map((e: any) => [e.trace, e.sha256]), [[tr.id, tr.sha256]]);
   assert.deepEqual(it.unexplained, []);
   assert.equal((await admin.change(ch.id)).status !== undefined, true, "the public change view still works");
+});
+
+test("a change with no trace still has an Intent: the agent's plan, its reasons per file and its summary", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-stated");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "stated intent", files: SEED, requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.req("POST", "/intents", { taskId: t.id, paths: ["src/db.js", "src/server.js"], description: "Trim titles where they're saved" });
+  const files = { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n", "src/server.js": (await ada.read("src/server.js", ws)) + "\n// note\n" };
+  await ada.write(ws, files, "trim");
+  const ch = await ada.req("POST", "/changes", { taskId: t.id, title: t.title, summary: "Titles are trimmed before saving.\n\n## What changed\n- db.js", explanations: { "src/db.js": "Trim before insert so every caller is covered" } });
+  assert.match(ch.explainHint, /1 of 2 files have no reason.*src\/server\.js/, "submit names the files a reviewer gets no reason for");
+  const it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(it.traced, false);
+  assert.deepEqual(it.agent.map((a: any) => [a.kind, a.what, a.stated]), [
+    ["loom", "Planned to change src/db.js, src/server.js", true],
+    ["edit", "src/db.js", true],
+    ["loom", `Submitted change #${ch.id}`, true],
+  ]);
+  assert.equal(it.agent[1].why, "Trim before insert so every caller is covered");
+  assert.deepEqual(it.unexplained, ["src/server.js"]);
+  const upd = await ada.req("POST", `/changes/${ch.id}/update`, { explanations: { "src/server.js": "A note for the next reader" } });
+  assert.equal(upd.explainHint, undefined, "every file has a reason now");
+  assert.deepEqual((await admin.req("GET", `/changes/${ch.id}/intent`)).unexplained, []);
 });
 
 test("session traces are opt-in: a person's trace key installs the hook, uploads as their agent, and can do nothing else", { skip: !url, timeout: 120_000 }, async () => {
