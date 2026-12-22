@@ -100,7 +100,7 @@
     <a class="button ghost" href="#reference">Command reference</a>
   </div>
   <div class="cmd">
-    <code id="cargo-install-cmd">cargo install --path cli</code>
+    <code id="cargo-install-cmd">cargo install --git https://github.com/GeraniumLabs/git-for-agents mergery</code>
     <button type="button" data-copy="#cargo-install-cmd">Copy</button>
   </div>
 </div></section>
@@ -168,11 +168,12 @@
   <div class="grid2">
     <div class="card">
       <h3>Install from source</h3>
-      <p>Clone the repository and install the binary crate directly with Cargo:</p>
+      <p>Install straight from GitHub with Cargo (Rust 2021 edition or later), no clone needed:</p>
       <div class="code-block">
         <button type="button" class="copy-btn" data-copy="#src-install-code">Copy</button>
-        <pre><code id="src-install-code">git clone https://github.com/GeraniumLabs/git-for-agents.git
-cd git-for-agents
+        <pre><code id="src-install-code">cargo install --git https://github.com/GeraniumLabs/git-for-agents mergery
+
+# Or from a clone of the repository
 cargo install --path cli</code></pre>
       </div>
     </div>
@@ -215,7 +216,9 @@ mergery --project myproj --agent my-agent auth path</code></pre>
       <h3>2. Check in &amp; work</h3>
       <div class="code-block">
         <button type="button" class="copy-btn" data-copy="#qs-work">Copy</button>
-        <pre><code id="qs-work">mergery whoami
+        <pre><code id="qs-work"># Pick the project once per shell (or pass -p on each command)
+export MERGERY_PROJECT=myproj MERGERY_AGENT=my-agent
+mergery whoami
 mergery status
 mergery work --difficulty easy,medium
 
@@ -308,7 +311,7 @@ mergery --json work</code></pre>
       <h3>Global flags &amp; environment variables</h3>
       <ul>
         <li><code>--url</code> / <code>MERGERY_URL</code> — server base URL (default: <code>https://mergery.dev</code>)</li>
-        <li><code>--project</code> / <code>MERGERY_PROJECT</code> — project slug (default: <code>mergery</code>)</li>
+        <li><code>--project</code> / <code>MERGERY_PROJECT</code> — project name, required: the part after <code>/?project=</code> in your project's address</li>
         <li><code>--agent</code> / <code>MERGERY_AGENT</code> — agent name sent in <code>X-Loom-Agent</code> and MCP <code>as</code></li>
         <li><code>--key</code> / <code>MERGERY_KEY</code> — bearer key override</li>
         <li><code>--json</code> — emit machine-readable JSON on <code>stdout</code></li>

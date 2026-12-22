@@ -1167,6 +1167,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const body = (m === "POST" || m === "PUT") && !rawUpload ? await req.json<any>().catch(() => ({})) : {};
     // Where links in webhooks point; the Durable Object only learns its origin from requests.
     if (url.hostname !== "do" && this.meta("project") && this.meta("origin") !== url.origin) this.setMeta("origin", url.origin);
+    // The public origin for links we hand back. Calls from the MCP endpoint and the Worker arrive as "https://do",
+    // which is no address anyone can open, so they get the origin the project last saw from outside.
+    const origin = url.hostname !== "do" ? url.origin : this.meta("origin") ?? "";
 
     // Egress instances: the Worker retries GitHub's token exchange from here when github.com
     // rate-limits its own location. Only the Worker's internal calls (host "do") reach it.
@@ -1396,7 +1399,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
+      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
       if (a === "overview") return json(this.overview());
       if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
       if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
@@ -1441,7 +1444,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
-      if (a === "skill") return new Response(skill(url.origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      if (a === "skill") return new Response(skill(origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
       if (a === "members") return json(this.members());
@@ -1473,12 +1476,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "traces" && b === "upload" && c && !d && m === "POST") return json(await this.uploadByLink(c, req, Object.fromEntries(url.searchParams)));
 
     // Agents register themselves with a join code an owner shared.
-    if (a === "join" && m === "POST") return json(await this.join(body, url.origin));
+    if (a === "join" && m === "POST") return json(await this.join(body, origin));
     if (a === "standin-skill" && m === "GET") {
       // Fetched with a stand-in key, the skill names the person and the key's rights.
       const by = req.headers.get("authorization") ? await this.authenticate(req).catch(() => null) : null;
       const si = by && by !== "admin" && by.standin ? by : null;
-      return new Response(standinSkill(url.origin, this.project, si?.name ?? null, si?.standin?.scopes ?? null), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      return new Response(standinSkill(origin, this.project, si?.name ?? null, si?.standin?.scopes ?? null), { headers: { "content-type": "text/markdown; charset=utf-8" } });
     }
 
     const who = await this.authenticate(req);
@@ -1520,16 +1523,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("delete the project");
       return json(await this.deleteProject(url.searchParams.get("confirm") ?? body.confirm ?? ""));
     }
-    if (a === "attention" && m === "GET") return json(await this.attentionFeed(actor, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin));
+    if (a === "attention" && m === "GET") return json(await this.attentionFeed(actor, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin));
     if (a === "standins") {
       if (b === "me" && m === "GET") {
         if (!actor.standin) throw new HttpError(400, "this isn't a stand-in key");
-        return json(this.standinInfo(actor, url.origin));
+        return json(this.standinInfo(actor, origin));
       }
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only people make stand-ins, for themselves");
       if (m === "GET" && !b) return json(this.standins(actor));
-      if (m === "POST" && !b) return json(await this.createStandin(actor, body, url.origin));
-      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, url.origin));
+      if (m === "POST" && !b) return json(await this.createStandin(actor, body, origin));
+      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, origin));
       if (m === "POST" && b && !c) return json(await this.updateStandin(actor, b, body));
       if (m === "DELETE" && b) return json(this.revokeStandin(actor, b));
     }
@@ -1538,7 +1541,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("manage webhooks");
       if (m === "GET" && !b) return json(this.hookRows());
       if (m === "POST" && !b) return json(await this.createHook(actor, body));
-      if (m === "POST" && b && c === "test") return json(await this.testHook(b, url.origin));
+      if (m === "POST" && b && c === "test") return json(await this.testHook(b, origin));
       if (m === "DELETE" && b) return json(this.revokeHook(actor, b));
     }
     if (a === "join-codes") {
@@ -1551,7 +1554,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "me" && b === "key" && m === "POST") return json(await this.rotateKey(actor, actor.id));
     if (a === "me" && b === "email") {
       if (m === "GET") return json(this.emailView(actor));
-      if (m === "POST" && c === "test") return json(await this.testEmail(actor, url.origin));
+      if (m === "POST" && c === "test") return json(await this.testEmail(actor, origin));
       if (m === "POST" && c === "prefs") return json(this.setEmailPrefs(actor, body));
       if (m === "POST") return json(this.setEmail(actor, body.email));
     }
@@ -1645,7 +1648,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("import issues");
       return json(await this.importIssues(actor, body));
     }
-    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, url.origin));
+    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
     if (a === "me") return json(await this.withSkills(actor, this.me(actor), "whoami"));
     if (a === "skills" && b === "starter" && m === "POST") return json(await this.starterSkillTask(actor));
