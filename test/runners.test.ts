@@ -28,3 +28,19 @@ test("the runner prompt says how to find and finish one piece of work", () => {
   assert.match(p, /list_work/);
   assert.match(p, /release_task/);
 });
+
+test("a hook to a Slack or Discord incoming webhook gets a chat message; attention is a hook event", () => {
+  assert.deepEqual(validHookEvents(["attention"]), ["attention"]);
+  const payload = { project: "app", dashboard: "https://m.dev/?project=app", mcp: "https://m.dev/mcp/app", attention: [{ text: "Approve change #3 <b>", url: "https://m.dev/?project=app#change/3", kind: "approval" }] };
+  const slack = hookBody("https://hooks.slack.com/services/T0/B0/xyz", "attention", payload) as any;
+  assert.match(slack.text, /^\*app: something needs a person\*/);
+  assert.match(slack.text, /<https:\/\/m\.dev\/\?project=app#change\/3\|Approve change #3 b>/);
+  assert.match(slack.text, /Open the dashboard/);
+  const discord = hookBody("https://discord.com/api/webhooks/1/abc", "attention", payload) as any;
+  assert.match(discord.content, /^\*\*app: something needs a person\*\*/);
+  assert.match(discord.content, /\[Approve change #3 <b>\]\(<https:\/\/m\.dev\/\?project=app#change\/3>\)/);
+  assert.deepEqual(discord.allowed_mentions, { parse: [] });
+  const many = hookBody("https://discord.com/api/webhooks/1/abc", "attention", { ...payload, attention: Array.from({ length: 30 }, (_, i) => ({ text: "x".repeat(280), url: `https://m.dev/${i}` })) }) as any;
+  assert.ok(many.content.length <= 2000);
+  assert.equal((hookBody("https://example.com/hook", "attention", payload) as any).kind, "attention");
+});

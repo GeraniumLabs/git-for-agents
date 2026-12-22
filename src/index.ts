@@ -8,6 +8,7 @@ import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
 import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
+import { aliasPath, upstreamRequest } from "./gitalias";
 import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
 import { EMAIL, ORG_SLUG, orgAccount, type OrgPeople, type OrgRole } from "./orgs";
 import { optOutAddress, optOutPage, sendInvite, type InviteMail, type MailResult } from "./invites";
@@ -86,12 +87,12 @@ function typedEmail(v: unknown): string | null | undefined {
 }
 
 /** The signed-in person, if they own the project; otherwise the response that says why not. */
-async function projectOwner(env: Env, req: Request, name: string): Promise<User | Response> {
+async function projectOwner(env: Env, req: Request, name: string, what = "invite people"): Promise<User | Response> {
   const user = await sessionUser(env, req);
   if (!user) return Response.json({ error: "sign in with GitHub first" }, { status: 401 });
   if (!(await locate(env, name)).exists) return Response.json({ error: "no such project" }, { status: 404 });
   const me = await (await coordinator(env, name)).fetch("https://do/me", { headers: { [USER_HEADER]: JSON.stringify(user) } }).then((r) => r.json<{ agent?: { owner?: boolean } }>()).catch(() => ({} as { agent?: { owner?: boolean } }));
-  if (!me.agent?.owner) return Response.json({ error: `only owners of ${name} can invite people` }, { status: 403 });
+  if (!me.agent?.owner) return Response.json({ error: `only owners of ${name} can ${what}` }, { status: 403 });
   return user;
 }
 
@@ -164,6 +165,19 @@ async function gitCredential(env: Env, req: Request): Promise<Response> {
   return last ?? text(`no repository ${repo} on this Mergery`, 404);
 }
 
+/** Pass a git request through to the repository's Artifacts remote; the token git sends is what Artifacts checks. */
+async function gitAlias(env: Env, req: Request, repo: string, rest: string): Promise<Response> {
+  for (const project of projectCandidates(repo)) {
+    if (!PROJECT_NAME.test(project) || !(await locate(env, project)).exists) continue;
+    const r = await (await coordinator(env, project)).fetch(`https://do/git-remote?repo=${encodeURIComponent(repo)}`);
+    const remote = r.ok ? (await r.json<{ remote: string | null }>()).remote : null;
+    if (!remote) continue;
+    const res = await fetch(upstreamRequest(req, remote, rest));
+    return new Response(res.body, { status: res.status, headers: res.headers });
+  }
+  return new Response(`no repository ${repo} on this Mergery\n`, { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+}
+
 async function forward(env: Env, req: Request, project: string, rest: string): Promise<Response> {
   const url = new URL(req.url);
   url.pathname = "/" + rest;
@@ -192,7 +206,7 @@ const logins = (v: string | undefined) => (v ?? "").split(",").map((l) => l.trim
  * the waitlist, which everyone else joins by trying. Past the owners of the
  * server, each person owns at most LOOM_PROJECTS_PER_PERSON projects.
  */
-async function mayCreate(env: Env, user: User, org: string | null = null, wantsPrivate = false): Promise<{ ok: true; plan: ProjectPlan } | { ok: false; error: string }> {
+async function mayCreate(env: Env, user: User, org: string | null = null, wantsPrivate = false, joinWaitlist = true): Promise<{ ok: true; plan: ProjectPlan } | { ok: false; error: string }> {
   const login = user.login.toLowerCase();
   if (org) {
     const o = await registry(env).fetch(`https://do/registry/org?slug=${encodeURIComponent(org)}&login=${encodeURIComponent(login)}`).then((r) => r.json<{ role: OrgRole | null; error?: string }>());
@@ -205,6 +219,7 @@ async function mayCreate(env: Env, user: User, org: string | null = null, wantsP
   const list = logins(env.LOOM_CREATORS ?? "*");
   const r = await registry(env).fetch(`https://do/registry/creator?login=${encodeURIComponent(login)}&account=${encodeURIComponent(account)}`).then((r) => r.json<{ approved: boolean; owns: number; ownsPrivate: number }>());
   if (!list.includes("*") && !list.includes(login) && !r.approved) {
+    if (!joinWaitlist) return { ok: false, error: `${user.login} can't own projects on this server yet: Mergery is invite-only for now.` };
     await registry(env).fetch("https://do/registry/waitlist", { method: "POST", body: JSON.stringify({ login, name: user.name }) });
     return { ok: false, error: `Mergery is invite-only for now. You're on the waitlist as ${user.login}, and you'll be able to create projects once you're let in. You can still join projects you're added to.` };
   }
@@ -662,6 +677,45 @@ export default {
       return Response.json({ name: mv[1], org: to, plan });
     }
 
+    // Archiving (read-only, kept, not counted against the plan) and handing a project to another person.
+    // The project checks its own owners; the registry keeps which account the project counts against.
+    const life = req.method === "POST" && path.match(/^\/api\/projects\/([a-z0-9-]+)\/(archive|transfer)$/);
+    if (life) {
+      const [, name, what] = life;
+      const owner = await projectOwner(env, req, name, what === "archive" ? "archive or unarchive it" : "hand it to someone else");
+      if (owner instanceof Response) return owner;
+      const body = await req.json<{ archived?: boolean; login?: string }>().catch(() => ({} as { archived?: boolean; login?: string }));
+      const acct = await orgCall(env, "GET", "project-account", {}, `name=${name}`).then((r) => r.json<{ owner: string | null; org: string | null; archived: boolean; private: boolean; error?: string }>());
+      if (acct.error) return Response.json({ error: acct.error }, { status: 404 });
+      // Coming back from the archive, or to a new person, it counts against their plan again: there must be room for it.
+      const roomFor = async (login: string) => {
+        if (acct.org) return null;
+        const r = await mayCreate(env, { id: `github:${login}`, login, name: login, avatar: "" }, null, acct.private, false);
+        return r.ok ? null : r.error;
+      };
+      if (what === "archive") {
+        const on = body.archived !== false;
+        if (!on && acct.archived && acct.owner) { const no = await roomFor(acct.owner); if (no) return Response.json({ error: `can't unarchive ${name}: ${no}` }, { status: 409 }); }
+        const res = await forward(env, new Request(req, { body: JSON.stringify({ archived: on }) }), name, "archive");
+        if (!res.ok) return res;
+        await orgCall(env, "POST", "project-account", { name, archived: on });
+        return res;
+      }
+      const to = String(body.login ?? "").trim().replace(/^@/, "").toLowerCase();
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(to)) return Response.json({ error: "give the GitHub login of the person to hand it to" }, { status: 400 });
+      if (acct.org) return Response.json({ error: `${name} belongs to ${acct.org}; its owners own it. Move it out of the organization first` }, { status: 409 });
+      if (to === acct.owner) return Response.json({ error: `${to} already owns ${name}` }, { status: 409 });
+      const people = await (await coordinator(env, name)).fetch("https://do/members", { headers: { [USER_HEADER]: JSON.stringify(owner) } }).then((r) => r.json<{ login: string }[]>()).catch(() => []);
+      if (!people.some((p) => p.login.toLowerCase() === to)) return Response.json({ error: `${to} isn't in ${name}; add them under People first, then hand it over` }, { status: 404 });
+      if (!acct.archived) { const no = await roomFor(to); if (no) return Response.json({ error: `can't hand ${name} to ${to}: ${no}` }, { status: 409 }); }
+      const res = await forward(env, new Request(req, { body: JSON.stringify({ login: to }) }), name, "transfer");
+      if (!res.ok) return res;
+      await orgCall(env, "POST", "project-account", { name, owner: to });
+      const plan = await accountPlan(env, to);
+      await (await coordinator(env, name)).fetch("https://do/plan", { method: "POST", body: JSON.stringify({ plan }) });
+      return Response.json({ ...(await res.json<object>()), owner: to, plan });
+    }
+
     // Invites by email to a project: a link for one person, emailed to them. Owners make, list and withdraw them.
     const pi = path.match(/^\/api\/projects\/([a-z0-9-]+)\/invites(?:\/([a-f0-9]{8,64}))?$/);
     if (pi) {
@@ -725,6 +779,9 @@ export default {
 
     // "git login": git's credential helper asks for a token for one repository; the agent key says who.
     if (path === "/api/git/credential" && req.method === "POST") return gitCredential(env, req);
+    // Git at Mergery's own address, /git/<repo>.git: the same repository as its Artifacts remote (/git/loom/…).
+    const alias = aliasPath(path);
+    if (alias && (req.method === "GET" || req.method === "POST")) return gitAlias(env, req, alias.repo, alias.rest);
 
     let m = path.match(/^\/api\/projects\/([a-z0-9-]+)\/(.*)$/);
     if (m && /^(init|registry|visible|artifacts-event|project|admin-usage)\b/.test(m[2])) return Response.json({ error: "not found" }, { status: 404 });
