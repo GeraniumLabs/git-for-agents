@@ -1108,6 +1108,66 @@ test("a person who turns on email hears when something needs them, once, with a 
   assert.equal(off.email, null);
 });
 
+test("more ways to hear: each person picks which kinds of item email them and a daily digest; owners post what needs a person to a chat webhook", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery, sleep } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const { createServer } = await import("node:http");
+  const name = project("e2e-notify");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "notify", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { protectedPaths: ["src/db.js"], reviewAgent: { enabled: false } });
+  await admin.req("POST", "/members", { login: "noa" });
+  const signin = await fetch(`${url}/auth/dev?login=noa`, { redirect: "manual" });
+  const cookie = (signin.headers.get("set-cookie") ?? "").split(";")[0];
+  const noa = (method: string, path: string, body?: unknown) => fetch(`${url}/api/projects/${name}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+
+  // Email choices are a person's own: agents can't set them, and kinds are checked.
+  await assert.rejects(ada.req("POST", "/me/email/prefs", { digest: true }), /only people/);
+  assert.equal((await noa("POST", "/me/email/prefs", { kinds: ["spam"] })).status, 400);
+  assert.equal((await noa("POST", "/me/email/prefs", { digest: "yes" })).status, 400);
+  await noa("POST", "/me/email", { email: "noa@example.com" });
+  let view = await noa("GET", "/me/email");
+  assert.equal(view.digest, false);
+  assert.ok(view.kinds.every((k: any) => k.on));
+  view = await noa("POST", "/me/email/prefs", { kinds: ["questions", "tasks"], digest: true });
+  assert.equal(view.digest, true);
+  assert.deepEqual(view.kinds.filter((k: any) => k.on).map((k: any) => k.key), ["questions", "tasks"]);
+
+  // Chat webhooks are owners' to add, like every webhook.
+  const got: { body: any; kind: string }[] = [];
+  const server = createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { got.push({ body: JSON.parse(b), kind: String(req.headers["x-loom-event"] ?? "") }); res.end("ok"); }); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as any).port;
+  try {
+    await assert.rejects(ada.req("POST", "/hooks", { url: `http://127.0.0.1:${port}/chat`, events: ["attention"] }), /only the project's owners/);
+    assert.equal((await noa("POST", "/hooks", { url: `http://127.0.0.1:${port}/chat`, events: ["attention"] })).status, 403);
+    const hook = await admin.req("POST", "/hooks", { url: `http://127.0.0.1:${port}/chat`, events: ["attention"] });
+    assert.deepEqual(hook.events, ["attention"]);
+    assert.equal((await admin.req("POST", `/hooks/${hook.id}/test`)).status, 200);
+    assert.equal(got.at(-1)!.kind, "attention");
+    got.length = 0;
+
+    // A change on a protected path needs a person: the chat hook hears it once.
+    const t = await ada.createTask("Trim titles", "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, ["src/db.js"], "trim");
+    await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+    const ch = await ada.submit(t.id, t.title, "Trim", { plan: ["trim"], tested: ["by hand"] });
+    for (let i = 0; i < 40 && !got.length; i++) await sleep(250);
+    assert.equal(got.length, 1, "the chat hook heard it");
+    assert.ok(got[0].body.attention.some((i: any) => i.url.endsWith(`#change/${ch.id}`)));
+    await ada.update(ch.id, "Trim, again");
+    await sleep(3000);
+    assert.equal(got.length, 1, "each item goes once while it stays open");
+
+    // noa chose only questions and tasks, so the approval didn't email her.
+    assert.equal((await noa("GET", "/me/email")).lastSent, null);
+  } finally {
+    server.close();
+  }
+});
+
 test("a project created from a repository Mergery recognizes gets a suggested check, and says once that main has no tests", { skip: !url, timeout: 60_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const name = project("e2e-nochecks");

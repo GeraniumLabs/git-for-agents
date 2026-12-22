@@ -2553,6 +2553,8 @@ function wireMirror(mir) {
   });
 }
 
+/** A webhook that posts only what needs a person: the Slack or Discord section's, not a runner's. */
+const chatHook = (h) => h.events.length === 1 && h.events[0] === "attention";
 const SETTINGS_GROUPS = [
   ["general", "General", ["visibility", "imported", "mirror", "residency", "delete"]],
   ["people", "People", ["people", "organization"]],
@@ -2561,7 +2563,7 @@ const SETTINGS_GROUPS = [
   ["checks", "Checks & previews", ["checks", "previews"]],
   ["traces", "Session traces", ["traces"]],
   ["models", "AI models", ["model-keys", "decision-model"]],
-  ["integrations", "Integrations", ["runners", "trust"]],
+  ["integrations", "Integrations", ["chat", "runners", "trust"]],
   ["you", "Just for you", ["email", "standin"]],
 ];
 let settingsTab = null, settingsQuery = "";
@@ -2651,9 +2653,13 @@ async function showSettings(tab) {
       <details class="set-more"${t.redactRules ? " open" : ""}><summary>Redaction rules${t.redactRules ? ` (${t.redactRules})` : ""}</summary><label class="meta" for="trace-redact">Also remove anything matching these regular expressions, one per line${t.redactRules ? ` (${t.redactRules} set)` : ""}:</label>
       <textarea id="trace-redact" rows="3" class="grow mono" placeholder="ACME-[0-9]{6}" style="width:100%"></textarea></details>
       <div class="row"><button class="ghost" id="trace-save">Save</button><span id="trace-out" class="meta"></span></div>` : ""); })()}
+    ${isOwner() ? `<h2 data-sec="chat">Slack or Discord</h2>
+    <p class="meta">Post to a channel whenever something new needs a person: a question, an approval, a review or task waiting on someone, stuck work. Each thing once, with a link to it. Paste a Slack or Discord incoming webhook URL (in Slack: an app with Incoming Webhooks; in Discord: a channel's Integrations › Webhooks).</p>
+    ${hooks.filter(chatHook).map((h) => `<div class="qrow"><span class="grow"><b>${h.chat === "slack" ? "Slack" : h.chat === "discord" ? "Discord" : "Webhook"}</b> <span class="mono">${esc(h.url.replace(/^(https:\/\/[^/]+\/(?:[^/]+\/){1,2}).*$/, "$1…"))}</span> <span class="meta">${h.lastDelivery ? `last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : "nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
+    <div class="row"><input id="chat-url" class="grow" placeholder="https://hooks.slack.com/services/… or https://discord.com/api/webhooks/…" autocomplete="off"><button id="chat-add">Post here</button></div>` : ""}
     <h2 data-sec="runners">Runners</h2>
     <p class="meta">Mergery doesn't run agents; whatever already does (a GitHub Action, a cron job, a Claude Code routine) can keep this project moving. Mergery tells it when there's work an agent could pick up: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, open tasks. A runner polls <a class="mono" href="/api/projects/${esc(project)}/work" target="_blank">/work</a>, or gets a webhook. <a href="https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/runners.md" target="_blank" rel="noopener">Ready-made runners</a>.</p>
-    ${isOwner() ? `${hooks.map((h) => `<div class="qrow"><span class="grow"><span class="mono">${esc(h.url)}</span> <span class="meta">${esc(h.events.join(", "))}${h.github ? " · GitHub dispatch" : ""}${h.lastDelivery ? ` · last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : " · nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
+    ${isOwner() ? `${hooks.filter((h) => !chatHook(h)).map((h) => `<div class="qrow"><span class="grow"><span class="mono">${esc(h.url)}</span> <span class="meta">${esc(h.events.join(", "))}${h.github ? " · GitHub dispatch" : ""}${h.chat ? ` · ${h.chat === "slack" ? "Slack" : "Discord"} message` : ""}${h.lastDelivery ? ` · last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : " · nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
     <div class="card key-card">
       <div class="row"><input id="hook-url" class="grow" placeholder="https://… where Mergery posts new work (a GitHub dispatches URL works too)"></div>
       <div class="row"><select id="hook-events"><option value="work">New work for agents</option><option value="work,change.merged">New work, and merges</option><option value="*">Every event</option></select><input id="hook-auth" type="password" autocomplete="off" class="grow" placeholder="Authorization header (optional), e.g. Bearer <token>"><button id="hook-add">Add webhook</button></div>
@@ -2673,7 +2679,9 @@ async function showSettings(tab) {
     ${isOwner() && user && (moveTo.length || org) ? `<div class="row"><select id="org-move">${org ? `<option value="">Make it mine, outside ${esc(org)}</option>` : ""}${moveTo.map((o) => `<option value="${esc(o.slug)}">Move it into ${esc(o.name)}</option>`).join("")}</select><button class="ghost" id="org-move-go">Move</button></div>` : ""}
     ${isOwner() && user && !moveTo.length && !org ? `<p class="meta">To share it with a team, <a href="#account">create an organization</a>, then move it in here.</p>` : ""}
     ${mail ? `<h2 data-sec="email">Email me</h2>
-    <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(project)} needs you: a question, an approval, a review or task asked of you, stuck work. Each thing once, and at most one email every 10 minutes. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
+    <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(project)} needs you. Each thing once, ${mail.digest ? "in one digest a day" : "at most one email every 10 minutes"}; choose below how often and about what. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
+    ${mail.email ? `<div class="mail-prefs"><label class="meta">How often <select id="mail-digest"><option value="now" ${mail.digest ? "" : "selected"}>As things come (at most every 10 minutes)</option><option value="daily" ${mail.digest ? "selected" : ""}>One digest a day</option></select></label>
+      <fieldset><legend class="meta">Email me about</legend>${(mail.kinds ?? []).map((k) => `<label class="check"><input type="checkbox" data-mail-kind="${esc(k.key)}" ${k.on ? "checked" : ""}> ${esc(k.label)}</label>`).join("")}</fieldset></div>` : ""}
     ${mail.email || account?.email ? `<div class="row">${mail.email ? `<button class="ghost" id="mail-off">Stop emailing me about ${esc(project)}</button>${mail.sending ? `<button class="ghost" id="mail-test">Send a test</button>` : ""}` : `<button class="ghost" id="mail-on" data-to="${esc(account.email)}">Email me about ${esc(project)}</button>`}</div>` : ""}` : ""}
     <h2 data-sec="standin">Stand-in for you</h2>
     <p class="meta">Not for connecting agents to do the work (that's <a href="#" id="settings-connect2">Connect an agent</a>). A stand-in is your own assistant watching this project for you: it reaches you where you are (Slack, email, a text) when agents need a person, and can act for you with the rights you tick. Its stand-in key signs in as you, but never touches settings, people or keys. With nothing ticked it only tells you. Everything it does is recorded under your name, marked as through it.</p>
@@ -2727,6 +2735,15 @@ async function showSettings(tab) {
       <pre class="diff copy">${esc(install)}</pre>
       <div class="row"><button class="ghost mini" data-copy="${esc(k.key)}">Copy key</button><button class="ghost mini" data-copy="${esc(install)}">Copy install command</button></div>`;
     wireCopy($("#si-out"));
+  };
+  if ($("#chat-add")) $("#chat-add").onclick = async () => {
+    const url = $("#chat-url").value.trim();
+    if (!url) return $("#chat-url").focus();
+    if (!/^https:\/\/(hooks\.slack\.com|(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks)\//.test(url) && !await ask({ title: "Not a Slack or Discord webhook?", body: "That doesn't look like a Slack or Discord incoming webhook URL. Mergery will post its own JSON there instead of a chat message.", ok: "Add it anyway" })) return;
+    try { await act("POST", "/hooks", { url, events: ["attention"] }); } catch { return; }
+    track("chat_hook_add", { to: /slack/.test(url) ? "slack" : /discord/.test(url) ? "discord" : "other" });
+    toast("Added. Press Test to see a message in the channel.");
+    showSettings();
   };
   if ($("#hook-add")) $("#hook-add").onclick = async () => {
     const url = $("#hook-url").value.trim();
@@ -2890,6 +2907,16 @@ async function showSettings(tab) {
     toast("Email off");
     showSettings();
   };
+  if ($("#mail-digest")) $("#mail-digest").onchange = async () => {
+    try { await act("POST", "/me/email/prefs", { digest: $("#mail-digest").value === "daily" }); } catch { return; }
+    track("email_prefs", { what: "digest" });
+    toast($("#mail-digest").value === "daily" ? "One digest a day" : "Email as things come");
+  };
+  for (const b of host.querySelectorAll("[data-mail-kind]")) b.onchange = async () => {
+    const kinds = [...host.querySelectorAll("[data-mail-kind]")].filter((x) => x.checked).map((x) => x.dataset.mailKind);
+    try { await act("POST", "/me/email/prefs", { kinds }); } catch { b.checked = !b.checked; return; }
+    track("email_prefs", { what: "kinds" });
+  };
   if ($("#mail-test")) $("#mail-test").onclick = async () => {
     try { const r = await act("POST", "/me/email/test", {}); toast(`Sent to ${r.to}`); } catch { return; }
   };
@@ -2954,8 +2981,8 @@ async function showSettings(tab) {
     checks: p.checks ? `Checks on${p.preview ? " · previews" : ""}` : `No checks${p.preview ? " · previews" : ""}`,
     traces: p.traces?.public ? "Published" : "Members only",
     models: (() => { const n = s.keys.filter((k) => k.saved).length; return n ? `${n} key${n === 1 ? "" : "s"}` : s.jevUses ? "Server key" : "No keys"; })(),
-    integrations: [hooks.length ? `${hooks.length} webhook${hooks.length === 1 ? "" : "s"}` : "", p.trust?.on ? "Trust" : ""].filter(Boolean).join(" · ") || "None",
-    you: mail?.email ? "Emailing you" : si.standins.some((x) => !x.revoked && x.for === me?.id) ? "Stand-in set" : "",
+    integrations: [hooks.some(chatHook) ? "Chat" : "", hooks.filter((h) => !chatHook(h)).length ? `${hooks.filter((h) => !chatHook(h)).length} webhook${hooks.filter((h) => !chatHook(h)).length === 1 ? "" : "s"}` : "", p.trust?.on ? "Trust" : ""].filter(Boolean).join(" · ") || "None",
+    you: mail?.email ? (mail.digest ? "Daily digest" : "Emailing you") : si.standins.some((x) => !x.revoked && x.for === me?.id) ? "Stand-in set" : "",
   };
   const groups = SETTINGS_GROUPS.map(([id, label, ids]) => [id, label, ids.filter((x) => secs[x])]).filter(([, , ids]) => ids.length);
   if (settingsTab && !groups.some(([id]) => id === settingsTab)) settingsTab = null;

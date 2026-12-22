@@ -1098,3 +1098,11 @@ dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); bor
 @media (max-width: 900px) { .dv-keys { display: none; } .dv-actions button { flex: 1; } }
 .dv-jump { float: right; }
 @media (min-width: 901px) { a.button.dv-jump { display: none; } }
+
+/* Settings › Email me: how often, and which kinds of item. */
+.mail-prefs { margin: 8px 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.mail-prefs fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px 8px; margin: 0; display: grid; gap: 4px; }
+.mail-prefs legend { padding: 0 4px; }
+.mail-prefs > label { display: grid; gap: 4px; justify-items: start; }
+.mail-prefs select { max-width: 100%; }
+.mail-prefs fieldset { min-width: 0; }
