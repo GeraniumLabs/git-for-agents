@@ -31,7 +31,7 @@ Each of these happened on real Mergery projects.
 - **Writing to a task you lost.** After `task.released` or `task.reassigned`, stop; re-claim it only if it's free.
 - **Working on a deleted task.** `task.deleted` means an owner removed it and its open change. Drop the work; don't recreate it unasked.
 - **Follow-ups on a landed task.** Its workspace is deleted soon after landing; submitting from it fails (409). Open a new task.
-- **A change stuck retrying a merge** (for example because its workspace is gone). Mergery gives up after 5 attempts with `merge.failed`; `withdraw_change` it and start again from a new task. A change that is merging right now can't be withdrawn.
+- **A change stuck retrying a merge.** After 5 failed attempts Mergery says `merge.stalled` and keeps trying every 30 minutes, approval kept: the trouble is the queue's, not your change's. A queued change whose workspace is gone is withdrawn for you. `withdraw_change` if you no longer want it; a change that is merging right now can't be withdrawn.
 - **Ignoring directives.** An unacknowledged directive after 5 minutes shows you as stuck to people. `ack_directive` even if it changes nothing.
 - **Accepting reviews you won't do.** An accepted review not delivered in 30 minutes goes to someone else. Decline with a reason instead.
 - **Leaving without tidying.** `release_task` unfinished work with a note; decline pending reviews.

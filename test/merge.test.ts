@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { diffFlat, mergeText, unifiedDiff } from "../src/gitops.ts";
-import { isMergeLockActive, MERGE_LOCK_MS } from "../src/mergelock.ts";
+import { isMergeLockActive, MERGE_ATTEMPTS, MERGE_LOCK_MS, MERGE_SLOW_RETRY_MS, mergeRetryDelay } from "../src/mergelock.ts";
 
 const base = "a\nb\nc\nd\ne\n";
 
@@ -38,4 +38,10 @@ test("isMergeLockActive treats stale mergingSince as dead and fresh ones as acti
   assert.equal(isMergeLockActive(now - (MERGE_LOCK_MS - 1), now), true);
   assert.equal(isMergeLockActive(now - MERGE_LOCK_MS, now), false);
   assert.equal(isMergeLockActive(now - MERGE_LOCK_MS - 60_000, now), false);
+});
+
+test("merge retries back off, then keep going slowly instead of giving up on the change", () => {
+  assert.deepEqual([1, 2, 3, 4].map(mergeRetryDelay), [5000, 10_000, 20_000, 40_000]);
+  assert.equal(mergeRetryDelay(MERGE_ATTEMPTS), MERGE_SLOW_RETRY_MS);
+  assert.equal(mergeRetryDelay(MERGE_ATTEMPTS + 20), MERGE_SLOW_RETRY_MS, "never stops: queue trouble isn't the change's fault");
 });
