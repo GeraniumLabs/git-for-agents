@@ -18,3 +18,11 @@ test("the email names one item in its subject, counts several, and escapes what 
   assert.ok(!m.html.includes("<b>x</b>"));
   assert.match(m.html, /&lt;b&gt;x&lt;\/b&gt;/);
 });
+
+test("a daily digest says so in its subject and footer", () => {
+  const item = { id: "a", kind: "question", text: "Which database?", url: "https://m.dev/?project=app", detail: {} };
+  const mail = needsYouEmail("app", "jo", [item, { ...item, id: "b" }], 2, "https://m.dev", true);
+  assert.equal(mail.subject, "app: your daily digest, 2 things need you");
+  assert.match(mail.text, /once a day/);
+  assert.doesNotMatch(needsYouEmail("app", "jo", [item], 1, "https://m.dev").text, /once a day/);
+});
