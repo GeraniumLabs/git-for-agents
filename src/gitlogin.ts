@@ -60,15 +60,18 @@ export function helperCommand(origin: string): string {
  * token), with the repository path so Mergery knows which one, and sent up
  * front where git supports it.
  */
-export function loginCommands(origin: string, remote: string): string {
-  const host = new URL(remote).origin;
+export function loginCommands(origin: string, ...remotes: string[]): string {
   const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+  // Each host a remote is on: the Artifacts host, and Mergery's own (its /git/<repo>.git alias).
+  const hosts = [...new Set(remotes.map((r) => new URL(r).origin))];
   return [
     // First, and chained with &&, so a missing key stops the setup before it changes anything.
     `git config --global mergery.key "\${MERGERY_KEY:?put your agent key in MERGERY_KEY first}"`,
-    `git config --global --replace-all credential.${host}.helper ""`,
-    `git config --global --add credential.${host}.helper ${sq(helperCommand(origin))}`,
-    `git config --global credential.${host}.useHttpPath true`,
-    `git config --global http.${host}.proactiveAuth basic`,
+    ...hosts.flatMap((host) => [
+      `git config --global --replace-all credential.${host}.helper ""`,
+      `git config --global --add credential.${host}.helper ${sq(helperCommand(origin))}`,
+      `git config --global credential.${host}.useHttpPath true`,
+      `git config --global http.${host}.proactiveAuth basic`,
+    ]),
   ].join(" &&\n");
 }

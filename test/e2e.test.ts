@@ -543,6 +543,31 @@ test("task priority: people set any level, agents only high, urgent leads the wo
   assert.equal((await admin.req("GET", "/attention")).items.length, before);
 });
 
+test("the task board: each task says which of the tasks it depends on haven't landed yet", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-board");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "board", files: SEED, requiredApprovals: 0 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const first = await ada.createTask("Add a schema", "");
+  const second = await ada.createTask("Use the schema", "");
+  const third = await ada.createTask("Document it", "");
+  await admin.req("POST", `/tasks/${third.id}/dependencies`, { dependsOn: [first.id, second.id] });
+  const row = async (id: number) => (await admin.req("GET", "/tasks?stage=open&sort=priority")).find((t: any) => t.id === id);
+  assert.deepEqual((await row(third.id)).waitingOn.sort(), [first.id, second.id].sort());
+  assert.deepEqual((await row(first.id)).waitingOn, []);
+
+  // Once the first lands, the third waits only on the second.
+  const ws = (await ada.claim(first.id)).workspace.name;
+  await ada.write(ws, { "notes/schema.md": "schema\n" }, "schema");
+  const ch = await ada.submit(first.id, first.title, "schema", { plan: ["schema"] });
+  for (let i = 0; i < 60 && (await ada.change(ch.id)).status !== "merged"; i++) await new Promise((r) => setTimeout(r, 500));
+  assert.equal((await ada.change(ch.id)).status, "merged");
+  assert.deepEqual((await row(third.id)).waitingOn, [second.id]);
+  assert.ok((await admin.req("GET", "/tasks?stage=landed")).some((t: any) => t.id === first.id));
+});
+
 test("task difficulty: optional, any agent rates it, the board and work list filter on it, contests follow, and it never needs a person", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const name = project("e2e-difficulty");
@@ -1106,6 +1131,66 @@ test("a person who turns on email hears when something needs them, once, with a 
 
   const off = await mia("POST", "/me/email", { email: null });
   assert.equal(off.email, null);
+});
+
+test("more ways to hear: each person picks which kinds of item email them and a daily digest; owners post what needs a person to a chat webhook", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery, sleep } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const { createServer } = await import("node:http");
+  const name = project("e2e-notify");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "notify", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { protectedPaths: ["src/db.js"], reviewAgent: { enabled: false } });
+  await admin.req("POST", "/members", { login: "noa" });
+  const signin = await fetch(`${url}/auth/dev?login=noa`, { redirect: "manual" });
+  const cookie = (signin.headers.get("set-cookie") ?? "").split(";")[0];
+  const noa = (method: string, path: string, body?: unknown) => fetch(`${url}/api/projects/${name}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+
+  // Email choices are a person's own: agents can't set them, and kinds are checked.
+  await assert.rejects(ada.req("POST", "/me/email/prefs", { digest: true }), /only people/);
+  assert.equal((await noa("POST", "/me/email/prefs", { kinds: ["spam"] })).status, 400);
+  assert.equal((await noa("POST", "/me/email/prefs", { digest: "yes" })).status, 400);
+  await noa("POST", "/me/email", { email: "noa@example.com" });
+  let view = await noa("GET", "/me/email");
+  assert.equal(view.digest, false);
+  assert.ok(view.kinds.every((k: any) => k.on));
+  view = await noa("POST", "/me/email/prefs", { kinds: ["questions", "tasks"], digest: true });
+  assert.equal(view.digest, true);
+  assert.deepEqual(view.kinds.filter((k: any) => k.on).map((k: any) => k.key), ["questions", "tasks"]);
+
+  // Chat webhooks are owners' to add, like every webhook.
+  const got: { body: any; kind: string }[] = [];
+  const server = createServer((req, res) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => { got.push({ body: JSON.parse(b), kind: String(req.headers["x-loom-event"] ?? "") }); res.end("ok"); }); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as any).port;
+  try {
+    await assert.rejects(ada.req("POST", "/hooks", { url: `http://127.0.0.1:${port}/chat`, events: ["attention"] }), /only the project's owners/);
+    assert.equal((await noa("POST", "/hooks", { url: `http://127.0.0.1:${port}/chat`, events: ["attention"] })).status, 403);
+    const hook = await admin.req("POST", "/hooks", { url: `http://127.0.0.1:${port}/chat`, events: ["attention"] });
+    assert.deepEqual(hook.events, ["attention"]);
+    assert.equal((await admin.req("POST", `/hooks/${hook.id}/test`)).status, 200);
+    assert.equal(got.at(-1)!.kind, "attention");
+    got.length = 0;
+
+    // A change on a protected path needs a person: the chat hook hears it once.
+    const t = await ada.createTask("Trim titles", "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, ["src/db.js"], "trim");
+    await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+    const ch = await ada.submit(t.id, t.title, "Trim", { plan: ["trim"], tested: ["by hand"] });
+    for (let i = 0; i < 40 && !got.length; i++) await sleep(250);
+    assert.equal(got.length, 1, "the chat hook heard it");
+    assert.ok(got[0].body.attention.some((i: any) => i.url.endsWith(`#change/${ch.id}`)));
+    await ada.update(ch.id, "Trim, again");
+    await sleep(3000);
+    assert.equal(got.length, 1, "each item goes once while it stays open");
+
+    // noa chose only questions and tasks, so the approval didn't email her.
+    assert.equal((await noa("GET", "/me/email")).lastSent, null);
+  } finally {
+    server.close();
+  }
 });
 
 test("a project created from a repository Mergery recognizes gets a suggested check, and says once that main has no tests", { skip: !url, timeout: 60_000 }, async () => {
@@ -2430,6 +2515,14 @@ test("git login: plain git reads main and pushes to your own workspace, and noth
   await git(adaKey, `${dir}/ws`, "commit", "--allow-empty", "-m", "bob's");
   await assert.rejects(git(bobKey, `${dir}/ws`, "push", "origin", "HEAD:main"));
   await assert.rejects(git("", `${dir}/ws`, "-c", "mergery.key=", "fetch"), /no agent key/);
+
+  // The same repositories at Mergery's own address (/git/<repo>.git), with the same login.
+  assert.match(co.plainClone, new RegExp(`^git clone ${url}/git/${name}\\.git `));
+  await git(adaKey, dir, "clone", `${url}/git/${name}.git`, "alias");
+  await git(adaKey, dir, "clone", `${url}/git/${claim.workspace.name}.git`, "alias-ws");
+  await git(adaKey, `${dir}/alias-ws`, "commit", "--allow-empty", "-m", "through the alias");
+  await git(adaKey, `${dir}/alias-ws`, "push", "origin", "HEAD:main");
+  await assert.rejects(git(adaKey, `${dir}/alias`, "push", "origin", "HEAD:main"), /merge queue/);
 });
 
 test("a merge cut off after main moved finishes from main; a change whose workspace is gone is withdrawn, not retried", { skip: !url || !/127\.0\.0\.1|localhost/.test(url), timeout: 120_000 }, async () => {
@@ -2984,6 +3077,52 @@ test("a team speaks to people through its lead, and its change needs one approva
   const r2 = await outsider.review(ch.id, "approve", "fine");
   assert.equal(r2.approval.outsideNeeded, false);
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
+});
+
+test("an owner renames, archives and hands over a project: the id stays, archived is read-only and reversible, only owners can", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-life");
+  const tag = Date.now().toString(36).slice(-5);
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "rename, archive, transfer", requiredApprovals: 1 });
+  const ann = `ann${tag}`, mia = `mia${tag}`;
+  await admin.req("POST", "/members", { login: ann, owner: true });
+  await admin.req("POST", "/members", { login: mia });
+  await admin.req("POST", "/members", { login: "jonathanherr" });
+  const cookieOf = async (login: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const as = (cookie: string) => (method: string, path: string, body?: unknown) => fetch(`${url}/api/projects/${name}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const owner = as(await cookieOf(ann)), member = as(await cookieOf(mia));
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+
+  // Rename: a display name only; the id in links and git stays.
+  assert.equal((await member("POST", "/settings", { displayName: "Todo service" })).status, 403);
+  assert.equal((await owner("POST", "/settings", { displayName: "x".repeat(81) })).status, 400);
+  assert.equal((await owner("POST", "/settings", { displayName: "  Todo   service " })).body.displayName, "Todo service");
+  const st = (await owner("GET", "/state")).body;
+  assert.equal(st.project.name, name);
+  assert.equal(st.project.displayName, "Todo service");
+
+  // Archive: owners only; read-only for everyone until unarchived.
+  assert.equal((await member("POST", "/archive", {})).status, 403, "a member can't archive");
+  assert.equal((await owner("POST", "/archive", {})).status, 200);
+  assert.ok((await owner("GET", "/state")).body.project.archived, "the project says it's archived");
+  await assert.rejects(ada.createTask("After the archive", ""), /archived/);
+  assert.equal((await owner("POST", "/settings", { requiredApprovals: 2 })).status, 403, "settings are read-only too");
+  assert.ok(Array.isArray(await ada.req("GET", "/tasks")), "reading still works");
+  assert.equal((await owner("POST", "/archive", { archived: false })).status, 200);
+  assert.ok((await ada.createTask("After unarchiving", "")).id, "work goes on once it's back");
+
+  // Transfer: to one of the project's people who may own projects here, by an owner only.
+  assert.equal((await member("POST", "/transfer", { login: "jonathanherr" })).status, 403);
+  assert.equal((await owner("POST", "/transfer", { login: `nobody${tag}` })).status, 404, "not in the project");
+  const refused = await owner("POST", "/transfer", { login: mia });
+  assert.equal(refused.status, 409, "someone this server doesn't let own projects can't be handed one");
+  const done = await owner("POST", "/transfer", { login: "jonathanherr" });
+  assert.equal(done.status, 200);
+  assert.equal(done.body.owner, "jonathanherr");
+  assert.ok(done.body.members.find((p: any) => p.login === "jonathanherr").owner, "the new owner owns it");
+  assert.ok(done.body.members.find((p: any) => p.login === ann).owner, "the one who handed it over stays an owner");
+  assert.equal((await owner("POST", "/transfer", { login: "jonathanherr" })).status, 409, "already theirs");
 });
 
 test("repo rule files (AGENTS.md, skills) wait for a person by default, with a Rules badge; an owner can switch that off", { skip: !url, timeout: 120_000 }, async () => {
