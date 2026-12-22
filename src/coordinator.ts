@@ -10,6 +10,7 @@ import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } fr
 import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
 import { loginCommands } from "./gitlogin";
+import { aliasUrl } from "./gitalias";
 import { contextBucket, artifactsNamespace, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
 import { subscribePushes, unsubscribe, type Push } from "./events";
 import type { Env } from "./env";
@@ -30,12 +31,13 @@ import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, s
 import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
+import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
-import { hookBody, isGitHubDispatch, runnerPrompt, validHookEvents } from "./runners";
+import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, parseSpaceUrl, sourcesFor, titleFor } from "./trust";
 import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
@@ -145,6 +147,7 @@ export const AUDIT_TYPES = ["project.created", "project.visibility", "settings.c
   "join_code.created", "join_code.revoked", "hook.created", "hook.deleted", "mirror.set", "mirror.removed", "settings.key_saved", "settings.key_removed",
   "settings.check_secret_saved", "settings.check_secret_removed", "settings.eval_saved", "settings.eval_removed", "trace_key.created", "trace_key.revoked",
   "standin.created", "standin.updated", "standin.revoked", "standin.acted", "delegate.configured", "delegate.decided", "delegate.escalated",
+  "project.renamed", "project.archived", "project.unarchived", "project.transferred",
   "directive", "task.assigned", "task.deleted", "dispute.ruled", "issues.imported"];
 /** Events that count for the audit log only when a person or the deputy did them: approving and answering for people. */
 export const AUDIT_BY_PEOPLE = ["review.submitted", "question.answered", "deliverable.approved", "deliverable.revision_requested"];
@@ -400,7 +403,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE agents ADD COLUMN email TEXT",
       "ALTER TABLE agents ADD COLUMN email_seen TEXT",
       "ALTER TABLE agents ADD COLUMN emailed_at INTEGER",
+      // Which kinds of "Needs a person" item email someone (null: all), and whether once a day instead of as they come.
+      "ALTER TABLE agents ADD COLUMN email_kinds TEXT",
+      "ALTER TABLE agents ADD COLUMN email_digest INTEGER DEFAULT 0",
+      // A webhook asking for "attention": the Needs a person items it was already sent.
+      "ALTER TABLE runner_hooks ADD COLUMN attention_seen TEXT",
       "ALTER TABLE projects ADD COLUMN org TEXT",
+      // Archived projects are kept but don't count against their account's plan.
+      "ALTER TABLE projects ADD COLUMN archived INTEGER DEFAULT 0",
       "ALTER TABLE agents ADD COLUMN via_org INTEGER DEFAULT 0",
       // Agent teams: which team a task or change belongs to, and when a team task last opened to the team.
       "ALTER TABLE tasks ADD COLUMN team INTEGER",
@@ -944,8 +954,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** The registry's projects under an account: a person's own (outside any org), or an org's (org:<slug>). */
   private ownedBy(account: string) {
     return account.startsWith("org:")
-      ? this.sql.exec("SELECT name, jurisdiction, private FROM projects WHERE org = ?", account.slice(4)).toArray()
-      : this.sql.exec("SELECT name, jurisdiction, private FROM projects WHERE owner = ? AND org IS NULL", account.toLowerCase()).toArray();
+      ? this.sql.exec("SELECT name, jurisdiction, private, archived FROM projects WHERE org = ?", account.slice(4)).toArray()
+      : this.sql.exec("SELECT name, jurisdiction, private, archived FROM projects WHERE owner = ? AND org IS NULL", account.toLowerCase()).toArray();
   }
 
   /**
@@ -1253,14 +1263,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const login = (url.searchParams.get("login") ?? "").toLowerCase();
         return json({
           approved: !!this.sql.exec("SELECT 1 FROM creators WHERE login = ?", login).toArray().length,
-          owns: this.ownedBy(url.searchParams.get("account") ?? login).length,
-          ownsPrivate: this.ownedBy(url.searchParams.get("account") ?? login).filter((p) => p.private).length,
+          owns: this.ownedBy(url.searchParams.get("account") ?? login).filter((p) => !p.archived).length,
+          ownsPrivate: this.ownedBy(url.searchParams.get("account") ?? login).filter((p) => p.private && !p.archived).length,
         });
       }
       // How many private projects the account that owns this one has, for its plan's limit.
       if (m === "GET" && b === "private-count") {
         const p = this.sql.exec("SELECT owner, org FROM projects WHERE name = ?", url.searchParams.get("name")).toArray()[0];
-        return json({ count: p ? this.ownedBy(p.org ? `org:${p.org}` : String(p.owner ?? "")).filter((x) => x.private).length : 0 });
+        return json({ count: p ? this.ownedBy(p.org ? `org:${p.org}` : String(p.owner ?? "")).filter((x) => x.private && !x.archived).length : 0 });
+      }
+      // Whose a project is, and the Worker's changes to it: archived or not, and handing it to another person.
+      if (b === "project-account") {
+        const name = String(body.name ?? url.searchParams.get("name") ?? "");
+        const p = this.sql.exec("SELECT name, owner, org, archived, private FROM projects WHERE name = ?", name).toArray()[0];
+        if (!p) throw new HttpError(404, `no project ${name}`);
+        if (m === "POST" && body.archived !== undefined) this.sql.exec("UPDATE projects SET archived = ? WHERE name = ?", body.archived ? 1 : 0, name);
+        if (m === "POST" && body.owner) {
+          if (p.org) throw new HttpError(409, `${name} belongs to ${p.org}`);
+          this.sql.exec("UPDATE projects SET owner = ? WHERE name = ?", String(body.owner).toLowerCase(), name);
+        }
+        const r = this.sql.exec("SELECT name, owner, org, archived, private FROM projects WHERE name = ?", name).one();
+        return json({ name, owner: r.owner ?? null, org: r.org ?? null, archived: !!r.archived, private: !!r.private });
       }
       // Organizations, their people and invites, and people's own settings (src/orgs.ts).
       if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person", "email-invites", "invite-mail", "mail-optout"].includes(b)) {
@@ -1356,6 +1379,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
     // A preview is reached by its link alone (it carries a token), so it works in a private project too.
     if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await this.servePreview(Number(b), c ?? "", parts.slice(3).join("/"));
+    // From the Worker's /git/<repo>.git alias: where the repository really is (never routed from outside).
+    if (a === "git-remote" && m === "GET" && url.hostname === "do") return json({ remote: this.remoteUrl(url.searchParams.get("repo") ?? "") || null });
     // A private project shows nothing, not even that it exists, to anyone
     // who isn't a member, an owner or one of its agents.
     if (a === "visible") return json({ visible: await this.canRead(req) });
@@ -1475,6 +1500,19 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (need !== "watch" && !actor.standin.scopes.includes(need)) throw new HttpError(403, `this stand-in key doesn't have the "${need}" right (${SCOPES[need].toLowerCase()}); ${actor.name} can grant it in Settings`);
       if (need !== "watch") this.standinActs.set(req, { id: actor.standin.id, name: actor.standin.name, person: actor.id, action: `${m} /${parts.join("/")}` });
     }
+    // An archived project is read-only: everything stays readable, and only an owner's unarchive or delete changes it.
+    const archived = this.archived;
+    if (archived && m !== "GET" && a !== "archive" && !(a === "project" && m === "DELETE") && !(m === "POST" && (a === "ask" || a === "git-credential"))) {
+      throw new HttpError(403, `${this.project} is archived, so it's read-only; an owner can unarchive it in Settings`);
+    }
+    if (a === "archive" && m === "POST") {
+      ownerOnly("archive or unarchive the project");
+      return json(this.setArchived(actor, body.archived !== false));
+    }
+    if (a === "transfer" && m === "POST") {
+      ownerOnly("hand the project to someone else");
+      return json(this.transferTo(actor, String(body.login ?? "")));
+    }
     if (a === "tasks" && b && !c && m === "DELETE") {
       ownerOnly("delete tasks");
       return json(await this.deleteTask(actor, Number(b)));
@@ -1515,6 +1553,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "me" && b === "email") {
       if (m === "GET") return json(this.emailView(actor));
       if (m === "POST" && c === "test") return json(await this.testEmail(actor, url.origin));
+      if (m === "POST" && c === "prefs") return json(this.setEmailPrefs(actor, body));
       if (m === "POST") return json(this.setEmail(actor, body.email));
     }
     if (a === "agents" && b && c === "limits") {
@@ -1584,6 +1623,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "settings" && m === "POST") {
       ownerOnly("change settings");
       const before = this.auditedSettings();
+      if (body.displayName !== undefined) this.setDisplayName(actor, body.displayName);
       if (body.requiredApprovals !== undefined) this.setMeta("required_approvals", String(body.requiredApprovals));
       if (body.protectedPaths !== undefined && JSON.stringify(body.protectedPaths) !== JSON.stringify(this.protectedPaths)) {
         if (!Array.isArray(body.protectedPaths)) throw new HttpError(400, "protectedPaths is a list of paths");
@@ -1605,7 +1645,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.setMeta("approval_mode", body.approvalMode);
       }
       this.auditSettings(actor, before, this.auditedSettings());
-      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
+      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
     }
     if (a === "import" && b === "issues" && m === "POST") {
       ownerOnly("import issues");
@@ -2437,7 +2477,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // For keys and scripts: a fresh pull command whenever you need one, no browser.
       ...(at || !origin ? {} : { pullWithKey: `curl -fsS -X POST -H "Authorization: Bearer $MERGERY_KEY" -H "content-type: application/json" -d '${JSON.stringify(body.workspace ? { workspace: body.workspace } : body.change ? { change: body.change } : {})}' ${origin}/api/projects/${this.project}/checkout | jq -r .pull | sh` }),
       // Set up once, then plain git works on every repository here: the helper fetches a fresh token per command.
-      ...(origin && remote ? { login: loginCommands(origin, remote), plainClone: `git clone ${remote} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}` } : {}),
+      // Cloned at Mergery's own address (/git/<repo>.git), the same repository as the Artifacts one (/git/loom/…);
+      // the helper answers for both hosts, so claim_task's workspace remotes work with the same login.
+      ...(origin && remote ? { login: loginCommands(origin, remote, aliasUrl(origin, repo)), plainClone: `git clone ${aliasUrl(origin, repo)} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}` } : {}),
       note: "Read-only, valid for an hour. To change code, claim a task: its workspace is yours to push to.",
     };
   }
@@ -3452,7 +3494,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       await this.armAlarm(this.mergingSince! + MERGE_LOCK_MS);
       return;
     }
-    if (this.meta("frozen")) return;
+    if (this.meta("frozen") || this.archived) return;
     const passStarted = Date.now();
     this.mergingSince = passStarted;
     try {
@@ -3482,7 +3524,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
           // and 13:35Z, a few one-change passes in a row, every merge cut off). Start the next one from main alone.
           this.mainSeed = null;
         }
-        if (this.meta("frozen")) break;
+        if (this.meta("frozen") || this.archived) break;
       }
     } finally {
       if (this.mergingSince === passStarted) this.mergingSince = null;
@@ -6804,6 +6846,51 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { entries, more: rows.length > n, before: entries.length ? entries[entries.length - 1].seq : null };
   }
 
+  /** The name people see for the project. Its id (in links, git URLs and agents' config) never changes. */
+  private get displayName(): string | null {
+    return this.meta("display_name");
+  }
+
+  private setDisplayName(actor: Agent, v: unknown) {
+    const to = v == null ? "" : String(v).replace(/\s+/g, " ").trim();
+    if (to.length > 80) throw new HttpError(400, "a display name is at most 80 characters");
+    const from = this.displayName;
+    if ((from ?? "") === to) return;
+    this.setMeta("display_name", to || null);
+    this.emit("project.renamed", { actor: actor.id, data: { from, to: to || null, id: this.project } });
+  }
+
+  /** Set when an owner archived the project: who and when. */
+  private get archived(): { at: number; by: string; byName: string | null } | null {
+    const v = this.meta("archived");
+    return v ? JSON.parse(v) : null;
+  }
+
+  private setArchived(actor: Agent, on: boolean) {
+    if (on === !!this.archived) return { archived: this.archived };
+    if (on) {
+      this.setMeta("archived", JSON.stringify({ at: Date.now(), by: actor.id, byName: actor.name }));
+      this.emit("project.archived", { actor: actor.id, data: {} });
+    } else {
+      this.setMeta("archived", null);
+      this.emit("project.unarchived", { actor: actor.id, data: {} });
+      this.ctx.waitUntil(this.armAlarm(Date.now() + 1000).catch(() => {}));
+    }
+    return { archived: this.archived };
+  }
+
+  /** Hand the project to one of its people: they become an owner. The Worker moves the account it counts against. */
+  private transferTo(actor: Agent, login: string) {
+    const l = login.trim().replace(/^@/, "").toLowerCase();
+    if (!l) throw new HttpError(400, "give the GitHub login of the person to hand it to");
+    if (this.meta("org")) throw new HttpError(409, `${this.project} belongs to ${this.meta("org")}; its owners own it. Move it out of the organization first`);
+    const row = this.sql.exec("SELECT id, name, owner FROM agents WHERE role = 'human' AND identity = ?", `github:${l}`).toArray()[0];
+    if (!row) throw new HttpError(404, `${login} isn't in ${this.project}; add them under People first, then hand it over`);
+    if (!row.owner) this.sql.exec("UPDATE agents SET owner = 1 WHERE id = ?", row.id);
+    this.emit("project.transferred", { actor: actor.id, to: row.id as string, data: { login: row.name, from: actor.name } });
+    return { login: row.name, members: this.members() };
+  }
+
   private protect(actor: Agent, paths: string[]) {
     this.setMeta("protected_paths", JSON.stringify(paths.map(normalizePattern)));
     this.emit("paths.protected", { actor: actor.id, data: { paths: this.protectedPaths } });
@@ -7415,7 +7502,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const last = this.sql.exec("SELECT id, title, updated_at, checks FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 1").toArray()[0];
     const lastChecks = last?.checks ? JSON.parse(last.checks as string) : null;
     return {
-      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"),
+      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"), displayName: this.displayName, archived: !!this.archived,
       items,
       summary: {
         needsYou: items.filter((i) => i.kind !== "stuck").length,
@@ -7482,7 +7569,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** POST what newly needs a person to each stand-in's webhook. Each item goes once while it stays open. */
   private async notifyWatchers() {
     const hooks = this.sql.exec("SELECT * FROM standins WHERE webhook IS NOT NULL AND revoked_at IS NULL").toArray();
-    const emails = this.mailer ? this.sql.exec("SELECT id, name, identity, email, email_seen, emailed_at FROM agents WHERE role = 'human' AND email IS NOT NULL").toArray() : [];
+    const emails = this.mailer ? this.sql.exec("SELECT id, name, identity, email, email_seen, emailed_at, email_kinds, email_digest FROM agents WHERE role = 'human' AND email IS NOT NULL").toArray() : [];
     if (!hooks.length && !emails.length) return;
     const origin = this.meta("origin") ?? "";
     const all = this.attention(this.agentStates());
@@ -7616,7 +7703,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private hookView(r: Record<string, SqlStorageValue>) {
-    return { id: r.id, url: r.url, events: JSON.parse(r.events as string), github: isGitHubDispatch(r.url as string), signed: !!r.secret, authorization: !!r.auth,
+    return { id: r.id, url: r.url, events: JSON.parse(r.events as string), github: isGitHubDispatch(r.url as string), chat: isSlackHook(r.url as string) ? "slack" : isDiscordHook(r.url as string) ? "discord" : null, signed: !!r.secret, authorization: !!r.auth,
       lastDelivery: r.last_delivery ? JSON.parse(r.last_delivery as string) : null, createdBy: this.agentName(r.created_by as string), createdAt: r.created_at };
   }
 
@@ -7643,11 +7730,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = `hook_${randomId(6)}`;
     // What's already waiting counts as sent, and events start from now, so a new hook doesn't start with a flood.
     const seen = this.work(this.meta("origin") ?? "").items.map((i) => shortKey(i.key));
+    const attentionSeen = events.includes("attention") ? this.hookAttention(this.meta("origin") ?? "").map((i) => i.id) : [];
     const last = (this.sql.exec("SELECT MAX(seq) AS s FROM events").one().s as number) ?? 0;
-    this.sql.exec("INSERT INTO runner_hooks (id, url, events, secret, auth, seen, last_seq, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      id, url, JSON.stringify(events), hook.sealed, sealedAuth ? JSON.stringify({ ct: sealedAuth.ct, iv: sealedAuth.iv, sealed_by: sealedAuth.by }) : null, JSON.stringify(seen), last, actor.id, Date.now());
+    this.sql.exec("INSERT INTO runner_hooks (id, url, events, secret, auth, seen, attention_seen, last_seq, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      id, url, JSON.stringify(events), hook.sealed, sealedAuth ? JSON.stringify({ ct: sealedAuth.ct, iv: sealedAuth.iv, sealed_by: sealedAuth.by }) : null, JSON.stringify(seen), JSON.stringify(attentionSeen), last, actor.id, Date.now());
     this.hasHooks = null;
-    this.emit("hook.created", { actor: actor.id, data: { id, events, github: isGitHubDispatch(url) } });
+    this.emit("hook.created", { actor: actor.id, data: { id, events, github: isGitHubDispatch(url), chat: isSlackHook(url) ? "slack" : isDiscordHook(url) ? "discord" : null } });
     return { ...this.hookView(this.sql.exec("SELECT * FROM runner_hooks WHERE id = ?", id).one()), secret: hook.secret,
       howTo: `Shown once. Check deliveries with it: x-loom-signature is sha256=<hex HMAC-SHA256 of the body>. ${seen.length ? `${seen.length} item${seen.length === 1 ? " is" : "s are"} already waiting and won't be sent; GET /work lists them.` : ""}`.trim() };
   }
@@ -7663,6 +7751,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async testHook(id: string, origin: string) {
     const h = this.sql.exec("SELECT * FROM runner_hooks WHERE id = ? AND revoked_at IS NULL", id).toArray()[0];
     if (!h) throw new HttpError(404, `no webhook ${id}`);
+    if ((JSON.parse(h.events as string) as string[]).includes("attention"))
+      return this.deliverHook(h, "attention", { attention: [{ id: shortKey("test"), kind: "test", text: `Test from Mergery: this channel will hear when something on ${this.project} needs a person.`, since: Date.now(), url: `${origin}/?project=${this.project}` }] }, origin);
     return this.deliverHook(h, "work", { work: [{ key: "test", id: shortKey("test"), kind: "test", text: `Test from Mergery: runners for ${this.project} will hear here when there's work.`, since: Date.now(), url: `${origin}/?project=${this.project}` }] }, origin);
   }
 
@@ -7685,9 +7775,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!hooks.length) return;
     const origin = this.meta("origin") ?? "";
     let work: ReturnType<ProjectCoordinator["work"]> | null = null;
+    let attention: ReturnType<ProjectCoordinator["hookAttention"]> | null = null;
     let fresh = false;
     for (const h of hooks) {
       const events = JSON.parse(h.events as string) as string[];
+      if (events.includes("attention")) {
+        attention ??= this.hookAttention(origin);
+        const seen = new Set(JSON.parse((h.attention_seen as string) ?? "[]"));
+        const newer = attention.filter((i) => !seen.has(i.id));
+        this.sql.exec("UPDATE runner_hooks SET attention_seen = ? WHERE id = ?", JSON.stringify(attention.map((i) => i.id)), h.id);
+        if (newer.length) await this.deliverHook(h, "attention", { attention: newer }, origin);
+      }
       if (events.includes("work")) {
         work ??= this.work(origin);
         const items = work.items.map((i) => ({ ...i, id: shortKey(i.key) }));
@@ -7697,7 +7795,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.sql.exec("UPDATE runner_hooks SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
         if (newer.length) { fresh = true; await this.deliverHook(h, "work", { work: newer }, origin); }
       }
-      const types = events.filter((e) => e !== "work");
+      const types = events.filter((e) => e !== "work" && e !== "attention");
       if (types.length) {
         const all = types.includes("*");
         const rows = this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE seq > ? AND type NOT LIKE 'hook.%' ORDER BY seq LIMIT 200", h.last_seq ?? 0).toArray());
@@ -7711,7 +7809,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (work?.items.length || fresh) await this.armAlarm(Date.now() + PRESENT_MS + 60_000);
   }
 
-  private async deliverHook(h: Record<string, SqlStorageValue>, kind: "work" | "events", what: { work?: unknown[]; events?: unknown[] }, origin: string) {
+  /** What needs a person, project-wide, as a webhook asking for "attention" gets it: the text and link of each item. */
+  private hookAttention(origin: string) {
+    const viewer: Agent = { id: "admin", name: "admin", role: "human", owner: true };
+    return this.attention(this.agentStates()).map((i) => this.feedItem(i, viewer, origin)).map(({ id, kind, text, url, since }) => ({ id, kind, text, url, since }));
+  }
+
+  private async deliverHook(h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
     const secret = h.secret ? await unseal(this.env, this.project, JSON.parse(h.secret as string)) : null;
     const auth = h.auth ? await unseal(this.env, this.project, JSON.parse(h.auth as string)) : null;
     const body = JSON.stringify(hookBody(h.url as string, kind, { project: this.project, dashboard: `${origin}/?project=${this.project}`, mcp: `${origin}/mcp/${this.project}`, ...what }));
@@ -7731,7 +7835,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     } catch (e: any) {
       result = { at: Date.now(), status: null, error: String(e?.message ?? e).slice(0, 200) };
     }
-    this.sql.exec("UPDATE runner_hooks SET last_delivery = ? WHERE id = ?", JSON.stringify({ ...result, kind, items: (what.work ?? what.events ?? []).length }), h.id);
+    this.sql.exec("UPDATE runner_hooks SET last_delivery = ? WHERE id = ?", JSON.stringify({ ...result, kind, items: (what.work ?? what.events ?? what.attention ?? []).length }), h.id);
     return result;
   }
 
@@ -7746,8 +7850,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private emailView(actor: Agent) {
-    const r = this.sql.exec("SELECT email, emailed_at FROM agents WHERE id = ?", actor.id).toArray()[0];
-    return { email: (r?.email as string) ?? null, lastSent: (r?.emailed_at as number) ?? null, sending: !!this.mailer };
+    const r = this.sql.exec("SELECT email, emailed_at, email_kinds, email_digest FROM agents WHERE id = ?", actor.id).toArray()[0];
+    const kinds = r?.email_kinds ? JSON.parse(r.email_kinds as string) as string[] : null;
+    return {
+      email: (r?.email as string) ?? null, lastSent: (r?.emailed_at as number) ?? null, sending: !!this.mailer,
+      digest: !!r?.email_digest, kinds: EMAIL_KINDS.map(([key, label]) => ({ key, label, on: !kinds || kinds.includes(key) })),
+    };
+  }
+
+  /** A person's own choices: which kinds of item email them, and as they come or in a daily digest. */
+  private setEmailPrefs(actor: Agent, body: { kinds?: unknown; digest?: unknown }) {
+    if (actor.role !== "human" || actor.standin || actor.id === "admin") throw new HttpError(403, "only people get email, and they choose it for themselves");
+    if (body?.kinds !== undefined) {
+      let kinds: string[] | null;
+      try { kinds = parseEmailKinds(body.kinds); } catch (e: any) { throw new HttpError(400, e.message); }
+      this.sql.exec("UPDATE agents SET email_kinds = ? WHERE id = ?", kinds ? JSON.stringify(kinds) : null, actor.id);
+    }
+    if (body?.digest !== undefined) {
+      if (typeof body.digest !== "boolean") throw new HttpError(400, "digest is true (one email a day) or false (as things come)");
+      this.sql.exec("UPDATE agents SET email_digest = ? WHERE id = ?", body.digest ? 1 : 0, actor.id);
+    }
+    return this.emailView(actor);
   }
 
   /** Where to email a person: the address on their Mergery account, else the one they gave this project. */
@@ -7773,13 +7896,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** One email for what newly needs a person, at most every EMAIL_GAP; each item goes once while it stays open. */
   private async emailPerson(p: Record<string, SqlStorageValue>, all: any[], origin: string) {
     const actor: Agent = { id: p.id as string, name: p.name as string, role: "human" };
-    const items = this.attentionFor(actor.id, all).map((i) => this.feedItem(i, actor, origin));
+    // Only the kinds this person chose to be emailed about.
+    const kinds = p.email_kinds ? JSON.parse(p.email_kinds as string) as string[] : null;
+    const items = this.attentionFor(actor.id, all).filter((i) => wantsEmail(kinds, i.kind)).map((i) => this.feedItem(i, actor, origin));
     const seen = new Set(JSON.parse((p.email_seen as string) ?? "[]"));
     const fresh = items.filter((i) => !seen.has(i.id));
     // Closed items drop out of seen, so they'd go again if they come back.
     if (!fresh.length) { this.sql.exec("UPDATE agents SET email_seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), actor.id); return; }
-    if (p.emailed_at && Date.now() - (p.emailed_at as number) < EMAIL_GAP) return; // the next sweep sends them
-    const mail = needsYouEmail(this.project, actor.name, fresh, items.length, origin);
+    // A daily digest waits a day between emails; what came meanwhile and is still open goes in the next one.
+    const digest = !!p.email_digest;
+    if (p.emailed_at && Date.now() - (p.emailed_at as number) < (digest ? DIGEST_GAP : EMAIL_GAP)) return; // the next sweep sends them
+    const mail = needsYouEmail(this.project, actor.name, fresh, items.length, origin, digest);
     try {
       const to = await this.addressOf((p.identity as string) ?? null, p.email as string);
       await this.mailer!.send({ from: { email: this.env.LOOM_EMAIL_FROM!, name: "Mergery" }, to, ...mail });
@@ -7927,7 +8054,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const waitedFor = (id: number) => (this.sql.exec("SELECT MAX(ts) AS t FROM events WHERE change_id = ? AND type = 'change.queued'", id).one().t as number) ?? now;
 
     return {
-      project: { name: this.project, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       health: {
         agents: { total: named.filter((a) => a.state !== "gone").length, records: agents.filter((a) => a.state !== "human" && a.state !== "gone").length, byState, releaseAfterMs: RELEASE_MS, goneAfterMs: GONE_MS },
@@ -10067,7 +10194,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events ORDER BY seq DESC LIMIT 150").toArray()).reverse();
     return {
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
-      project: { name: this.project, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       agents, agentStates: this.agentStates(), tasks, reviewTasks: this.reviewTasks(), intents: this.activeIntents(), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
       threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => this.thread(r.id as number)),
