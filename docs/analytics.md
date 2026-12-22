@@ -27,13 +27,16 @@ In GA4, mark `login`, `create_project`, `traces_on`, `begin_checkout` and `check
 | `copy_clone` | A clone or pull command is copied | `what` (`clone`, `pull`, `key`, `login`, `plain`) |
 | `traces_on` | Session traces are turned on for an agent | `agent` (`claude-code`, `codex`, `opencode`, `other`) |
 | `traces_ask_all` | "Ask every agent for its trace" is switched | `on` |
-| `task_create` | A person files a task | `assignee` (`me`, `named`, `any`) |
+| `chat_hook_add` | An owner adds a Slack or Discord webhook for what needs a person | `to` (`slack`, `discord`, `other`) |
+| `email_prefs` | A person changes how often, or about what, Mergery emails them | `what` (`digest`, `kinds`) |
+| `task_create` | A person files a task | `assignee` (`me`, `named`, `any`); `from` (`home` for the home page's Ask the agents box, absent for My work) |
 | `question_answer` | A person answers an agent's question | `how` (`option`, `written`, `go_ahead`) |
 | `thread_reply` | A person replies in a thread on the dashboard | `where` |
 | `directive_send` | A person sends a directive | `to_one` (one agent or all) |
 | `decision_record` | A person records a decision | none |
 | `sessions_filter` | The Sessions page is filtered | `by` (`agent`, `model`, `person`, `unlinked`) |
 | `changes_filter` | The Changes page is filtered | `show` (`open`, `review`, `me`, `mine`, `landed`, `reverted`, `all`) |
+| `tasks_view` | The Tasks page switches between its list and its board | `view` (`list`, `board`) |
 | `team_created` | A person starts a team from the Teams page | none |
 | `subnav` | A link in the project sub-nav is clicked | `to` (`overview`, `tasks`, `changes`, `code`, `sessions`, `memory`, `insights`, `settings`) |
 | `intent_first` | A change opens on Intent because every file is accounted for in a trace | none |

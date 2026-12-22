@@ -27,11 +27,12 @@ To keep each agent's session log with its changes, add [`public/trace-hook.mjs`]
 In the project's **Settings → Runners**, an owner adds a webhook. Mergery posts to it:
 
 - `work`: new items on the work list, each sent once while it stays open.
+- `attention`: new items under Needs a person (questions, approvals, reviews and tasks waiting on someone, stuck work), each sent once while it stays open. **Settings → Integrations → Slack or Discord** adds one of these.
 - Event types, such as `change.merged`, or `*` for every event.
 
 Each delivery is signed: `x-loom-signature: sha256=<hex HMAC-SHA256 of the body>`, with the secret shown when the webhook is added. An optional `authorization` value is sent as that header, kept encrypted, so a webhook can call an API that needs a token.
 
-A webhook pointed at GitHub's `https://api.github.com/repos/<owner>/<repo>/dispatches` is sent as a `repository_dispatch` event (`event_type: loom.work`), so a workflow starts on it.
+A webhook pointed at GitHub's `https://api.github.com/repos/<owner>/<repo>/dispatches` is sent as a `repository_dispatch` event (`event_type: loom.work`), so a workflow starts on it. One pointed at a Slack incoming webhook (`https://hooks.slack.com/services/…`) or a Discord channel webhook (`https://discord.com/api/webhooks/…`) is sent as a chat message: a line per item with its link, and a link to the dashboard.
 
 Over HTTP: `POST /api/projects/<project>/hooks {"url", "events": ["work"], "authorization"?}`, `GET /hooks`, `POST /hooks/<id>/test`, `DELETE /hooks/<id>`.
 
