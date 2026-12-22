@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, otlpSpanId, parseTrace, promptOf, redact, toOtlp, traceLimits } from "../src/traces.ts";
+import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, otlpSpanId, parseTrace, promptOf, redact, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -327,4 +327,26 @@ test("intent: Mergery's own calls read as plain lines, even when the preview was
   assert.equal(loomLine("ask_human", '{"taskId":3,"question":"Must it be exact? Sliding log or…'), "Asked a person: “Must it be exact? Sliding log or…”");
   assert.equal(loomLine("review_change", '{"changeId":4,"verdict":"request_changes"}'), "Reviewed change #4: request changes");
   assert.equal(loomLine("run_checks", "{}"), "Ran the project's checks");
+});
+
+test("stated intent: the agent's plan, a reason per file and its summary, with no trace", () => {
+  const acts = statedIntent({
+    intents: [{ paths: '["src/db.js","src/api.js"]', description: "Trim titles where they are saved", created_at: 10 }, { paths: '["README.md"]', description: "", created_at: 20 }],
+    explained: { "src/db.js": "Trim before insert so every caller is covered" },
+    paths: ["src/db.js", "src/api.js"],
+    summary: "Titles are trimmed before saving.\n\n## What changed\n- db.js",
+    changeId: 7, submittedAt: 30, agentName: "ada",
+  });
+  assert.deepEqual(acts.map((a) => [a.kind, a.what, a.why ?? null, !!a.bookkeeping]), [
+    ["loom", "Planned to change src/db.js, src/api.js", "Trim titles where they are saved", false],
+    ["loom", "Planned to change README.md", null, true],
+    ["edit", "src/db.js", "Trim before insert so every caller is covered", false],
+    ["loom", "Submitted change #7", "Titles are trimmed before saving.", false],
+  ]);
+  assert.ok(acts.every((a) => a.stated && !("trace" in a) && a.agentName === "ada"));
+  assert.deepEqual(acts.map((a) => a.seq), [1, 2, 3, 4], "each has its own number, so the page can link to it");
+  // A file a trace already shows being edited isn't stated twice.
+  const traced = statedIntent({ intents: [], explained: { "src/db.js": "why" }, paths: ["src/db.js"], summary: null, changeId: 7, submittedAt: 30, traced: ["/w/src/db.js"] });
+  assert.deepEqual(traced.map((a) => a.what), ["Submitted change #7"]);
+  assert.equal(traced[0].bookkeeping, true, "a submit with no summary only keeps the books");
 });

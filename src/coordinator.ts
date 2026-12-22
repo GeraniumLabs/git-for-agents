@@ -28,7 +28,7 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, sha256 as digestOf, typeOf } from "./attachments";
-import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, statedIntent, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
@@ -2735,7 +2735,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Who already knows this code, so the author can ask them to review it.
     const traceAsk = this.traceAsk(actor, id);
     const hint = summaryHint(body.summary);
-    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}) };
+    const explainHint = this.unexplainedHint(id);
+    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
@@ -2784,7 +2785,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
     const hint = body.summary != null ? summaryHint(body.summary) : null;
-    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}) };
+    const explainHint = this.unexplainedHint(id);
+    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   /**
@@ -10114,15 +10116,36 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (people.has(r.reviewer as string)) person.push({ kind: "review", text: `${r.verdict === "approve" ? "approved" : "requested changes"}${r.body ? `: ${r.body}` : ""}`, at: r.created_at, by: r.reviewer, byName: this.agentName(r.reviewer as string) });
     }
     person.sort((x, y) => (x.at ?? 0) - (y.at ?? 0));
+    // What the agent told Mergery itself: its plan, why each file is in the change, and what it submitted. Every change has
+    // some of this, so the Intent view works with no session trace; a trace pins acts to steps, these are marked stated.
+    const stated = statedIntent({
+      intents: this.sql.exec("SELECT paths, description, reasons, created_at FROM intents WHERE task_id = ? AND agent_id = ? ORDER BY id", ch.task_id, ch.agent_id).toArray() as any[],
+      explained: this.explainedFor(ch), paths, summary: ch.summary as string | null, changeId: id, submittedAt: ch.created_at as number, agentName: this.agentName(ch.agent_id as string) ?? undefined,
+      traced: agent.filter((a) => a.kind === "edit").flatMap((a) => a.files as string[]),
+    });
+    const plans = stated.filter((a) => a.what.startsWith("Planned"));
+    agent.unshift(...plans);
+    agent.push(...stated.filter((a) => !plans.includes(a)));
     return {
-      change: id, title: ch.title, summary: ch.summary, paths,
+      change: id, title: ch.title, summary: ch.summary, paths, traced: traces.length > 0,
       task: { id: task.id, title: task.title, description: task.description, by: task.created_by, byName: task.created_by ? this.agentName(task.created_by as string) : null, byPerson: people.has(task.created_by as string), from: this.taskFrom(task).from },
       // The person the change's agent worked for when it was submitted.
       directedBy: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id))?.login ?? null,
       person, agent,
       evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id), person: this.humanRef(this.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
-      unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
+      unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && (a.why || a.trace) && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
     };
+  }
+
+  /** The files of a change that neither a trace nor the author's own words explain, for a nudge at submit. */
+  private unexplainedHint(id: number): string | null {
+    const ch = this.change(id);
+    const why = this.explainedFor(ch);
+    const files = (ch.files as FileChange[]).map((f) => f.path);
+    const missing = files.filter((p) => !why[p]);
+    if (files.length < 2 || !missing.length) return null;
+    const shown = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ` and ${missing.length - 5} more` : "");
+    return `${missing.length} of ${files.length} files have no reason a reviewer can read in the Intent view (${shown}). Add one line each with update_change {changeId: ${id}, explanations: {path: why}}: what you changed there and why.`;
   }
 
   /** Check a trace's stored log still matches the fingerprint taken when it arrived. */
