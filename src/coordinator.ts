@@ -393,6 +393,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // A webhook asking for "attention": the Needs a person items it was already sent.
       "ALTER TABLE runner_hooks ADD COLUMN attention_seen TEXT",
       "ALTER TABLE projects ADD COLUMN org TEXT",
+      // Archived projects are kept but don't count against their account's plan.
+      "ALTER TABLE projects ADD COLUMN archived INTEGER DEFAULT 0",
       "ALTER TABLE agents ADD COLUMN via_org INTEGER DEFAULT 0",
       // Agent teams: which team a task or change belongs to, and when a team task last opened to the team.
       "ALTER TABLE tasks ADD COLUMN team INTEGER",
@@ -936,8 +938,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** The registry's projects under an account: a person's own (outside any org), or an org's (org:<slug>). */
   private ownedBy(account: string) {
     return account.startsWith("org:")
-      ? this.sql.exec("SELECT name, jurisdiction, private FROM projects WHERE org = ?", account.slice(4)).toArray()
-      : this.sql.exec("SELECT name, jurisdiction, private FROM projects WHERE owner = ? AND org IS NULL", account.toLowerCase()).toArray();
+      ? this.sql.exec("SELECT name, jurisdiction, private, archived FROM projects WHERE org = ?", account.slice(4)).toArray()
+      : this.sql.exec("SELECT name, jurisdiction, private, archived FROM projects WHERE owner = ? AND org IS NULL", account.toLowerCase()).toArray();
   }
 
   /**
@@ -1245,14 +1247,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const login = (url.searchParams.get("login") ?? "").toLowerCase();
         return json({
           approved: !!this.sql.exec("SELECT 1 FROM creators WHERE login = ?", login).toArray().length,
-          owns: this.ownedBy(url.searchParams.get("account") ?? login).length,
-          ownsPrivate: this.ownedBy(url.searchParams.get("account") ?? login).filter((p) => p.private).length,
+          owns: this.ownedBy(url.searchParams.get("account") ?? login).filter((p) => !p.archived).length,
+          ownsPrivate: this.ownedBy(url.searchParams.get("account") ?? login).filter((p) => p.private && !p.archived).length,
         });
       }
       // How many private projects the account that owns this one has, for its plan's limit.
       if (m === "GET" && b === "private-count") {
         const p = this.sql.exec("SELECT owner, org FROM projects WHERE name = ?", url.searchParams.get("name")).toArray()[0];
-        return json({ count: p ? this.ownedBy(p.org ? `org:${p.org}` : String(p.owner ?? "")).filter((x) => x.private).length : 0 });
+        return json({ count: p ? this.ownedBy(p.org ? `org:${p.org}` : String(p.owner ?? "")).filter((x) => x.private && !x.archived).length : 0 });
+      }
+      // Whose a project is, and the Worker's changes to it: archived or not, and handing it to another person.
+      if (b === "project-account") {
+        const name = String(body.name ?? url.searchParams.get("name") ?? "");
+        const p = this.sql.exec("SELECT name, owner, org, archived, private FROM projects WHERE name = ?", name).toArray()[0];
+        if (!p) throw new HttpError(404, `no project ${name}`);
+        if (m === "POST" && body.archived !== undefined) this.sql.exec("UPDATE projects SET archived = ? WHERE name = ?", body.archived ? 1 : 0, name);
+        if (m === "POST" && body.owner) {
+          if (p.org) throw new HttpError(409, `${name} belongs to ${p.org}`);
+          this.sql.exec("UPDATE projects SET owner = ? WHERE name = ?", String(body.owner).toLowerCase(), name);
+        }
+        const r = this.sql.exec("SELECT name, owner, org, archived, private FROM projects WHERE name = ?", name).one();
+        return json({ name, owner: r.owner ?? null, org: r.org ?? null, archived: !!r.archived, private: !!r.private });
       }
       // Organizations, their people and invites, and people's own settings (src/orgs.ts).
       if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person", "email-invites", "invite-mail", "mail-optout"].includes(b)) {
@@ -1469,6 +1484,19 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (need !== "watch" && !actor.standin.scopes.includes(need)) throw new HttpError(403, `this stand-in key doesn't have the "${need}" right (${SCOPES[need].toLowerCase()}); ${actor.name} can grant it in Settings`);
       if (need !== "watch") this.standinActs.set(req, { id: actor.standin.id, name: actor.standin.name, person: actor.id, action: `${m} /${parts.join("/")}` });
     }
+    // An archived project is read-only: everything stays readable, and only an owner's unarchive or delete changes it.
+    const archived = this.archived;
+    if (archived && m !== "GET" && a !== "archive" && !(a === "project" && m === "DELETE") && !(m === "POST" && (a === "ask" || a === "git-credential"))) {
+      throw new HttpError(403, `${this.project} is archived, so it's read-only; an owner can unarchive it in Settings`);
+    }
+    if (a === "archive" && m === "POST") {
+      ownerOnly("archive or unarchive the project");
+      return json(this.setArchived(actor, body.archived !== false));
+    }
+    if (a === "transfer" && m === "POST") {
+      ownerOnly("hand the project to someone else");
+      return json(this.transferTo(actor, String(body.login ?? "")));
+    }
     if (a === "tasks" && b && !c && m === "DELETE") {
       ownerOnly("delete tasks");
       return json(await this.deleteTask(actor, Number(b)));
@@ -1578,6 +1606,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "settings" && m === "POST") {
       ownerOnly("change settings");
+      if (body.displayName !== undefined) this.setDisplayName(actor, body.displayName);
       if (body.requiredApprovals !== undefined) this.setMeta("required_approvals", String(body.requiredApprovals));
       if (body.protectedPaths !== undefined) this.setMeta("protected_paths", JSON.stringify(body.protectedPaths));
       if (body.noReviewPaths !== undefined) this.setNoReviewPaths(actor, body.noReviewPaths);
@@ -1595,7 +1624,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!["weighted", "count"].includes(body.approvalMode)) throw new HttpError(400, "approvalMode is weighted or count");
         this.setMeta("approval_mode", body.approvalMode);
       }
-      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
+      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
     }
     if (a === "import" && b === "issues" && m === "POST") {
       ownerOnly("import issues");
@@ -3440,7 +3469,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       await this.armAlarm(this.mergingSince! + MERGE_LOCK_MS);
       return;
     }
-    if (this.meta("frozen")) return;
+    if (this.meta("frozen") || this.archived) return;
     const passStarted = Date.now();
     this.mergingSince = passStarted;
     try {
@@ -3470,7 +3499,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
           // and 13:35Z, a few one-change passes in a row, every merge cut off). Start the next one from main alone.
           this.mainSeed = null;
         }
-        if (this.meta("frozen")) break;
+        if (this.meta("frozen") || this.archived) break;
       }
     } finally {
       if (this.mergingSince === passStarted) this.mergingSince = null;
@@ -6755,6 +6784,51 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.emit("paths.no_review", { actor: actor.id, data: { paths } });
   }
 
+  /** The name people see for the project. Its id (in links, git URLs and agents' config) never changes. */
+  private get displayName(): string | null {
+    return this.meta("display_name");
+  }
+
+  private setDisplayName(actor: Agent, v: unknown) {
+    const to = v == null ? "" : String(v).replace(/\s+/g, " ").trim();
+    if (to.length > 80) throw new HttpError(400, "a display name is at most 80 characters");
+    const from = this.displayName;
+    if ((from ?? "") === to) return;
+    this.setMeta("display_name", to || null);
+    this.emit("project.renamed", { actor: actor.id, data: { from, to: to || null, id: this.project } });
+  }
+
+  /** Set when an owner archived the project: who and when. */
+  private get archived(): { at: number; by: string; byName: string | null } | null {
+    const v = this.meta("archived");
+    return v ? JSON.parse(v) : null;
+  }
+
+  private setArchived(actor: Agent, on: boolean) {
+    if (on === !!this.archived) return { archived: this.archived };
+    if (on) {
+      this.setMeta("archived", JSON.stringify({ at: Date.now(), by: actor.id, byName: actor.name }));
+      this.emit("project.archived", { actor: actor.id, data: {} });
+    } else {
+      this.setMeta("archived", null);
+      this.emit("project.unarchived", { actor: actor.id, data: {} });
+      this.ctx.waitUntil(this.armAlarm(Date.now() + 1000).catch(() => {}));
+    }
+    return { archived: this.archived };
+  }
+
+  /** Hand the project to one of its people: they become an owner. The Worker moves the account it counts against. */
+  private transferTo(actor: Agent, login: string) {
+    const l = login.trim().replace(/^@/, "").toLowerCase();
+    if (!l) throw new HttpError(400, "give the GitHub login of the person to hand it to");
+    if (this.meta("org")) throw new HttpError(409, `${this.project} belongs to ${this.meta("org")}; its owners own it. Move it out of the organization first`);
+    const row = this.sql.exec("SELECT id, name, owner FROM agents WHERE role = 'human' AND identity = ?", `github:${l}`).toArray()[0];
+    if (!row) throw new HttpError(404, `${login} isn't in ${this.project}; add them under People first, then hand it over`);
+    if (!row.owner) this.sql.exec("UPDATE agents SET owner = 1 WHERE id = ?", row.id);
+    this.emit("project.transferred", { actor: actor.id, to: row.id as string, data: { login: row.name, from: actor.name } });
+    return { login: row.name, members: this.members() };
+  }
+
   private protect(actor: Agent, paths: string[]) {
     this.setMeta("protected_paths", JSON.stringify(paths.map(normalizePattern)));
     this.emit("paths.protected", { actor: actor.id, data: { paths: this.protectedPaths } });
@@ -7366,7 +7440,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const last = this.sql.exec("SELECT id, title, updated_at, checks FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 1").toArray()[0];
     const lastChecks = last?.checks ? JSON.parse(last.checks as string) : null;
     return {
-      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"),
+      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"), displayName: this.displayName, archived: !!this.archived,
       items,
       summary: {
         needsYou: items.filter((i) => i.kind !== "stuck").length,
@@ -7918,7 +7992,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const waitedFor = (id: number) => (this.sql.exec("SELECT MAX(ts) AS t FROM events WHERE change_id = ? AND type = 'change.queued'", id).one().t as number) ?? now;
 
     return {
-      project: { name: this.project, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       health: {
         agents: { total: named.filter((a) => a.state !== "gone").length, records: agents.filter((a) => a.state !== "human" && a.state !== "gone").length, byState, releaseAfterMs: RELEASE_MS, goneAfterMs: GONE_MS },
@@ -10058,7 +10132,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events ORDER BY seq DESC LIMIT 150").toArray()).reverse();
     return {
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
-      project: { name: this.project, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       agents, agentStates: this.agentStates(), tasks, reviewTasks: this.reviewTasks(), intents: this.activeIntents(), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
       threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => this.thread(r.id as number)),
