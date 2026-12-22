@@ -35,6 +35,13 @@ test("login setup stops first when MERGERY_KEY is missing", () => {
   assert.equal(lines.length, 5);
 });
 
+test("login covers every host given, once each", () => {
+  const c = loginCommands("https://mergery.dev", "https://acct.artifacts.cloudflare.net/git/loom/todo.git", "https://mergery.dev/git/todo.git", "https://mergery.dev/git/todo-t1-ab12cd.git");
+  assert.match(c, /credential\.https:\/\/acct\.artifacts\.cloudflare\.net\.helper ""/);
+  assert.match(c, /credential\.https:\/\/mergery\.dev\.useHttpPath true/);
+  assert.equal(c.split(" &&\n").length, 9);
+});
+
 test("the helper reads MERGERY_KEY, then the older LOOM_KEY, then git config", () => {
   assert.match(helperCommand("https://mergery.dev"), /\$\{MERGERY_KEY:-\$\{LOOM_KEY:-\$\(git config mergery\.key\)\}\}/);
 });

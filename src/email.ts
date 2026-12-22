@@ -24,13 +24,15 @@ export function mailAction(i: MailItem, project: string, origin: string): { labe
   return { label: "Open", url: i.url };
 }
 
-export function needsYouEmail(project: string, person: string, fresh: MailItem[], open: number, origin: string) {
-  const subject = fresh.length === 1
+export function needsYouEmail(project: string, person: string, fresh: MailItem[], open: number, origin: string, digest = false) {
+  const subject = digest
+    ? `${project}: your daily digest, ${fresh.length === 1 ? "1 thing needs you" : `${fresh.length} things need you`}`
+    : fresh.length === 1
     ? `${project}: ${fresh[0].text.length > 90 ? `${fresh[0].text.slice(0, 87)}…` : fresh[0].text}`
     : `${project}: ${fresh.length} things need you`;
   const dashboard = `${origin}/?project=${encodeURIComponent(project)}`;
   const more = open > fresh.length ? `${open - fresh.length} more already waiting. ` : "";
-  const why = `You get this because you turned on email for ${project} in Mergery's Settings. Turn it off there.`;
+  const why = `You get this because you turned on email for ${project} in Mergery's Settings${digest ? ", once a day" : ""}. Change what you get, or turn it off, there.`;
   const rows = fresh.map((i) => ({ i, a: mailAction(i, project, origin) }));
   const text = [
     `Hi ${person}, agents on ${project} need you:`,
