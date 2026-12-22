@@ -197,6 +197,8 @@ button.state.ok::before { color: var(--ok); } button.state.warn::before { color:
 
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); vertical-align: middle; }
 .dot.working { background: var(--ok); } .dot.waiting, .dot.paused { background: var(--warn); } .dot.conflict, .dot.quiet { background: var(--bad); }
+/* Not by colour alone: an agent that isn't here is a hollow ring. */
+.dot.away, .dot.gone { background: transparent; box-shadow: inset 0 0 0 2px var(--muted); }
 .q { font-weight: 600; margin: 2px 0; }
 .card.stuck { border-left: 3px solid var(--bad); margin-bottom: 6px; font-size: var(--fs-13); }
 
@@ -583,6 +585,8 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--edge); border-
 .fr-steps li.done b { color: var(--muted); text-decoration: line-through; }
 .fr-tick { flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; border: 1.5px solid var(--edge); display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; }
 .fr-steps li.done .fr-tick { background: var(--ok); border-color: var(--ok); }
+.skip-link { position: absolute; left: 8px; top: -60px; z-index: 100; padding: 8px 14px; border-radius: 6px; background: var(--panel); color: var(--ink); border: 2px solid var(--accent); }
+.skip-link:focus { top: 8px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .tour-projects span { color: var(--muted); font-size: var(--fs-12); }
 .tour-actions { display: flex; gap: 8px; }
@@ -986,7 +990,7 @@ dialog#signin-card::backdrop { background: rgb(20 18 12 / .55); backdrop-filter:
 .set-back { display: none; }
 .set-main { min-width: 0; padding-right: 36px; display: flex; flex-direction: column; }
 .set-main > :not(.set-sec) { order: -1; align-self: flex-start; } /* room for the corner close */
-.set-main > h3.set-title { margin: 0 0 4px; font-size: var(--fs-18); }
+.set-main > h2.set-title, :is(#detail-body, .page-body) .set-main > h2.set-title { margin: 0 0 4px; padding-top: 0; border-top: 0; font-size: var(--fs-18); font-weight: 700; text-transform: none; letter-spacing: 0; color: var(--ink); }
 :is(#detail-body, .page-body) .set-sec h2 { margin-top: 18px; }
 .set-sec.danger h2 { color: var(--bad) !important; }
 .set-sec.danger { margin-top: 28px; }
