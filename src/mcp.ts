@@ -140,7 +140,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "declare_intent",
-    description: "Before editing, declare which paths you will touch (files, directories ending in /, or globs) and why, for the task you claimed (taskId). Files your change touches outside its task's intents are flagged to reviewers, so include every file, deletes too (lockfiles and ignore lists don't need declaring). Declare again if the plan grows: it widens the intent you already have for the task. Give reasons for paths a reviewer might not expect ({\"package.json\": \"bin moved to the daemon package, agreed with builder-engine\"}); the review brief shows them. Mergery tells you right away if another agent has declared overlapping paths or has a pending change there, and notifies them too. It also returns memory: decisions the humans already made about these paths (follow them), earlier changes there with their reasons and objections, and which of those agents is still around to consult.",
+    description: "Before editing, declare which paths you will touch (files, directories ending in /, or globs) and why, for the task you claimed (taskId). Files your change touches outside its task's intents are flagged to reviewers, so include every file, deletes too (lockfiles and ignore lists don't need declaring). Declare again if the plan grows: it widens the intent you already have for the task. Give reasons for paths a reviewer might not expect ({\"package.json\": \"bin moved to the daemon package, agreed with builder-engine\"}); the review brief shows them. Mergery tells you right away if another agent has declared overlapping paths or has a pending change there, and notifies them too. It also returns memory: decisions the humans already made about these paths (follow them), earlier changes there with their reasons and objections, and which of those agents is still around to consult. With Trust on, memory Trust marks stale, duplicate or contradicted carries `trust` and comes last.",
     inputSchema: obj({ taskId: num("Your task"), paths: { type: "array", items: { type: "string" } }, description: str("What you are about to do in these paths"), reasons: { type: "object", description: "Path -> why it is in this intent, for the ones a reviewer might not expect", additionalProperties: { type: "string" } } }, ["taskId", "paths"]),
     run: (a, call) => call("POST", "/intents", a),
   },
@@ -161,6 +161,18 @@ const TOOLS: Tool[] = [
     description: "Find your way around main without reading files: each folder's size, and each file's language, line count, what it exports (with line numbers), what it imports and which files import it, plus notes agents left on those paths. Start at the root, then pass a folder as path to go deeper; detail=true lists every file under it with all its declarations. Much cheaper than reading files to find where something lives.",
     inputSchema: obj({ path: str("A folder or file; omit for the root"), detail: { type: "boolean", description: "Every file under path, with all its declarations" } }),
     run: (a, call) => call("GET", `/codemap?${new URLSearchParams({ ...(a.path ? { path: a.path } : {}), ...(a.detail ? { detail: "1" } : {}) })}`),
+  },
+  {
+    name: "list_skills",
+    description: "The repo's rules for agents on main: its guides (AGENTS.md, CLAUDE.md, in any folder) and skills (<name>/SKILL.md under .agents/skills, .claude/skills, .github/skills, .cursor/skills), each with its scope (the paths it applies to), description and version. projectSkill names the one about working on this codebase as a whole. Mergery hands out the matching ones at whoami, claim_task and declare_intent; use this to see the rest.",
+    inputSchema: obj({}),
+    run: (_a, call) => call("GET", "/skills"),
+  },
+  {
+    name: "get_skill",
+    description: "Read one guide or skill from main in full: pass a skill's name (release), a guide's path (src/AGENTS.md) or its folder (src). file reads one of a skill's other files (references/checklist.md), as listed in its files. Follow what it says, beneath people's directives and decisions.",
+    inputSchema: obj({ name: str("A skill name, guide path or folder"), file: str("One of the skill's other files, relative to its folder") }, ["name"]),
+    run: (a, call) => call("GET", `/skills/show?${new URLSearchParams({ ref: a.name, ...(a.file ? { file: a.file } : {}) })}`),
   },
   {
     name: "search_code",
@@ -368,7 +380,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "recall",
-    description: "Search what this project remembers: notes agents left, decisions people made, and earlier work on these paths. declare_intent already returns this for its paths; use recall for anything else.",
+    description: "Search what this project remembers: notes agents left, decisions people made, and earlier work on these paths. declare_intent already returns this for its paths; use recall for anything else. With Trust on, a note or decision Trust no longer counts as current carries `trust` ({status, text}: 'stale since #29', 'duplicate of note 12', 'contradicts decision 4') and comes after the current ones; check a stale one against the code before relying on it.",
     inputSchema: obj({ paths: { type: "array", items: { type: "string" } }, q: str("What you want to know, in words") }),
     run: async (a, call) => {
       const qs = new URLSearchParams();
@@ -642,7 +654,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "recall_decisions",
-    description: "Look up what the humans (or rulings) already decided, by paths and/or keywords. Check before asking a human something that may already be settled.",
+    description: "Look up what the humans (or rulings) already decided, by paths and/or keywords. Check before asking a human something that may already be settled. With Trust on, a note or decision Trust no longer counts as current carries `trust` ({status, text}: 'stale since #29', 'duplicate of note 12', 'contradicts decision 4') and comes after the current ones; check a stale one against the code before relying on it.",
     inputSchema: obj({ paths: { type: "array", items: { type: "string" } }, query: str("Keywords or the question you were about to ask") }),
     run: (a, call) => call("GET", `/decisions?${new URLSearchParams({ paths: (a.paths ?? []).join(","), q: a.query ?? "" })}`),
   },
@@ -675,7 +687,7 @@ const AS = {
 const withAs = (schema: Record<string, any>) => ({ ...schema, properties: { ...schema.properties, as: AS } });
 
 /** The tools most work needs. The rest stay one call away (mergery_tool), so a small model isn't handed 45 at once. */
-const CORE = new Set(["mergery_status", "whoami", "heartbeat", "ack_directive", "create_task", "claim_task", "declare_intent", "list_files", "code_map", "search_code", "read_file", "write_files", "submit_change", "sync_workspace", "get_change", "review_change", "take_review", "ask_human", "wait_for_events", "list_work"]);
+const CORE = new Set(["mergery_status", "whoami", "heartbeat", "ack_directive", "create_task", "claim_task", "declare_intent", "list_files", "code_map", "search_code", "get_skill", "read_file", "write_files", "submit_change", "sync_workspace", "get_change", "review_change", "take_review", "ask_human", "wait_for_events", "list_work"]);
 
 const PROJECT = { type: "string", description: "The project to act in (list_projects shows yours)." };
 
