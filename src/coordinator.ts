@@ -31,6 +31,7 @@ import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, s
 import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
+import { searchWords } from "./search";
 import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
@@ -47,7 +48,7 @@ import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBud
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
-import { RULE_PATTERNS, buildSkillIndex, isRuleFile, summary as skillSummary, type SkillIndex } from "./reposkills";
+import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -382,6 +383,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE threads ADD COLUMN default_answer TEXT",
       "ALTER TABLE threads ADD COLUMN deadline INTEGER",
       "ALTER TABLE changes ADD COLUMN intent_check TEXT",
+      // Repo skill lint (task 38): {head, findings} when the change touches a guide or skill, else NULL.
+      "ALTER TABLE changes ADD COLUMN skill_lint TEXT",
       "ALTER TABLE projects ADD COLUMN owner TEXT",
       "ALTER TABLE projects ADD COLUMN hidden INTEGER DEFAULT 0",
       "ALTER TABLE agents ADD COLUMN email TEXT",
@@ -594,6 +597,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
         created_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS deliverable_reviews_task ON deliverable_reviews (task_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS review_requests_open ON review_requests (status, reviewer);
+      CREATE TABLE IF NOT EXISTS skill_seen (
+        agent_id TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent_id, path));
       CREATE INDEX IF NOT EXISTS events_actor ON events (actor, ts);
       CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
       CREATE INDEX IF NOT EXISTS events_to ON events (to_agent, seq);
@@ -1119,6 +1124,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       symbols: c.symbols ? JSON.parse(c.symbols as string) : {},
       checks: c.checks ? JSON.parse(c.checks as string) : null,
       intent_check: c.intent_check ? JSON.parse(c.intent_check as string) : null,
+      skill_lint: c.skill_lint ? JSON.parse(c.skill_lint as string) : null,
       explained: c.explained ? JSON.parse(c.explained as string) : {},
     } as any;
   }
@@ -1427,8 +1433,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
       if (a === "skills" && !b) {
         const index = await this.skillIndex();
-        return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, entries: index.entries.map(skillSummary) });
+        // The project skill first: the one about working on this codebase as a whole.
+        const ordered = [...index.entries].sort((x, y) => Number(y.path === index.projectSkill) - Number(x.path === index.projectSkill));
+        return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, projectSkillPath: projectSkillPath(this.project), entries: ordered.map(skillSummary) });
       }
+      if (a === "skills" && b === "usage") return json(await this.skillsUsage());
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
@@ -1642,7 +1651,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, url.origin));
     if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
-    if (a === "me") return json(this.me(actor));
+    if (a === "me") return json(await this.withSkills(actor, this.me(actor), "whoami"));
+    if (a === "skills" && b === "starter" && m === "POST") return json(await this.starterSkillTask(actor));
+    if (a === "skills" && b === "show" && m === "GET") return json(await this.getSkill(actor, url.searchParams.get("ref") ?? url.searchParams.get("name") ?? "", url.searchParams.get("file")));
     // Traces are for the project's people (and its agents, if an owner allows), even on a public project,
     // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
     if (a === "changes" && b && c === "intent" && m === "GET") {
@@ -1732,7 +1743,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "workspaces" && b && c === "commit") return json(await this.commitToWorkspace(actor, b, body));
     if (a === "changes" && !b && m === "POST") return json(await this.submitChange(actor, body));
     if (a === "changes" && b && c === "reviewers" && d === "respond" && m === "POST") return json(this.respondToReview(actor, Number(b), body));
-    if (a === "changes" && b && c === "reviewers" && d === "take" && m === "POST") return json(this.takeReview(actor, Number(b)));
+    if (a === "changes" && b && c === "reviewers" && d === "take" && m === "POST") return json(await this.withReviewSkills(actor, Number(b), this.takeReview(actor, Number(b))));
     if (a === "changes" && b && c === "reviewers" && m === "POST") return json(await this.requestReviewers(actor, Number(b), body));
     if (a === "changes" && b && c === "reviews") return json(await this.review(actor, Number(b), body));
     if (a === "changes" && b && c === "update") return json(await this.updateChange(actor, Number(b), body));
@@ -2288,6 +2299,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       },
       context: resumed ? await this.handoff(taskId) : null,
       memory: await this.taskMemory(taskId, actor.id),
+      skills: await this.skillsForTask(actor, taskId).catch((e) => { console.error("skills", e); return null; }),
       // Whose task this is, and a note to ask first when it isn't from this agent's own person.
       ...origin,
     };
@@ -2366,7 +2378,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       memory.consult.length ? `${memory.consult.map((c) => c.agentName).join(", ")} worked on these files before and is still around: consult them (consult_agent) if their reasons matter to you.` : "",
     ].filter(Boolean).join(" ");
     const outsideTeamScope = this.outsideTeamScope(actor, body.taskId ?? null, added);
-    return { intent: id, paths, ...(had ? { widened: true, added } : {}), overlaps, pendingChanges: pending, memory, advice, ...(outsideTeamScope ? { outsideTeamScope } : {}) };
+    const skills = await this.skillsForWork(actor, { paths, via: "declare_intent", task: body.taskId ?? null }).catch((e) => { console.error("skills", e); return null; });
+    return { intent: id, paths, ...(had ? { widened: true, added } : {}), overlaps, pendingChanges: pending, memory, ...(skills ? { skills } : {}), advice: skills?.entries.length ? `${advice} The repo's rules for these paths are under skills: follow them, beneath people's directives and decisions.` : advice, ...(outsideTeamScope ? { outsideTeamScope } : {}) };
   }
 
   /** A task's open change re-checks which of its files are outside the intent, once the intent grew. */
@@ -2466,6 +2479,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // the helper answers for both hosts, so claim_task's workspace remotes work with the same login.
       ...(origin && remote ? { login: loginCommands(origin, remote, aliasUrl(origin, repo)), plainClone: `git clone ${aliasUrl(origin, repo)} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}` } : {}),
       note: "Read-only, valid for an hour. To change code, claim a task: its workspace is yours to push to.",
+      // The repo's guides and skills, for harnesses that don't look inside the clone (or clone into a subfolder).
+      skills: await this.skillIndex().then((i) => i.entries.map(skillSummary)).catch(() => []),
     };
   }
 
@@ -2723,11 +2738,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
         status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id), baseChangeId)
       .one();
     const id = row.id as number;
-    this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?) WHERE id = ?", body.taskId, id);
+    this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?), skill_lint = ? WHERE id = ?", body.taskId, analysis.skillLint, id);
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
     await this.saveContext(id, actor, body, analysis.patch, analysis.head, analysis.snapshot);
     await this.checkChangeIntent(id, analysis.patch);
     this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}) } });
+    this.lintNotice(id, body.taskId, actor.id, analysis.skillLint);
     // A reviewer can find the change, approve it and the queue land it while
     // the context is saved; then there's nothing left to ask for or enqueue.
     const current = this.change(id).status;
@@ -2766,8 +2782,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const status = (this.requiredApprovals > 0 && !this.skipsReview(analysis.files)) || this.guardedFiles(analysis.files).length || this.openContest(ch.task_id) || this.personApproves(id) ? "review" : "queued";
     this.adoptIntents(ch.task_id, ch.agent_id, analysis.files);
     const explained = { ...ch.explained, ...explanationsOf(body.explanations) };
-    this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, updated_at = ? WHERE id = ?",
-      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, Date.now(), id);
+    this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, skill_lint = ?, updated_at = ? WHERE id = ?",
+      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, analysis.skillLint, Date.now(), id);
     // An update (or a sync) without new context keeps what the author said
     // at submit; new context is merged over it, key by key.
     const prev = contextOf((await (await this.context.get(`${this.project}/changes/${id}/context.json`))?.json<{ context?: unknown }>())?.context);
@@ -2776,6 +2792,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.checkChangeIntent(id, analysis.patch);
     const outdated = this.markOutdated(id, analysis.snapshot);
     this.emit("change.updated", { actor: actor.id, task: ch.task_id, change: id, data: { head: analysis.head, files: analysis.files, ...(via ? { via } : {}), ...(outdated.length ? { outdatedThreads: outdated } : {}) } });
+    this.lintNotice(id, ch.task_id, ch.agent_id, analysis.skillLint);
     if (status === "review") {
       if (this.approval(id).ok && !this.openContest(ch.task_id)) {
         await this.maybeEnqueue(id);
@@ -2929,7 +2946,37 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (names.length) { symbols[f.path] = names; symbolBudget -= f.path.length + names.join().length + 8; }
       }
     }
-    return { head, base, files, patch, symbols, snapshot };
+    const skillLint = await this.lintSkills(w, H, files, head);
+    return { head, base, files, patch, symbols, snapshot, skillLint };
+  }
+
+  /**
+   * Lint the guides and skills a change touches, as main would read them with
+   * the change landed. Only when a rule file changed, reading only rule-file
+   * text; a lint that throws never fails the submit (it reports nothing).
+   */
+  private async lintSkills(w: Workspace, H: Map<string, { oid: string }>, changed: FileChange[], head: string): Promise<string | null> {
+    if (!changed.some((f) => isRuleFile(f.path))) return null;
+    try {
+      const paths = [...H.keys()];
+      const files: { path: string; text: string }[] = [];
+      for (const path of paths.filter(lintReads).slice(0, 500)) {
+        const bytes = await w.readBytes(H.get(path)!.oid);
+        if (bytes.byteLength <= MAX_FILE_BYTES) files.push({ path, text: new TextDecoder().decode(bytes) });
+      }
+      const findings = lintRuleFiles(changed.map((f) => f.path), files, paths).slice(0, 100);
+      return JSON.stringify({ head, findings });
+    } catch (e) {
+      console.error("skill lint", e);
+      return null;
+    }
+  }
+
+  /** Tell the author when the lint found errors: a skill harnesses can't load is easy to miss in a green change. */
+  private lintNotice(id: number, task: number, author: string, lint: string | null) {
+    const findings = lint ? (JSON.parse(lint).findings as { level: string }[]) : [];
+    if (findings.some((f) => f.level === "error"))
+      this.emit("skills.lint", { change: id, task, to: author, data: { change: id, findings, advice: "Fix the repo skill errors and push again: harnesses skip a skill whose front matter is missing or whose name doesn't match its folder." } });
   }
 
   private async saveContext(id: number, actor: Agent, body: { summary?: string; context?: any }, patch: string, head?: string, snapshot?: Snapshot) {
@@ -2953,9 +3000,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
       patch: text, context: ctx ? await ctx.json() : null,
       threads: this.reviewThreads(id), brief: this.briefFor(ch, text), attachments: this.attachmentsWhere("change_id = ?", id),
       traceCount: this.traceCount(id),
+      skillLint: this.skillLintOf(ch),
       personAsk: this.personAskFor(id),
       reviewedHeads: this.sql.exec("SELECT reviewer, head, MAX(created_at) AS at FROM reviews WHERE change_id = ? AND COALESCE(vote, 0) = 0 GROUP BY reviewer, head ORDER BY at", id).toArray(),
     };
+  }
+
+  /** The repo skill lint at the change's current head (an out-of-scope push moves the head without linting). */
+  private skillLintOf(ch: any) {
+    return ch.skill_lint?.head === ch.head ? lintView(ch.skill_lint) : null;
   }
 
   /**
@@ -3079,6 +3132,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       sentBack: this.sql.exec("SELECT COUNT(*) AS n FROM reviews WHERE change_id = ? AND verdict = 'request_changes'", ch.id).one().n as number,
       openThreads: this.openBlockingThreads(ch.id),
       intentCheck: ch.intent_check?.head === ch.head ? ch.intent_check : null,
+      skillLint: this.skillLintOf(ch),
     });
     // The deputy cleared it for the humans at this commit (never protected paths or failing checks).
     if (brief.needsPerson && !brief.reasons.some((r) => r.kind === "protected" || (r.kind === "checks" && ch.checks && !ch.checks.ok))
@@ -4999,6 +5053,213 @@ export class ProjectCoordinator extends DurableObject<Env> {
     })().finally(() => { this.skillsBuilding = null; });
     this.skillsCache = await this.skillsBuilding;
     return this.skillsCache;
+  }
+
+  /** Read one file's text on main by path. */
+  private async mainText(path: string): Promise<string | null> {
+    const w = await this.openMain("read");
+    const f = (await w.flatten(await w.head())).get(path);
+    return f ? new TextDecoder().decode(await w.readBytes(f.oid)) : null;
+  }
+
+  private skillsLintCache: { head: string; findings: LintFinding[] } | null = null;
+
+  /** Lint every guide and SKILL.md on main as if all had changed; cached per head. */
+  private async skillsLint(index: SkillIndex): Promise<LintFinding[]> {
+    if (this.skillsLintCache?.head === index.head) return this.skillsLintCache.findings;
+    const w = await this.openMain("read");
+    const flat = await w.flatten(await w.head());
+    const files: { path: string; text: string }[] = [];
+    for (const e of index.entries) {
+      const f = flat.get(e.path);
+      if (f) files.push({ path: e.path, text: new TextDecoder().decode(await w.readBytes(f.oid)) });
+    }
+    const findings = lintRuleFiles(files.map((f) => f.path), files, [...flat.keys()]);
+    this.skillsLintCache = { head: index.head, findings };
+    return findings;
+  }
+
+  /**
+   * The Skills page: every entry with how often it was served and to whom
+   * (from skill.served events), the last merged change that touched it, and
+   * its lint findings.
+   */
+  private async skillsUsage() {
+    const index = await this.skillIndex();
+    const own = projectSkillPath(this.project);
+    const base = { head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, projectSkillPath: own, ownSkill: index.projectSkill === own };
+    if (!index.entries.length) return { ...base, entries: [] };
+    const lint = await this.skillsLint(index).catch((e) => { console.error("skills lint", e); return [] as LintFinding[]; });
+    // Served: one pass over skill.served events (indexed by type), tallied per path and agent.
+    const served = new Map<string, { count: number; last: number; agents: Map<string, { count: number; last: number }> }>();
+    for (const r of this.sql.exec("SELECT ts, actor, data FROM events WHERE type = 'skill.served' ORDER BY seq DESC LIMIT 20000").toArray()) {
+      let path: string | undefined;
+      try { path = JSON.parse(r.data as string)?.path; } catch {}
+      if (!path) continue;
+      const s = served.get(path) ?? { count: 0, last: 0, agents: new Map() };
+      s.count++;
+      s.last = Math.max(s.last, r.ts as number);
+      const a = s.agents.get(r.actor as string) ?? { count: 0, last: 0 };
+      a.count++;
+      a.last = Math.max(a.last, r.ts as number);
+      s.agents.set(r.actor as string, a);
+      served.set(path, s);
+    }
+    // Last change: the newest of the last 300 merged changes whose files include the path.
+    const want = new Set(index.entries.map((e) => e.path));
+    const lastChange = new Map<string, { id: number; title: string; at: number }>();
+    for (const r of this.sql.exec("SELECT id, title, files, updated_at FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 300").toArray()) {
+      let files: FileChange[] = [];
+      try { files = JSON.parse(r.files as string); } catch {}
+      for (const f of files) if (want.has(f.path) && !lastChange.has(f.path)) lastChange.set(f.path, { id: r.id as number, title: (r.title as string) ?? "", at: r.updated_at as number });
+      if (lastChange.size === want.size) break;
+    }
+    return {
+      ...base,
+      entries: index.entries.map((e) => {
+        const s = served.get(e.path);
+        return {
+          ...skillSummary(e), lines: e.lines, files: e.files,
+          lastChange: lastChange.get(e.path) ?? null,
+          lint: lint.filter((f) => f.path === e.path).map(({ level, message }) => ({ level, message })),
+          served: s
+            ? { count: s.count, last: s.last, agentCount: s.agents.size, agents: [...s.agents].sort((x, y) => y[1].last - x[1].last).slice(0, 10).map(([id, a]) => ({ id, name: this.agentName(id), count: a.count, last: a.last })) }
+            : { count: 0, last: null, agentCount: 0, agents: [] },
+        };
+      }),
+    };
+  }
+
+  /**
+   * Hand entries to an agent: each comes with its full text the first time the
+   * agent sees that version (so a returning agent isn't sent the same text on
+   * every call), else a one-line summary and get_skill to read it again.
+   * Records what was served and emits skill.served.
+   */
+  private async serveSkills(actor: Agent, entries: RuleEntry[], via: string, task: number | null, opts: { cap?: number; always?: boolean } = {}) {
+    const cap = opts.cap ?? 16_000;
+    let budget = 48_000;
+    const out: (ReturnType<typeof skillSummary> & { text?: string; truncated?: boolean; seenBefore?: boolean; files?: string[] })[] = [];
+    for (const e of entries) {
+      const seen = this.sql.exec("SELECT version FROM skill_seen WHERE agent_id = ? AND path = ?", actor.id, e.path).toArray()[0]?.version as string | undefined;
+      const fresh = opts.always || seen !== e.version;
+      const row: (typeof out)[number] = { ...skillSummary(e), ...(e.files.length ? { files: e.files } : {}), ...(fresh ? {} : { seenBefore: true }) };
+      if (fresh && budget > 0) {
+        const text = await this.mainText(e.path).catch(() => null);
+        if (text != null) {
+          const max = Math.min(cap, budget);
+          row.text = text.length > max ? `${text.slice(0, max)}\n…` : text;
+          if (text.length > max) row.truncated = true;
+          budget -= row.text.length;
+          this.sql.exec("INSERT INTO skill_seen (agent_id, path, version, at) VALUES (?, ?, ?, ?) ON CONFLICT (agent_id, path) DO UPDATE SET version = excluded.version, at = excluded.at", actor.id, e.path, e.version, Date.now());
+          this.emit("skill.served", { actor: actor.id, task: task ?? undefined, data: { skill: e.name, path: e.path, kind: e.kind, version: e.version.slice(0, 12), via, ...(seen && seen !== e.version ? { changed: true } : {}) } });
+        }
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
+  /** Guides and skills for some paths (an intent) and words (a task). */
+  private async skillsForWork(actor: Agent, work: { paths?: string[]; text?: string; via: string; task: number | null; review?: boolean; project?: boolean }) {
+    if (actor.role === "human" || actor.id === "admin") return null;
+    const index = await this.skillIndex();
+    if (!index.entries.length) return null;
+    // At claim the project skill always comes along (its text only if this agent hasn't read this version).
+    const own = work.project && index.projectSkill ? index.entries.filter((e) => e.path === index.projectSkill) : [];
+    const guides = work.paths?.length ? guidesFor(index, work.paths) : [];
+    const skills = skillsFor(index, { paths: work.paths, text: work.text, review: work.review });
+    const entries = [...new Set([...own, ...guides, ...skills])].slice(0, 8);
+    if (!entries.length) return null;
+    return { head: index.head.slice(0, 12), entries: await this.serveSkills(actor, entries, work.via, work.task), note: "The repo's own rules for this work. People's directives and decisions come first; get_skill reads any of them again, list_skills shows the rest." };
+  }
+
+  /** At claim: skills the task's words pick, and guides and skills for the paths it names or its related tasks' changes touched. */
+  private async skillsForTask(actor: Agent, taskId: number) {
+    const task = this.task(taskId);
+    const text = `${task.title ?? ""}\n${task.description ?? ""}`;
+    const related = readIds((task as any).related ?? "[]").slice(0, 10);
+    const files = related.length
+      ? this.sql.exec(`SELECT files FROM changes WHERE task_id IN (${related.map(() => "?").join(",")}) AND status = 'merged' ORDER BY id DESC LIMIT 10`, ...related).toArray()
+        .flatMap((r) => { try { return (JSON.parse(r.files as string) as FileChange[]).map((f) => f.path); } catch { return []; } })
+      : [];
+    return this.skillsForWork(actor, { paths: [...new Set([...pathsIn(text), ...files])].slice(0, 50), text, via: "claim_task", task: taskId, project: true });
+  }
+
+  /**
+   * whoami: the project skill (.agents/skills/<project>/SKILL.md, else the
+   * root AGENTS.md) in full the first time an agent sees its version, the
+   * root guide too when it's a separate file, and a one-line index of the
+   * rest. A returning agent that read an older version gets a todo line once.
+   */
+  private async withSkills<T extends { todo: string[] }>(actor: Agent, view: T, via: string): Promise<T> {
+    if (actor.role === "human" || actor.id === "admin") return view;
+    const index = await this.skillIndex().catch((e) => { console.error("skills", e); return null; });
+    if (!index?.entries.length) return view;
+    const project = index.projectSkill ? index.entries.find((e) => e.path === index.projectSkill) : undefined;
+    const root = index.entries.find((e) => e.path === "AGENTS.md") ?? index.entries.find((e) => e.path === "CLAUDE.md");
+    const first = [project, root].filter((e, i, a): e is RuleEntry => !!e && a.indexOf(e) === i);
+    for (const e of first) {
+      const seen = this.sql.exec("SELECT version FROM skill_seen WHERE agent_id = ? AND path = ?", actor.id, e.path).toArray()[0]?.version as string | undefined;
+      if (seen && seen !== e.version) view.todo.push(e === project ? `The project skill changed: get_skill ${e.kind === "skill" ? e.name : e.path} (its new text is under skills.project below)` : `The repo's guide ${e.path} changed since you last read it: it's under skills.guide below`);
+    }
+    const served = await this.serveSkills(actor, first, via, null, { cap: 8192 });
+    const [p, g] = [project ? served[first.indexOf(project)] : null, root && root !== project ? served[first.indexOf(root)] : null];
+    return Object.assign(view, {
+      skills: {
+        ...(p ? { project: p } : {}),
+        ...(g ? { guide: g } : {}),
+        index: index.entries.filter((e) => !first.includes(e)).slice(0, 40).map((e) => `${e.kind === "skill" ? e.name : e.path}: ${e.description}`.slice(0, 200)),
+        note: "The repo's rules for agents. skills.project is how to work on this codebase; Mergery hands you the other matching ones at claim_task and declare_intent. get_skill reads one, list_skills lists them. People's directives and decisions come first.",
+      },
+    });
+  }
+
+  /** take_review: the guides for the changed paths and skills marked for review. */
+  private async withReviewSkills<T extends object>(actor: Agent, id: number, view: T): Promise<T> {
+    const ch = this.change(id);
+    const skills = await this.skillsForWork(actor, { paths: (ch.files as FileChange[]).map((f) => f.path), text: `${ch.title ?? ""}`, via: "take_review", task: ch.task_id as number, review: true }).catch(() => null);
+    return skills ? Object.assign(view, { skills }) : view;
+  }
+
+  /** get_skill: one guide or skill's full text at main, or one of a skill's other files. */
+  private async getSkill(actor: Agent, ref: string, file: string | null) {
+    const index = await this.skillIndex();
+    const e = findEntry(index, ref);
+    if (!e) throw new HttpError(404, `no guide or skill called ${JSON.stringify(ref)} on main; list_skills shows what there is`);
+    if (file) {
+      const clean = file.replace(/^\.?\/+/, "");
+      if (clean.split("/").includes("..") || !e.files.includes(clean)) throw new HttpError(404, `${e.name} has no file ${JSON.stringify(file)}; its files: ${e.files.join(", ") || "none"}`);
+      const dir = e.path.slice(0, e.path.length - "SKILL.md".length);
+      const text = await this.mainText(dir + clean);
+      if (text == null) throw new HttpError(404, `${dir + clean} isn't on main`);
+      return { ...skillSummary(e), file: clean, text: text.slice(0, 200_000) };
+    }
+    const served = actor.role === "human" || actor.id === "admin"
+      ? [{ ...skillSummary(e), text: (await this.mainText(e.path)) ?? "" }]
+      : await this.serveSkills(actor, [e], "get_skill", null, { always: true, cap: 200_000 });
+    return { ...served[0], ...(e.files.length ? { files: e.files } : {}) };
+  }
+
+  /**
+   * No project skill yet: draft one from what Mergery knows (README, package
+   * scripts, the check command, top folders) and file it as a task, so an agent
+   * lands it as a change a person approves (rule files are protected).
+   */
+  private async starterSkillTask(actor: Agent) {
+    if (actor.role !== "human" && actor.id !== "admin") throw new HttpError(403, "a person asks for the project skill's first draft");
+    const path = projectSkillPath(this.project);
+    const index = await this.skillIndex();
+    if (index.entries.some((e) => e.path === path)) throw new HttpError(409, `${path} is already on main; edit it with a task like any file`);
+    const open = this.sql.exec("SELECT id FROM tasks WHERE title = ? AND status NOT IN ('merged','done','closed','abandoned') LIMIT 1", "Write the project skill").toArray()[0];
+    if (open) return { task: this.task(open.id as number), existing: true };
+    const w = await this.openMain("read");
+    const flat = await w.flatten(await w.head());
+    const read = async (p: string) => { const f = flat.get(p); return f ? new TextDecoder().decode(await w.readBytes(f.oid)).slice(0, 20_000) : null; };
+    const readme = await read("README.md") ?? await read("readme.md");
+    const draft = starterProjectSkill(this.project, { readme, packageJson: await read("package.json"), check: this.checks?.command ?? null, topFolders: [...new Set([...flat.keys()].filter((p) => p.includes("/") && !p.startsWith(".")).map((p) => p.split("/")[0]))].sort() });
+    const description = `Add \`${path}\`: how to work on this codebase (build and test commands, layout, conventions, folders to leave alone). No keys or join codes. Mergery hands it to every agent at whoami and claim_task, and Codex, Cursor and Copilot read .agents/skills on their own. Keep the front matter's name as \`${this.project}\`. A person approves it.\n\nStart from this draft and fill in what you can check in the code:\n\n\`\`\`markdown\n${draft}\`\`\``;
+    return { task: this.createTask(actor, { title: "Write the project skill", description }), draft };
   }
 
   /** Notes agents left on paths under a folder, so the map carries what they learned. */
@@ -8383,7 +8644,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const total = agents.length;
     const tasks = text ? this.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ? ORDER BY updated_at DESC LIMIT 8", like, num || -1).toArray().map((t) => ({ ...t, assigneeName: this.agentName(t.assignee as string) })) : [];
     const changes = text ? this.sql.exec("SELECT id, title, status, agent_id FROM changes WHERE instr(lower(title), ?) > 0 OR id = ? OR instr(lower(files), ?) > 0 ORDER BY updated_at DESC LIMIT 8", like, num || -1, like).toArray().map((c) => ({ ...c, agentName: this.agentName(c.agent_id as string) })) : [];
-    return { agents: agents.slice(0, limit), total, tasks, changes };
+    // Decisions and agent notes still in force, matched by every word that carries the query.
+    const words = text ? searchWords(text) : [];
+    const all = (expr: string) => words.map(() => `instr(lower(${expr}), ?) > 0`).join(" AND ");
+    const decisions = words.length ? this.decisionRows(`retired_at IS NULL AND ${all("coalesce(question, '') || ' ' || decision || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
+      .map((d: any) => ({ id: d.id, kind: d.kind, question: d.question, decision: d.decision, paths: d.paths, by: d.by, byName: d.byName, task: d.task_id, change: d.change_id, createdAt: d.created_at })) : [];
+    const notes = words.length ? this.noteRows(`retired_at IS NULL AND ${all("text || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
+      .map((n) => ({ id: n.id, kind: n.kind, text: n.text, paths: n.paths, by: n.by, byName: n.byName, task: n.task, change: n.change, createdAt: n.createdAt })) : [];
+    return { agents: agents.slice(0, limit), total, tasks, changes, decisions, notes };
   }
 
   /** One agent, when someone needs to track it down. */
@@ -8777,7 +9045,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (this.env.LOOM_REVIEW_MODEL_URL) return "Claude, through a local stand-in";
     if (saved) return "Claude, with the project's Anthropic key, through AI Gateway";
     if (this.env.ANTHROPIC_API_KEY) return "Claude, with the server's Anthropic key, through AI Gateway";
-    if (this.env.AI) return "Llama 4 Scout on Workers AI, through AI Gateway (no key needed)";
+    if (this.env.AI) return "GLM 5.3 on Workers AI, through AI Gateway (no key needed)";
     return null;
   }
 

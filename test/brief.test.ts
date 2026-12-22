@@ -115,3 +115,15 @@ test("checkHint: a check that ran out of time is the project's to fix, not the c
   assert.match(why!.hint, /600s/);
   assert.equal(checkHint("tests failed", 1, []), null);
 });
+
+test("repo skill lint is an advisory reason: listed with its files, never a person", () => {
+  const files = [f(".agents/skills/ship/SKILL.md")];
+  const plain = buildBrief({ ...base, files });
+  const b = buildBrief({ ...base, files, skillLint: { errors: 1, warnings: 2, findings: [{ path: ".agents/skills/ship/SKILL.md", level: "error" }, { path: "AGENTS.md", level: "warn" }, { path: "AGENTS.md", level: "warn" }] } });
+  const r = b.reasons.find((x) => x.kind === "skills")!;
+  assert.equal(r.text, "Repo skill lint: 1 error, 2 warnings");
+  assert.deepEqual(r.files, [".agents/skills/ship/SKILL.md", "AGENTS.md"]);
+  assert.equal(b.score, plain.score);
+  assert.equal(b.needsPerson, false);
+  assert.ok(!buildBrief({ ...base, files, skillLint: { errors: 0, warnings: 0, findings: [] } }).reasons.some((x) => x.kind === "skills"));
+});

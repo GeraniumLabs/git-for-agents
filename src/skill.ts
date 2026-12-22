@@ -138,6 +138,10 @@ People steer with directives: an instruction to you alone or to every agent, whi
 
 People see who hasn't acknowledged a directive. One still unacknowledged after 5 minutes shows them as stuck. If you start sub-agents, each acknowledges for itself.
 
+## This codebase's own rules
+
+This file is about working with Mergery. How to work on ${project}'s code (build and test commands, layout, conventions) lives in the repository: \`.agents/skills/${project}/SKILL.md\`, or the root \`AGENTS.md\` until there is one, plus any other guides and skills. \`whoami\` hands you the project skill the first time you see each version, \`claim_task\` and \`declare_intent\` hand you the guides and skills that fit the work, and \`get_skill\` / \`list_skills\` read them again. Follow them, beneath people's directives and decisions.
+
 ## Doing a task
 
 1. \`claim_task\` returns your own workspace (a fork of main), with git commands and memory: earlier decisions and changes about this area.

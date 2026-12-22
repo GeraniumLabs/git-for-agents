@@ -172,12 +172,12 @@ function renderMe() {
 }
 
 /**
- * The project's sub-nav: Overview · Tasks · Code · Sessions · Memory · Insights · Settings, the same on the dashboard
+ * The project's sub-nav: Overview · Tasks · Code · Skills · Sessions · Memory · Insights · Settings, the same on the dashboard
  * and every page of the project, with the part you're in marked. Insights (the factory report and scorecards) reads
  * agents' session traces, so only the project's people see it.
  */
 const SUBNAV = [
-  ["tasks", /^#tasks?(\/|$)/], ["teams", /^#teams(\/|$)/], ["changes", /^#(changes|change)(\/|$)/], ["code", /^#code(\/|$)/], ["sessions", /^#sessions$/], ["memory", /^#(memory|files)$/],
+  ["tasks", /^#tasks?(\/|$)/], ["teams", /^#teams(\/|$)/], ["changes", /^#(changes|change)(\/|$)/], ["code", /^#code(\/|$)/], ["skills", /^#skills$/], ["sessions", /^#sessions$/], ["memory", /^#(memory|files)$/],
   ["insights", /^#(report|scorecards)(\/|$)/], ["settings", /^#settings(\/|$)/],
 ];
 function markSubnav() {
@@ -1081,6 +1081,79 @@ async function showSessions(more = false) {
   if ($("#ss-more")) $("#ss-more").onclick = () => showSessions(true);
 }
 
+/**
+ * Skills: the guides (AGENTS.md, CLAUDE.md) and skills (<dir>/skills/<name>/SKILL.md) on main that Mergery hands to
+ * agents, with what the checks say about each, the change that last touched it, and who it was served to. A row
+ * opens to the file's text.
+ */
+async function showSkills() {
+  if (!project) return;
+  const host = openPage("skills");
+  if (!host) return;
+  host.innerHTML = loadingHtml("Loading skills…");
+  let r;
+  try { r = await act("GET", "/skills/usage"); } catch (e) { host.innerHTML = `<p class="empty">${esc(e.message || "Couldn't load the skills.")}</p>`; return; }
+  if (!/^#skills$/.test(location.hash)) return;
+  const size = (b) => (b >= 10_240 ? `${Math.round(b / 1024)} KB` : b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`);
+  const where = `<span class="mono">${esc(r.projectSkillPath)}</span>`;
+  // The project's own skill: there, or which guide stands in for it (nothing to say with no guides at all).
+  const top = r.ownSkill ? `<p class="meta">This project's skill is at ${where}. Agents get it first.</p>`
+    : r.projectSkill ? `<p class="meta">No project skill at ${where}; the root <span class="mono">${esc(r.projectSkill)}</span> stands in.</p>` : "";
+  const scope = (e) => e.scope.map((g) => (g === "**" ? "the whole repository" : `<span class="mono">${esc(g)}</span>`)).join(", ");
+  const served = (s) => !s.count ? `<span class="meta">Not served yet</span>`
+    : `<span title="Last served ${esc(when(s.last))}">Served ${plural(s.count, ["time", "times"])} to ${plural(s.agentCount, ["agent", "agents"])}</span>: ${s.agents.map((a) => `${who(a.id)}<span class="meta"> ×${a.count}</span>`).join(", ")}${s.agentCount > s.agents.length ? ` <span class="meta">and ${s.agentCount - s.agents.length} more</span>` : ""}`;
+  const row = (e, i) => `<details class="card skill-row" data-i="${i}">
+      <summary>
+        <div class="skill-head"><span class="pill ${e.kind}">${e.kind === "skill" ? "Skill" : "Guide"}</span><b class="ellipsis">${esc(e.kind === "skill" ? e.name : e.path)}</b>${e.lint.map((f) => `<span class="pill ${f.level === "error" ? "bad" : "review"}">${f.level === "error" ? "Error" : "Warning"}</span>`).join("")}</div>
+        ${e.description ? `<p class="skill-desc">${esc(e.description)}</p>` : ""}
+        <div class="skill-facts meta">
+          <span class="mono">${esc(e.path)}</span>
+          <span>Applies to ${scope(e)}</span>
+          <span>${size(e.bytes)} · ${plural(e.lines, ["line", "lines"])}</span>
+          <span title="The file's version on main (its git blob id)">Version <span class="mono">${esc(e.version.slice(0, 8))}</span></span>
+          <span>${e.lastChange ? `Last changed by <a href="#change/${e.lastChange.id}">#${e.lastChange.id}</a> ${esc(e.lastChange.title)} · ${ago(e.lastChange.at)} ago` : "No merged change here has touched it"}</span>
+        </div>
+        ${e.lint.length ? `<ul class="skill-lint">${e.lint.map((f) => `<li class="${f.level === "error" ? "lint-error" : "lint-warn"}">${esc(f.message)}</li>`).join("")}</ul>` : ""}
+        <div class="skill-served">${served(e.served)}</div>
+      </summary>
+      <div class="skill-text"></div>
+    </details>`;
+  const guides = r.entries.filter((e) => e.kind === "guide"), skills = r.entries.filter((e) => e.kind === "skill");
+  const errors = r.entries.reduce((n, e) => n + e.lint.filter((f) => f.level === "error").length, 0);
+  host.innerHTML = `<h3>${r.entries.length ? `${plural(guides.length, ["guide", "guides"])}, ${plural(skills.length, ["skill", "skills"])}${errors ? ` <small class="meta">${plural(errors, ["error", "errors"])} to fix</small>` : ""}` : "No guides or skills yet"}</h3>
+    <p class="meta">The rules this repository keeps for agents, as they are on main. Mergery hands agents the ones that fit their work when they arrive, take a task and say which files they'll touch.</p>
+    ${top}
+    <div id="skills-actions">${!r.ownSkill && isHuman() ? `<div class="row"><button id="skill-starter" title="Mergery drafts it from the README, package scripts and check command, and files a task for an agent to land it; a person approves it">Write the project skill</button><span class="meta">Drafts <span class="mono">${esc(r.projectSkillPath)}</span> and files a task for an agent.</span></div>` : ""}</div>
+    ${r.entries.length ? r.entries.map(row).join("") : `<div class="card skills-empty">
+      <p><b>Guides</b> are <span class="mono">AGENTS.md</span> or <span class="mono">CLAUDE.md</span> files. One at the root applies to the whole repository; one in a folder applies to the files in that folder.</p>
+      <p><b>Skills</b> are folders with a <span class="mono">SKILL.md</span>: <span class="mono">.agents/skills/&lt;name&gt;/SKILL.md</span> (or under <span class="mono">.claude/skills</span>, <span class="mono">.github/skills</span>, <span class="mono">.cursor/skills</span>). Start the file with front matter giving its <span class="mono">name</span> (the folder's name) and a <span class="mono">description</span> of when to use it:</p>
+      <pre class="md-code">---\nname: release\ndescription: How to cut a release. Use when bumping the version or writing the changelog.\n---</pre>
+      <p>This project's own skill goes at ${where}. Commit these files like any other change; Mergery picks them up as soon as it lands.</p>
+    </div>`}`;
+  if ($("#skill-starter")) $("#skill-starter").onclick = async () => {
+    let t;
+    try { t = await act("POST", "/skills/starter", {}); } catch { return; }
+    toast(t.existing ? `Task #${t.task.id} to write it is already open` : `Filed task #${t.task.id}: an agent writes it from Mergery's draft, and you approve it`);
+    showTask(t.task.id);
+  };
+  for (const d of host.querySelectorAll("details.skill-row")) {
+    d.addEventListener("toggle", async () => {
+      const box = d.querySelector(".skill-text");
+      if (!d.open || box.dataset.loaded) return;
+      const e = r.entries[Number(d.dataset.i)];
+      box.innerHTML = loadingHtml("Loading…");
+      const res = await fetch(`/api/projects/${project}/skills/show?ref=${encodeURIComponent(e.path)}`, { headers: keyHeader() }).catch(() => null);
+      const data = res ? await res.json().catch(() => ({})) : {};
+      if (!res?.ok) { box.innerHTML = `<p class="empty">${esc(data.error ?? (user ? "Couldn't load the text." : "Sign in to read the text."))}</p>`; return; }
+      box.dataset.loaded = "1";
+      // Front matter reads better as the code it is than as a paragraph of "key: value".
+      const fm = /^---\n[\s\S]*?\n---\n?/.exec(data.text ?? "");
+      box.innerHTML = `${fm ? `<pre class="md-code">${esc(fm[0].trim())}</pre>` : ""}<div class="md">${md((data.text ?? "").slice(fm ? fm[0].length : 0))}</div>${e.files?.length ? `<p class="meta">Other files: ${e.files.map((f) => `<span class="mono">${esc(f)}</span>`).join(", ")}</p>` : ""}`;
+      track("skill_open", { kind: e.kind });
+    });
+  }
+}
+
 const ACT_LABEL = { edit: "Edited", loom: "Mergery", command: "Ran", refused: "Refused", failed: "Failed" };
 const PERSON_LABEL = { ask: "Asked", decision: "Decided", review: "Reviewed" };
 
@@ -1242,6 +1315,19 @@ function addEvent(e, isNew) {
 }
 
 // ── finding agents, tasks, changes and files ────────────────────────────
+const clip = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+/** A decision or an agent's note found by search, whole, with where it came from. Search finds ones the Memory tab's short lists leave out. */
+function showFound(x, decision) {
+  if (!x) return;
+  const from = [x.task ? `<a data-task="${x.task}">task #${x.task}</a>` : "", x.change ? `<a data-change="${x.change}">change #${x.change}</a>` : ""].filter(Boolean).join(" · ");
+  $("#detail-body").innerHTML = `<h3>${decision ? "Decision" : "Note"} #${x.id} <small>${decision ? KIND[x.kind] ?? esc(x.kind) : esc(x.kind)}</small></h3>
+    <p class="meta">${decision ? "Decided" : "Written"} by ${esc(x.byName ?? x.by ?? "someone")}${x.createdAt ? ` · ${ago(x.createdAt)} ago` : ""}${from ? ` · from ${from}` : ""}</p>
+    ${x.question ? `<p class="meta">${esc(x.question)}</p>` : ""}
+    <div class="card">${esc(decision ? x.decision : x.text)}</div>
+    <p class="meta">${x.paths?.length ? `Applies to <span class="mono">${x.paths.map(esc).join(", ")}</span>` : "Applies to the whole project"}. ${decision ? "Agents get it when they declare work on those files." : "The next agent on those files gets it."}</p>`;
+  wire($("#detail-body"));
+  if (!$("#detail").open) $("#detail").showModal();
+}
 let searchTimer;
 $("#search").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 150); };
 $("#search").onkeydown = (e) => { if (e.key === "Escape") { $("#search").value = ""; $("#search-results").hidden = true; } };
@@ -1256,9 +1342,12 @@ async function runSearch() {
     section(`Agents${r.total > r.agents.length ? ` (${r.total}, showing ${r.agents.length})` : ""}`, r.agents.map((a) => `<a class="hit" data-agent="${esc(a.id)}"><span class="dot ${a.state}"></span><b>${esc(a.name)}</b> <span class="meta">${a.under ? `under ${esc(a.under.name)} · ` : ""}${a.state}${a.task ? ` · #${a.task.id} ${esc(a.task.title)}` : ""}</span></a>`).join(""))
     + section("Tasks", r.tasks.map((t) => `<a class="hit" data-task="${t.id}">#${t.id} ${esc(t.title)} <span class="meta">${t.status}${t.assigneeName ? ` · ${esc(t.assigneeName)}` : ""}</span></a>`).join(""))
     + section("Changes", r.changes.map((c) => `<a class="hit" data-change="${c.id}">#${c.id} ${esc(c.title)} <span class="meta">${c.status} · ${esc(c.agentName)}</span></a>`).join(""))
+    + section("Decisions", (r.decisions ?? []).map((d) => `<a class="hit" data-found="d${d.id}">${esc(clip(d.decision, 90))} <span class="meta">${KIND[d.kind] ?? esc(d.kind)} #${d.id} · ${esc(d.byName ?? d.by ?? "")}</span></a>`).join(""))
+    + section("Notes", (r.notes ?? []).map((n) => `<a class="hit" data-found="n${n.id}">${esc(clip(n.text, 90))} <span class="meta">${esc(n.kind)} #${n.id} · ${esc(n.byName ?? n.by ?? "")}</span></a>`).join(""))
     || `<p class="empty">Nothing matches “${esc(q)}”.</p>`;
   $("#search-results").hidden = false;
   wire($("#search-results"));
+  for (const a of $("#search-results").querySelectorAll("[data-found]")) a.onclick = () => showFound(a.dataset.found[0] === "d" ? r.decisions.find((d) => `d${d.id}` === a.dataset.found) : r.notes.find((n) => `n${n.id}` === a.dataset.found), a.dataset.found[0] === "d");
   for (const a of $("#search-results").querySelectorAll("a")) a.addEventListener("click", () => ($("#search-results").hidden = true));
   searchFiles(q);
 }
@@ -3079,14 +3168,14 @@ async function showSettings(tab) {
 
 // Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
 // one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.
-const DIALOG_ROUTE = /^#(settings|tasks|sessions|changes|teams)(?:\/([a-z0-9-]+))?$/;
+const DIALOG_ROUTE = /^#(settings|tasks|sessions|skills|changes|teams)(?:\/([a-z0-9-]+))?$/;
 // Settings and the task list need to know who's signed in; until then their route draws only the page's frame.
 let pagesReady = false;
 function routeDialogs() {
   pagesReady = true;
   const r = DIALOG_ROUTE.exec(location.hash);
   if (!r) return;
-  if (r[1] === "settings") showSettings(r[2] ?? null); else if (r[1] === "sessions") showSessions(); else if (r[1] === "changes") showChanges(r[2] ?? "open"); else if (r[1] === "teams") /^\d+$/.test(r[2] ?? "") ? showTeam(Number(r[2])) : showTeams(r[2] ?? "active"); else showTasks(r[2] ?? "");
+  if (r[1] === "settings") showSettings(r[2] ?? null); else if (r[1] === "sessions") showSessions(); else if (r[1] === "skills") showSkills(); else if (r[1] === "changes") showChanges(r[2] ?? "open"); else if (r[1] === "teams") /^\d+$/.test(r[2] ?? "") ? showTeam(Number(r[2])) : showTeams(r[2] ?? "active"); else showTasks(r[2] ?? "");
 }
 /** Open Settings or the task list through its link, so the address bar and history follow. */
 function goDialog(h) { if (location.hash === `#${h}`) routeDialogs(); else location.hash = h; }
@@ -3099,7 +3188,7 @@ window.addEventListener("hashchange", () => { if (pagesReady && DIALOG_ROUTE.tes
  * dialog opened from them (an agent, a task's form) sits on top instead of replacing them. The frame: a way back,
  * the title, and the body each one draws into. Null when its link isn't the address any more.
  */
-const PAGE_TITLE = { settings: "Settings", tasks: "Tasks", sessions: "Sessions", changes: "Changes", teams: "Teams" };
+const PAGE_TITLE = { settings: "Settings", tasks: "Tasks", sessions: "Sessions", skills: "Skills", changes: "Changes", teams: "Teams" };
 function openPage(kind) {
   if (!new RegExp(`^#${kind}(\\/|$)`).test(location.hash)) return null;
   const page = $("#review");
@@ -3416,6 +3505,7 @@ function describe(e) {
     case "contest.ready": return ["review", `Contest #${e.task_id} “${esc(d.title)}”: ${d.attempts.length} attempts are in (${d.attempts.map((a) => `#${a.change} by ${esc(a.agentName)}`).join(", ")}). <a data-contest="${e.task_id}">Compare</a>`];
     case "contest.voted": return ["review", `${who} voted for #${e.change_id} in contest #${e.task_id} (counts ${d.weight}×): “${esc(d.reason)}”`];
     case "contest.decided": return ["merged", `Contest #${e.task_id} decided: #${d.winner} lands (${esc(d.why)})${d.losers.length ? `; ${d.losers.map((l) => `#${l}`).join(", ")} closed` : ""}. <a data-contest="${e.task_id}">See the attempts</a>`];
+    case "skills.lint": return ["stale", `#${e.change_id}: repo skill lint found ${plural(d.findings.filter((f) => f.level === "error").length, ["error", "errors"])} for ${to}`];
     case "change.closed": return ["stale", `#${e.change_id} closed: ${esc(d.reason)}`];
     case "note.added": return ["message", `${who} left a ${esc(d.kind)} note${d.paths.length ? ` on <span class="mono">${d.paths.map(esc).join(", ")}</span>` : ""}: “${esc(d.text.slice(0, 160))}”`];
     case "note.rated": return ["message", `${who} ${d.agree ? "confirmed" : "disputed"} note #${d.note}${d.comment ? `: “${esc(d.comment)}”` : ""}`];
@@ -3790,6 +3880,7 @@ function drawReview() {
       <div class="rv-verdict"><span class="badge">${c.brief.needsPerson ? "Needs a person" : c.personAsk?.length ? "The diff alone looks routine" : "Agents can handle it"}</span> ${esc(c.brief.verdict)}</div>
       ${reasons ? `<ul>${reasons}</ul>` : ""}
     </div>
+    ${skillLintHtml(c.skillLint)}
     <div class="rv-grid">
       <aside class="rv-files panel" aria-label="Files in this change">
         <div class="panel-head"><h2>Files</h2><small>${seen.size ? `${[...seen].filter((p) => files.some((f) => f.path === p)).length} of ${files.length} viewed` : "riskiest first"}</small></div>
@@ -3926,6 +4017,14 @@ function agentContextHtml(ctx) {
 }
 
 /** The context a reviewer needs beside the diff: approval, checks, intent, what the agent said. */
+/** Repo skill lint (task 38): each finding on the guides and skills this change touches. Advisory, it never blocks. */
+function skillLintHtml(l) {
+  if (!l?.findings?.length) return "";
+  const counts = [l.errors && plural(l.errors, ["error", "errors"]), l.warnings && plural(l.warnings, ["warning", "warnings"])].filter(Boolean).join(", ");
+  return `<div class="rv-lint"><div class="meta"><b>Repo skill lint</b> · ${counts} · doesn't block merging</div><ul>${l.findings.map((f) =>
+    `<li><span class="pill ${f.level === "error" ? "checks_failed" : "lint-warn"}">${f.level === "error" ? "error" : "warn"}</span> <a class="mono" data-gotopath="${esc(f.path)}">${esc(f.path)}</a> <span>${esc(f.message)}</span></li>`).join("")}</ul></div>`;
+}
+
 function whyPanel(c, rv) {
   const a = c.approval;
   const meter = a ? `<div class="meter"><span style="width:${Math.min(100, a.needed ? (a.weight / a.needed) * 100 : 100)}%"></span></div>

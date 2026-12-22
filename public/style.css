@@ -497,6 +497,10 @@ body.reviewing > main, body.reviewing > #health, body.reviewing > #controls, bod
 .rv-brief li { margin: 2px 0; break-inside: avoid; }
 .rv-brief li.ok { color: var(--ok); list-style: "✓ "; }
 .rv-brief li.thr-r { color: var(--bad); }
+.rv-lint { border: 1px solid var(--edge); border-left: 4px solid var(--warn); border-radius: 10px; background: var(--panel); padding: 8px 14px; margin-bottom: 14px; font-size: var(--fs-13); }
+.rv-lint ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.rv-lint li { margin: 4px 0; overflow-wrap: anywhere; }
+.rv-lint .pill.lint-warn { color: var(--warn); }
 .rv-brief.mini { box-shadow: none; padding: 6px 10px; margin: 0 0 8px; font-size: var(--fs-12_5); }
 .rv-verdict { font-size: var(--fs-14); }
 .badge { display: inline-block; font-size: var(--fs-11); font-weight: 650; padding: 1px 8px; border-radius: 99px; color: #fff; background: var(--ok); margin-right: 6px; white-space: nowrap; }
@@ -1117,3 +1121,21 @@ dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); bor
 .mail-prefs > label { display: grid; gap: 4px; justify-items: start; }
 .mail-prefs select { max-width: 100%; }
 .mail-prefs fieldset { min-width: 0; }
+
+/* Skills page: one card per guide or skill; the summary is the row, the text opens under it. */
+.skill-row > summary { list-style: none; cursor: pointer; display: grid; gap: 4px; min-width: 0; }
+.skill-row > summary::-webkit-details-marker { display: none; }
+.skill-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.skill-head b { min-width: 0; }
+.pill.guide { color: var(--info); } .pill.skill { color: var(--ok); }
+.skill-desc { margin: 0; }
+.skill-facts { display: flex; flex-wrap: wrap; gap: 2px 14px; min-width: 0; }
+.skill-facts > span { min-width: 0; overflow-wrap: anywhere; }
+.skill-lint { margin: 2px 0; padding-left: 1.2em; font-size: var(--fs-12); }
+.skill-lint .lint-error { color: var(--bad); } .skill-lint .lint-warn { color: var(--warn); }
+.skill-served { font-size: var(--fs-12); overflow-wrap: anywhere; }
+.skill-text:not(:empty) { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); min-width: 0; }
+.skill-text .md > p:first-of-type { display: block; }
+.skill-text pre.md-code, .skills-empty pre.md-code { overflow-x: auto; white-space: pre; max-width: 100%; }
+.skills-empty p { margin: 6px 0; }
+.skills-empty .mono, .skills-page > p .mono { overflow-wrap: anywhere; }

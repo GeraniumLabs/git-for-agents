@@ -3153,3 +3153,148 @@ test("repo rule files (AGENTS.md, skills) wait for a person by default, with a R
   assert.notEqual(f.status, "review", "with the switch off it goes through normal review (none required here)");
   assert.deepEqual(f.approval.rules, ["AGENTS.md"], "the badge still shows");
 });
+
+test("repo skills: a fresh agent gets the guide at whoami and the release skill at claim without asking; skill.served is logged", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-skills");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "skills", requiredApprovals: 1, files: {
+    "AGENTS.md": "# Acme\n\nRun `npm test` before you submit.\n",
+    "src/AGENTS.md": "# src\n\nNo default exports.\n",
+    "src/a.js": "a\n",
+    ".agents/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release - bump the version, write the changelog, tag it.\n---\n\nBump package.json first.\n",
+    ".agents/skills/release/references/checklist.md": "1. tag\n",
+  } });
+  const index = await admin.req("GET", "/skills");
+  assert.deepEqual(index.entries.map((e: any) => e.path), ["AGENTS.md", "src/AGENTS.md", ".agents/skills/release/SKILL.md"]);
+  assert.equal(index.projectSkill, "AGENTS.md");
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const me = await ada.me();
+  assert.match(me.skills.project.text, /Run `npm test`/, "the root AGENTS.md stands in for a project skill");
+  assert.ok(me.skills.index.some((l: string) => l.startsWith("release: Cut a release")));
+  assert.equal((await ada.me()).skills.project.text, undefined, "the same version isn't sent twice");
+  const t = await ada.createTask("Cut the 2.1 release", "");
+  const claimed = await ada.claim(t.id);
+  const rel = claimed.skills.entries.find((e: any) => e.name === "release");
+  assert.match(rel.text, /Bump package\.json first/);
+  assert.deepEqual(rel.files, ["references/checklist.md"]);
+  const intent = await ada.intent(t.id, ["src/a.js"], "edit");
+  assert.ok(intent.skills.entries.some((e: any) => e.path === "src/AGENTS.md" && /No default exports/.test(e.text)));
+  const got = await ada.req("GET", "/skills/show?ref=release&file=references/checklist.md");
+  assert.equal(got.text, "1. tag\n");
+  const served = (await admin.events(0, 0)).events.filter((e: any) => e.type === "skill.served");
+  assert.ok(served.some((e: any) => e.data.skill === "release" && e.data.via === "claim_task" && e.task_id === t.id), JSON.stringify(served.map((e: any) => e.data)));
+});
+
+test("repo skills: the Skills page's usage lists served counts and agents, lint findings, and the project skill", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-skillpage");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "skills page", requiredApprovals: 1, files: {
+    "AGENTS.md": "# Acme\n\nRun `npm test` before you submit. See [the docs](docs/missing.md).\n",
+    ".agents/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release - bump the version, write the changelog, tag it.\n---\n\nBump package.json first.\n",
+    ".agents/skills/broken/SKILL.md": "No front matter here.\n",
+  } });
+  const empty = await admin.req("GET", "/skills/usage");
+  assert.equal(empty.projectSkill, "AGENTS.md");
+  assert.equal(empty.ownSkill, false);
+  assert.equal(empty.projectSkillPath, `.agents/skills/${name}/SKILL.md`);
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  await ada.me();
+  const t = await ada.createTask("Cut the 2.1 release", "");
+  await ada.claim(t.id);
+  const u = await admin.req("GET", "/skills/usage");
+  const by = (p: string) => u.entries.find((e: any) => e.path === p);
+  assert.equal(by("AGENTS.md").served.count, 1);
+  assert.equal(by("AGENTS.md").served.agents[0].name, "ada");
+  assert.equal(by(".agents/skills/release/SKILL.md").served.count, 1);
+  assert.equal(by(".agents/skills/broken/SKILL.md").served.count, 0);
+  assert.ok(by(".agents/skills/broken/SKILL.md").lint.some((f: any) => f.level === "error" && /front matter/.test(f.message)));
+  assert.ok(by("AGENTS.md").lint.some((f: any) => /docs\/missing\.md/.test(f.message)));
+  assert.deepEqual(by(".agents/skills/release/SKILL.md").lint, []);
+});
+
+test("the project skill: fresh and returning agents get it from whoami; an edit on main shows returning agents a todo line once; Write it files a task", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-pskill");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  const skillPath = `.agents/skills/${name}/SKILL.md`;
+  await admin.createProject({ name, description: "project skill", requiredApprovals: 0, files: { "README.md": "# P\n\nP does things.\n", "package.json": JSON.stringify({ scripts: { test: "node --test" } }), "src/a.js": "a\n" } });
+  // No project skill yet: a person asks for a draft, which becomes a task.
+  const starter = await admin.req("POST", "/skills/starter", {});
+  assert.equal(starter.task.title, "Write the project skill");
+  assert.match(starter.task.description, new RegExp(`name: ${name}`));
+  assert.match(starter.task.description, /P does things\./);
+  assert.equal((await admin.req("POST", "/skills/starter", {})).existing, true, "asking twice finds the open task");
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const land = async (files: Record<string, string>, title: string, taskId?: number) => {
+    const t = taskId ?? (await ada.createTask(title, "")).id;
+    const ws = (await ada.claim(t)).workspace.name;
+    await ada.intent(t, Object.keys(files), title);
+    await ada.write(ws, files, title);
+    const c = await ada.submit(t, title, "", { plan: [title] });
+    for (let i = 0; i < 60; i++) {
+      const now = await admin.change(c.id);
+      if (now.status === "merged") return now;
+      if (now.status === "review" && now.approval.humanNeeded && !now.reviews.length) await admin.review(c.id, "approve", "ok");
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.fail(`change ${c.id} didn't land: ${(await admin.change(c.id)).status}`);
+  };
+  await land({ [skillPath]: `---\nname: ${name}\ndescription: How to work on P.\n---\n\nRun npm test. Version one.\n` }, "Write the project skill", starter.task.id);
+  const list = await ada.req("GET", "/skills");
+  assert.equal(list.projectSkill, skillPath);
+  assert.equal(list.entries[0].path, skillPath, "list_skills puts the project skill first");
+  const first = await ada.me();
+  assert.match(first.skills.project.text, /Version one/);
+  assert.ok(!first.todo.some((t: string) => t.startsWith("The project skill changed")));
+  const again = await ada.me();
+  assert.equal(again.skills.project.text, undefined, "not sent again for the same version");
+  assert.equal(again.skills.project.name, name);
+  // A fresh agent gets it at claim too.
+  const bo = admin.as((await admin.addAgent("bo", "builder")).key);
+  const claimed = await bo.claim((await bo.createTask("Small fix", "")).id);
+  assert.match(claimed.skills.entries.find((e: any) => e.path === skillPath).text, /Version one/);
+  await land({ [skillPath]: `---\nname: ${name}\ndescription: How to work on P.\n---\n\nRun npm test. Version two.\n` }, "Edit the project skill");
+  const returning = await ada.me();
+  assert.ok(returning.todo.includes(`The project skill changed: get_skill ${name} (its new text is under skills.project below)`), JSON.stringify(returning.todo));
+  assert.match(returning.skills.project.text, /Version two/);
+  assert.ok(!(await ada.me()).todo.some((t: string) => t.startsWith("The project skill changed")), "the todo line shows once");
+  assert.match((await ada.req("GET", `/skills/show?ref=${name}`)).text, /Version two/);
+  await assert.rejects(admin.req("POST", "/skills/starter", {}), /409/);
+});
+
+test("repo skill lint: a skill whose name doesn't match its folder shows an error on the change; a plain code change has no lint", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-skill-lint");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "skill lint", requiredApprovals: 1, files: {
+    "AGENTS.md": "# Acme\n\nRun `npm test` before you submit.\n",
+    "src/a.js": "a\n",
+  } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const t = await ada.createTask("Add a shipping skill", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, [".agents/skills/ship/**"], "a skill for releases");
+  await ada.write(ws, { ".agents/skills/ship/SKILL.md": "---\nname: shipping\ndescription: Cut a release - bump the version, write the changelog, tag it.\n---\n\nSee [the checklist](references/checklist.md).\n" }, "ship skill");
+  const ch = await ada.submit(t.id, t.title, "Adds the ship skill", { plan: ["add the skill"] });
+  const detail = await ada.change(ch.id);
+  assert.ok(detail.skillLint, "a change to a skill is linted");
+  assert.ok(detail.skillLint.findings.some((f: any) => f.level === "error" && f.path === ".agents/skills/ship/SKILL.md" && /doesn't match its folder "ship"/.test(f.message)), JSON.stringify(detail.skillLint));
+  assert.ok(detail.skillLint.findings.some((f: any) => f.level === "warn" && /references\/checklist\.md/.test(f.message)));
+  assert.equal(detail.skillLint.errors, 1);
+  assert.ok(detail.brief.reasons.some((r: any) => r.kind === "skills" && /1 error/.test(r.text)));
+  const told = (await admin.events(0, 0)).events.filter((e: any) => e.type === "skills.lint");
+  assert.ok(told.some((e: any) => e.change_id === ch.id && e.to_agent === detail.agent_id), "the author hears about the errors");
+  // Fixing the name clears the error on update.
+  await ada.write(ws, { ".agents/skills/ship/SKILL.md": "---\nname: ship\ndescription: Cut a release - bump the version, write the changelog, tag it.\n---\n" }, "fix name");
+  await ada.update(ch.id, "Adds the ship skill, named for its folder");
+  assert.equal((await ada.change(ch.id)).skillLint.errors, 0);
+
+  const t2 = await ada.createTask("Touch a.js", "");
+  const ws2 = (await ada.claim(t2.id)).workspace.name;
+  await ada.intent(t2.id, ["src/a.js"], "edit");
+  await ada.write(ws2, { "src/a.js": "b\n" }, "edit");
+  const plain = await ada.submit(t2.id, t2.title, "Edits a.js", { plan: ["edit"] });
+  assert.equal((await ada.change(plain.id)).skillLint, null);
+});
