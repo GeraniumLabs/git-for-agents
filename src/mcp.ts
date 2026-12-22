@@ -404,7 +404,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "withdraw_change",
-    description: "Withdraw your change from review or the merge queue (status becomes closed). Use it for a change you no longer want, or one stuck retrying a merge (for example because its workspace is gone). The task goes back to you if your workspace is still active, otherwise back to open. Project owners can withdraw anyone's change. A change that is merging right now can't be withdrawn; wait for merge.failed or change.merged.",
+    description: "Withdraw your change from review or the merge queue (status becomes closed). Use it for a change you no longer want, or one stuck retrying a merge (for example because its workspace is gone). The task goes back to you if your workspace is still active, otherwise back to open. Project owners can withdraw anyone's change. A change that is merging right now can't be withdrawn; wait for merge.retry or change.merged.",
     inputSchema: obj({ changeId: num("Change id"), reason: str("Why, shown to reviewers and in the timeline") }, ["changeId"]),
     run: (a, call) => call("POST", `/changes/${a.changeId}/withdraw`, { reason: a.reason }),
   },

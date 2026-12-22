@@ -68,9 +68,26 @@ export const HISTORY = 200;
  * already here with its history, so a workspace only needs its own few commits
  * on top; a full HISTORY fetch sent the whole repository again for each one
  * (about 40 MB on Mergery itself), and a batch of them ran a merge out of
- * memory. When the merge base is further back, the workspace deepens.
+ * memory. At 20 it was still 16 MB a fetch (Artifacts sends the snapshot
+ * again rather than what main lacks); 5 covers an agent's own few commits.
+ * When the merge base is further back, the workspace deepens.
  */
-export const WS_DEPTH = 20;
+export const WS_DEPTH = 5;
+
+/**
+ * How many generations the merge queue's checkout of main takes. A cold
+ * checkout of Mergery's own main at HISTORY was a 56 MB pack from Artifacts,
+ * and isomorphic-git peaked near 190 MB indexing it: past the 128 MB a
+ * Durable Object gets, so the first try of every merge reset the object (Dec
+ * 21-22: exceededMemory at each merge.started). A merge needs history only
+ * back to the merge base, and deepen() fetches more, a step at a time, when
+ * the base is further back.
+ */
+export const MERGE_HISTORY = 10;
+
+/** The depths deepen() steps through before it fetches everything: each step costs a little more than the last. */
+const DEEPEN_STEPS = [50, HISTORY];
+const FULL = 2_000_000_000;
 
 function auth(token: string) {
   return () => ({ username: "x", password: tokenSecret(token) });
@@ -89,6 +106,8 @@ export class Workspace {
   readonly cache: object = {};
   /** What was fetched, shallow, so the workspace can deepen it when a merge base is further back. */
   private fetched: { remote: string; ref: string; token: string }[] = [];
+  /** How deep the shallow fetches go now; deepen() raises it. */
+  private depth = HISTORY;
   private constructor() {}
 
   /**
@@ -97,8 +116,9 @@ export class Workspace {
    * already has and fetch only what's new: on a big repository that's the
    * difference between moving megabytes and moving a few objects.
    */
-  static async open(origin: Remote, branch = "main", seed?: Workspace | null): Promise<Workspace> {
+  static async open(origin: Remote, branch = "main", seed?: Workspace | null, depth = HISTORY): Promise<Workspace> {
     const w = new Workspace();
+    w.depth = Math.max(depth, seed?.depth ?? 0);
     await w.fs.mkdir(DIR);
     await git.init({ fs: w.fs, dir: DIR, defaultBranch: branch });
     await git.addRemote({ fs: w.fs, dir: DIR, remote: "origin", url: origin.url });
@@ -112,7 +132,7 @@ export class Workspace {
       await git.writeRef({ fs: w.fs, dir: DIR, ref: `refs/heads/${branch}`, value: known, force: true });
     }
     try {
-      await git.fetch({ fs: w.fs, cache: w.cache, http, dir: DIR, remote: "origin", ref: branch, singleBranch: true, tags: false, depth: HISTORY, onAuth: auth(origin.token) });
+      await git.fetch({ fs: w.fs, cache: w.cache, http, dir: DIR, remote: "origin", ref: branch, singleBranch: true, tags: false, depth, onAuth: auth(origin.token) });
       w.fetched.push({ remote: "origin", ref: branch, token: origin.token });
       const head = await git.resolveRef({ fs: w.fs, dir: DIR, ref: `refs/remotes/origin/${branch}` });
       await git.writeRef({ fs: w.fs, dir: DIR, ref: `refs/heads/${branch}`, value: head, force: true });
@@ -149,13 +169,21 @@ export class Workspace {
     return git.resolveRef({ fs: this.fs, dir: DIR, ref: `refs/remotes/${name}/${branch}` });
   }
 
-  /** Fetch the full history of everything fetched so far. Returns false when there was nothing more to get. */
-  private async deepen(): Promise<boolean> {
+  /**
+   * Fetch more history of everything fetched so far: the next step of
+   * DEEPEN_STEPS, or all of it with `full` (or once the steps are used up).
+   * Returns false when there was nothing more to get. A step at a time keeps
+   * a merge whose base is a few dozen commits back from pulling the whole
+   * repository into memory.
+   */
+  private async deepen(full = false): Promise<boolean> {
     const shallow = await this.fs.readFile(`${DIR}/.git/shallow`, "utf8").catch(() => "");
-    if (!String(shallow).trim()) return false;
+    if (!String(shallow).trim() || this.depth >= FULL) return false;
+    const depth = full ? FULL : (DEEPEN_STEPS.find((d) => d > this.depth) ?? FULL);
     for (const f of this.fetched) {
-      await git.fetch({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: f.remote, ref: f.ref, singleBranch: true, tags: false, depth: 2_000_000_000, onAuth: auth(f.token) });
+      await git.fetch({ fs: this.fs, cache: this.cache, http, dir: DIR, remote: f.remote, ref: f.ref, singleBranch: true, tags: false, depth, onAuth: auth(f.token) });
     }
+    this.depth = depth;
     return true;
   }
 
@@ -175,22 +203,33 @@ export class Workspace {
     return { branch, head: await git.resolveRef({ fs: this.fs, dir: DIR, ref: `refs/remotes/source/${branch}` }) };
   }
 
-  async isAncestor(ancestor: string, descendant: string, deep = false): Promise<boolean> {
+  /**
+   * Whether `ancestor` is in `descendant`'s history. With `deep`, a miss
+   * fetches more history, a step at a time, and asks again: all of it for
+   * `true`, or until the fetches are `deep` generations deep for a number.
+   * A miss costs the most when the answer is no, so give a limit where the
+   * ancestor, if it is there at all, is recent.
+   */
+  async isAncestor(ancestor: string, descendant: string, deep: boolean | number = false): Promise<boolean> {
     if (ancestor === descendant) return true;
     const check = () => git.isDescendent({ fs: this.fs, cache: this.cache, dir: DIR, oid: descendant, ancestor, depth: -1 });
     if (!deep) return check();
-    // A shallow fetch can hide the answer: on a miss, fetch the rest of history once and ask again.
-    const first = await check().catch(() => false);
-    if (first || !(await this.deepen())) return first;
-    return check().catch(() => false);
+    const limit = deep === true ? FULL : deep;
+    for (;;) {
+      if (await check().catch(() => false)) return true;
+      if (this.depth >= limit || !(await this.deepen())) return false;
+    }
   }
 
   async mergeBase(a: string, b: string): Promise<string | null> {
     const bases = await git.findMergeBase({ fs: this.fs, cache: this.cache, dir: DIR, oids: [a, b] });
     if (bases[0]) return bases[0];
-    // The base may be older than what was fetched.
-    if (!(await this.deepen())) return null;
-    return (await git.findMergeBase({ fs: this.fs, cache: this.cache, dir: DIR, oids: [a, b] }))[0] ?? null;
+    // The base may be older than what was fetched: fetch more, a step at a time.
+    while (await this.deepen()) {
+      const found = (await git.findMergeBase({ fs: this.fs, cache: this.cache, dir: DIR, oids: [a, b] }))[0];
+      if (found) return found;
+    }
+    return null;
   }
 
   /** The tree a commit points at: equal trees are the same files, whatever the history. */
@@ -325,7 +364,7 @@ export class Workspace {
       forced = true;
     }
     // The remote has none of this history: walking to a shallow edge would leave it short.
-    if (!before || forced) await this.deepen();
+    if (!before || forced) await this.deepen(true);
     // Its own remote name, so push never mistakes what origin (Mergery's own repository) has for what the copy has.
     await git.addRemote({ fs: this.fs, dir: DIR, remote: "mirror", url, force: true });
     await git.writeRef({ fs: this.fs, dir: DIR, ref: "refs/heads/loom-mirror", value: commit, force: true });
@@ -338,7 +377,7 @@ export class Workspace {
     } catch (e: any) {
       // A merge in the new commits can reach past the shallow edge, and the copy turns a short pack away:
       // fetch everything once and send again.
-      if (/401|403|auth|not-fast-forward|protected|GH006|declined/i.test(String(e?.message ?? e)) || !(await this.deepen())) throw e;
+      if (/401|403|auth|not-fast-forward|protected|GH006|declined/i.test(String(e?.message ?? e)) || !(await this.deepen(true))) throw e;
       await go();
     }
     return { before, pushed: true, forced };
@@ -459,9 +498,9 @@ export class Workspace {
 
   /** Make sure a commit older than what was fetched is here, deepening if it isn't. */
   async ensure(oid: string): Promise<void> {
-    try { await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid }); return; } catch { /* not fetched */ }
-    await this.deepen();
-    await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid });
+    for (;;) {
+      try { await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid }); return; } catch (e) { if (!(await this.deepen())) throw e; }
+    }
   }
 
   async parents(oid: string): Promise<string[]> {

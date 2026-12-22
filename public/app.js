@@ -1280,7 +1280,7 @@ $("#decision-save").onclick = async () => {
 
 // ── activity: notable by default, everything on request ────────────────
 const NOTABLE = new Set(["deliverable.submitted", "deliverable.approved", "deliverable.revision_requested", "change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
+  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published",
   "contest.ready", "contest.decided", "note.added", "team.created", "team.closed", "team.lead"]);
 // Agent-to-agent chatter: notable in a small swarm, noise in a big one.
@@ -3479,7 +3479,8 @@ function describe(e) {
     case "merge.started": return ["", `Merging #${e.change_id}…`];
     case "change.merged": return ["merged", `${who}'s change #${e.change_id} landed on main <span class="mono">${(d.commit ?? "").slice(0, 7)}</span> (v${d.version})${d.noReview ? " without review" : ""}`];
     case "workspace.conflict": return ["conflict", `Syncing ${to}'s workspace hit a conflict in ${d.conflicts.map((c) => `<span class="mono">${esc(c.path)}</span>${c.causedBy.length ? ` (with ${esc(c.causedBy.join(", "))})` : ""}`).join(", ")}. Hunks sent back for resolution.`];
-    case "merge.retry": return ["stale", d.reconciled ? `Merge of #${e.change_id} was cut off before main moved; it's back in the queue` : `Merge of #${e.change_id} will retry${d.attempt ? ` (attempt ${d.attempt} of ${d.of})` : ""}: ${esc(d.error)}`];
+    case "merge.retry": return ["stale", d.reconciled ? `Merge of #${e.change_id} was cut off before main moved; it's back in the queue${d.attempt >= d.of ? `, tried again every ${Math.round((d.retryIn ?? 0) / 60000)} minutes` : ""}` : `Merge of #${e.change_id} will retry${d.attempt ? (d.attempt >= d.of ? ` in ${Math.round((d.retryIn ?? 0) / 60000)} minutes (attempt ${d.attempt})` : ` (attempt ${d.attempt} of ${d.of})`) : ""}: ${esc(d.error)}`];
+    case "merge.stalled": return ["conflict", `Merging #${e.change_id} failed ${d.attempts} times for reasons outside the change (${esc(d.error)}). It keeps its approval and is tried again every ${d.retryEveryMinutes} minutes.`];
     case "merge.failed": return ["conflict", `Merging #${e.change_id} failed ${d.attempts} times (${esc(d.error)}). Sent back to ${to}.`];
     case "merge.reconciled": return ["merged", `#${e.change_id} was already on main <span class="mono">${(d.commit ?? "").slice(0, 7)}</span>; its unfinished merge was completed${who && e.actor ? ` by ${who}` : ""} (v${d.version})`];
     case "change.withdrawn": return ["", `#${e.change_id} was withdrawn by ${esc(d.by ?? "Mergery")}${d.reason ? `: ${esc(d.reason)}` : ""}`];
