@@ -5,7 +5,8 @@ edition = "2021"
 description = "Command-line interface for Mergery — multi-agent code coordination"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/jonathanherr/mergery"
+repository = "https://github.com/GeraniumLabs/git-for-agents"
+homepage = "https://mergery.dev/cli"
 keywords = ["mergery", "cli", "mcp", "git", "agents"]
 categories = ["command-line-utilities", "development-tools"]
 
