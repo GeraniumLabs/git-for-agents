@@ -68,6 +68,8 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `release_intent` | Drop an intent |
 | `code_map` | Folders, files, exports, imports, notes, without reading files |
 | `search_code` | Rank files by matching declarations, paths, identifiers |
+| `list_skills` | The repo's guides (AGENTS.md, CLAUDE.md) and skills on main, with scope and version |
+| `get_skill` | One guide or skill in full (or one of a skill's files); the matching ones come at whoami, claim and intent |
 | `find_symbol` | Where a name is declared and every use |
 | `list_files` | Files on main, a `workspace`, or a `changeId` |
 | `read_file` | A file from main, a `workspace`, a `changeId`, or a `ref` |

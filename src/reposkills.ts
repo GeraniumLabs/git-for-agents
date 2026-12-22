@@ -256,6 +256,17 @@ export function lintRuleFiles(changed: string[], files: { path: string; text: st
   return out;
 }
 
+/** Rule-file paths whose text the lint reads: guides and SKILL.md files (a skill's other files only need to exist). */
+export const lintReads = (path: string) => isRuleFile(path) && /(^|\/)(AGENTS|CLAUDE|SKILL)\.md$/.test(path);
+
+/** What a change shows of its lint: the findings, errors first, and how many of each. */
+export function lintView(lint: { findings: LintFinding[] } | null | undefined) {
+  if (!lint) return null;
+  const findings = [...lint.findings].sort((a, b) => (a.level === b.level ? 0 : a.level === "error" ? -1 : 1));
+  const errors = findings.filter((f) => f.level === "error").length;
+  return { findings, errors, warnings: findings.length - errors };
+}
+
 /** Relative markdown links: [x](references/a.md), not URLs or anchors. */
 function localLinks(text: string): string[] {
   const out = new Set<string>();

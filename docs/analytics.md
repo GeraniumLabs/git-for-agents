@@ -38,6 +38,7 @@ In GA4, mark `login`, `create_project`, `traces_on`, `begin_checkout` and `check
 | `decision_record` | A person records a decision | none |
 | `sessions_filter` | The Sessions page is filtered | `by` (`agent`, `model`, `person`, `unlinked`) |
 | `changes_filter` | The Changes page is filtered | `show` (`open`, `review`, `me`, `mine`, `landed`, `reverted`, `all`) |
+| `tasks_view` | The Tasks page switches between its list and its board | `view` (`list`, `board`) |
 | `team_created` | A person starts a team from the Teams page | none |
 | `subnav` | A link in the project sub-nav is clicked | `to` (`overview`, `tasks`, `changes`, `code`, `sessions`, `memory`, `insights`, `settings`) |
 | `intent_first` | A change opens on Intent because every file is accounted for in a trace | none |

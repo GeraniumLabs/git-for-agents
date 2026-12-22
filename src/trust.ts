@@ -28,6 +28,8 @@ export interface TrustOptions {
   timeoutMs?: number;
   /** Per call while recording a merge: a session, the change, then one call per changed file. */
   mergeTimeoutMs?: number;
+  /** Per page while reading memory statuses back. */
+  statusTimeoutMs?: number;
 }
 
 /** How long a merge's calls may take before Mergery gives up on them. Trust's first request after a quiet spell can be slow. */
@@ -105,7 +107,7 @@ export class TrustLink {
     return r;
   }
 
-  private async asAdmin(method: string, path: string, body: Record<string, unknown>, timeoutMs?: number) {
+  private async asAdmin(method: string, path: string, body?: Record<string, unknown>, timeoutMs?: number) {
     const sp = await this.space();
     return this.call(sp.adminToken, method, `/spaces/${sp.id}${path}`, body, timeoutMs);
   }
@@ -140,6 +142,95 @@ export class TrustLink {
     }
     return { flagged };
   }
+
+  /**
+   * What Trust now thinks of each memory in the project scope: its status, an open conflict, and
+   * what superseded it. One admin read of the scope's graph, a page (500 memories) at a time, up
+   * to `pages` pages. Entry ids Mergery didn't write are included too, so a conflict with one can
+   * be named.
+   */
+  async statuses(pages = STATUS_PAGES): Promise<Map<string, TrustEntryStatus>> {
+    const out = new Map<string, TrustEntryStatus>();
+    let after: string | null = null;
+    for (let i = 0; i < pages; i++) {
+      const q = new URLSearchParams({ scope: TRUST_SCOPE, limit: "500", ...(after ? { after } : {}) });
+      const r = await this.asAdmin("GET", `/graph?${q}`, undefined, this.o.statusTimeoutMs ?? STATUS_TIMEOUT_MS);
+      if (r.status !== 200) throw new Error(`Trust didn't list the project's memories (HTTP ${r.status}: ${r.data?.error ?? "no detail"})`);
+      const g = r.data?.graphs?.[TRUST_SCOPE];
+      for (const e of Array.isArray(g?.entries) ? g.entries : []) {
+        if (!e?.id) continue;
+        out.set(e.id, {
+          status: String(e.status ?? "active"),
+          conflictWith: e.conflict?.with ?? null,
+          conflictReason: e.conflict?.reason ?? null,
+          supersededBy: e.superseded_by ?? null,
+          updatedAt: Number(e.updated_at) || null,
+        });
+      }
+      after = g?.next ?? null;
+      if (!after) break;
+    }
+    return out;
+  }
+}
+
+/** What Mergery keeps of a memory's state in Trust. */
+export interface TrustEntryStatus {
+  status: string;
+  conflictWith: string | null;
+  conflictReason: string | null;
+  supersededBy: string | null;
+  updatedAt: number | null;
+}
+
+/** Pages of 500 memories read per status refresh. */
+export const STATUS_PAGES = 4;
+/** Per page of a status refresh. Recall waits for at most a little of this; the rest finishes in the background. */
+export const STATUS_TIMEOUT_MS = 8000;
+
+/** How a recalled note or decision stands in Trust, when it isn't simply current. */
+export interface TrustMark {
+  status: "stale" | "duplicate" | "contradicts" | "superseded" | "quarantined" | "retracted" | "contested";
+  text: string;
+  /** The Mergery record it points at, "note:12" or "decision:4", when there is one. */
+  of?: string;
+}
+
+/** "note:12" -> "note 12". */
+const named = (local: string) => local.replace(":", " ");
+
+/**
+ * The mark for one note or decision, from what Mergery stored about it.
+ * - `entry`, `status`, `note`: its trust_links row (note = the change that made it stale, "#29").
+ * - `first`: the earliest Mergery record linked to the same Trust entry (Trust folded this one into it).
+ * - `localOf`: a Trust entry id -> the Mergery record it mirrors, for conflicts and supersessions.
+ * Current memories get null.
+ */
+export function markFor(
+  local: string,
+  row: { entry: string; status: string | null; note: string | null; conflict_with?: string | null; superseded_by?: string | null },
+  first: string | null,
+  localOf: (entry: string) => string | null,
+): TrustMark | null {
+  if (first && first !== local) return { status: "duplicate", text: `duplicate of ${named(first)}`, of: first };
+  const st = row.status ?? "active";
+  if (st === "stale") return { status: "stale", text: row.note ? `stale since ${row.note}` : "stale: a file it cites has changed" };
+  if (st === "contested") {
+    const other = row.conflict_with ? localOf(row.conflict_with) : null;
+    return other ? { status: "contradicts", text: `contradicts ${named(other)}`, of: other } : { status: "contested", text: "contradicts another memory in Trust" };
+  }
+  if (st === "superseded") {
+    const other = row.superseded_by ? localOf(row.superseded_by) : null;
+    return other ? { status: "superseded", text: `superseded by ${named(other)}`, of: other } : { status: "superseded", text: "superseded in Trust" };
+  }
+  if (st === "quarantined") return { status: "quarantined", text: "quarantined in Trust: a source it cites was removed" };
+  if (st === "retracted") return { status: "retracted", text: "retracted in Trust" };
+  return null;
+}
+
+/** Order recalled records so the current ones come first and marked ones last, keeping each group's order. */
+export function currentFirst<T extends { trust?: TrustMark | null }>(rows: T[]): T[] {
+  return [...rows.filter((r) => !r.trust), ...rows.filter((r) => !!r.trust)];
 }
 
 /** A one-line title for a note: its first sentence, cut short. */
