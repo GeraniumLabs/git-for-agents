@@ -5,7 +5,7 @@
 // model call per question, through the same models as the review agent.
 
 import Anthropic from "@anthropic-ai/sdk";
-import { CLAUDE_REVIEW_MODEL, WORKERS_AI_REVIEW_MODEL, type ReviewModel } from "./reviewer";
+import { CLAUDE_REVIEW_MODEL, WORKERS_AI_REVIEW_LABEL, WORKERS_AI_REVIEW_MODEL, workersAiJson, type ReviewModel } from "./reviewer";
 import type { Step } from "./traces";
 
 /** One thing the answer may cite: an event (E12), a trace step (T3.45), a review (R7), a bisect run (B2.1) … */
@@ -82,14 +82,14 @@ export async function ask(m: ReviewModel, question: string, scope: string, sourc
       throw e;
     }
   } else {
-    model = "Workers AI";
+    model = WORKERS_AI_REVIEW_LABEL;
     try {
       const out = await m.ai.run(WORKERS_AI_REVIEW_MODEL as any, {
         messages: [{ role: "system", content: ASK_SYSTEM }, { role: "user", content: prompt }],
         response_format: { type: "json_schema", json_schema: ASK_SCHEMA },
-        max_tokens: 2048,
-      } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "ask" } } } : undefined) as { response?: unknown };
-      raw = typeof out?.response === "string" ? JSON.parse(out.response) : out?.response;
+        max_tokens: 8192, reasoning_effort: "low",
+      } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "ask" } } } : undefined);
+      raw = workersAiJson(out);
     } catch (e: any) {
       return { ok: false, reason: `Workers AI unavailable (${String(e?.message ?? e).slice(0, 80)})` };
     }
@@ -260,12 +260,12 @@ export async function scoreWithModel(m: ReviewModel, i: EvalInput): Promise<Eval
       if (!text || text.type !== "text") return { ok: false, reason: "Claude returned no score" };
       raw = JSON.parse(text.text);
     } else {
-      model = "Workers AI";
+      model = WORKERS_AI_REVIEW_LABEL;
       const out = await m.ai.run(WORKERS_AI_REVIEW_MODEL as any, {
         messages: [{ role: "system", content: EVAL_SYSTEM }, { role: "user", content: prompt }],
-        response_format: { type: "json_schema", json_schema: EVAL_SCHEMA }, max_tokens: 1024,
-      } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "eval" } } } : undefined) as { response?: unknown };
-      raw = typeof out?.response === "string" ? JSON.parse(out.response) : out?.response;
+        response_format: { type: "json_schema", json_schema: EVAL_SCHEMA }, max_tokens: 4096, reasoning_effort: "low",
+      } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "eval" } } } : undefined);
+      raw = workersAiJson(out);
     }
   } catch (e: any) {
     if (e instanceof SyntaxError) return { ok: false, reason: "the model's score wasn't valid JSON" };

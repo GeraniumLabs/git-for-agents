@@ -9023,7 +9023,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (this.env.LOOM_REVIEW_MODEL_URL) return "Claude, through a local stand-in";
     if (saved) return "Claude, with the project's Anthropic key, through AI Gateway";
     if (this.env.ANTHROPIC_API_KEY) return "Claude, with the server's Anthropic key, through AI Gateway";
-    if (this.env.AI) return "Llama 4 Scout on Workers AI, through AI Gateway (no key needed)";
+    if (this.env.AI) return "GLM 5.3 on Workers AI, through AI Gateway (no key needed)";
     return null;
   }
 

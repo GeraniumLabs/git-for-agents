@@ -43,7 +43,24 @@ export type ReviewResult =
   | { ok: false; reason: string };
 
 export const CLAUDE_REVIEW_MODEL = "claude-opus-5-5";
-export const WORKERS_AI_REVIEW_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
+export const WORKERS_AI_REVIEW_MODEL = "@cf/zai-org/glm-5.3";
+/** How Mergery names the Workers AI model in reviews and Settings. */
+export const WORKERS_AI_REVIEW_LABEL = "GLM 5.3 on Workers AI";
+
+/**
+ * The JSON a Workers AI model answered with. Older models (Llama) put it in
+ * `response`, as a string or already parsed; chat models such as GLM answer in
+ * the OpenAI chat.completion shape, with the text in choices[0].message.content
+ * (their reasoning is a separate field and is ignored). A ```json fence is stripped.
+ */
+export function workersAiJson(out: unknown): unknown {
+  const o = out as { response?: unknown; choices?: { message?: { content?: unknown } }[] } | null;
+  let raw: unknown = o?.response ?? o?.choices?.[0]?.message?.content;
+  if (typeof raw !== "string") return raw;
+  raw = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  if (!raw) throw new SyntaxError("empty answer");
+  return JSON.parse(raw as string);
+}
 /** How much patch each model is shown. Claude has room for far more. */
 const PATCH_LIMIT = { claude: 400_000, "workers-ai": 200_000 } as const;
 const MAX_CHUNKS = 4;
@@ -295,10 +312,11 @@ async function runReviewCall(m: ReviewModel, prompt: string, files: string[], tr
     const out = await m.ai.run(WORKERS_AI_REVIEW_MODEL as any, {
       messages: [{ role: "system", content: SYSTEM }, { role: "user", content: prompt }],
       response_format: { type: "json_schema", json_schema: SCHEMA },
-      max_tokens: 8192,
-    } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "review" } } } : undefined) as { response?: unknown };
-    const raw = typeof out?.response === "string" ? JSON.parse(out.response) : out?.response;
-    return parseReview(raw, files, truncated, "Workers AI");
+      // GLM reasons before it answers, and the reasoning counts against max_tokens.
+      max_tokens: 16_000,
+      reasoning_effort: "medium",
+    } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "review" } } } : undefined);
+    return parseReview(workersAiJson(out), files, truncated, WORKERS_AI_REVIEW_LABEL);
   } catch (e: any) {
     return { ok: false, reason: `Workers AI unavailable (${String(e?.message ?? e).slice(0, 80)})` };
   }
