@@ -313,12 +313,15 @@ async function boot() {
   const mine = user ? projects.filter((p) => p.mine) : [];
   if (!project) project = user ? (mine.length === 1 ? mine[0].name : undefined) : showcase[0] ?? projects.at(-1)?.name;
   if (!location.hash) setTitle();
-  if (project && !projects.some((p) => p.name === project)) projects.push({ name: project });
   // Signed out, the picker offers the showcase projects rather than everyone's.
-  const listed = !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
+  const listed = () => !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
   // With several projects of your own, the picker leads back to the projects home.
-  const home = mine.length > 1 ? `<option value="" ${project ? "" : "selected"}>All your projects</option>` : "";
-  $("#project").innerHTML = (home || (project ? "" : `<option value="" selected disabled>${listed.length ? "Open a project…" : "No projects"}</option>`)) + listed.map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${p.private ? "🔒 " : ""}${esc(p.name)}</option>`).join("");
+  const fillPicker = () => {
+    const here = listed().some((p) => p.name === project);
+    const home = mine.length > 1 ? `<option value="" ${here ? "" : "selected"}>All your projects</option>` : "";
+    $("#project").innerHTML = (home || (here ? "" : `<option value="" selected disabled>${listed().length ? "Open a project…" : "No projects"}</option>`)) + listed().map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${esc(p.name)}${p.private ? " (private)" : ""}</option>`).join("");
+  };
+  fillPicker();
   $("#project").onchange = (e) => { if (e.target.value) location.search = `?project=${e.target.value}`; else location.href = "/"; };
   if (!project && mine.length > 1) {
     renderProjectsHome();
@@ -341,16 +344,30 @@ async function boot() {
   // A private project answers 404 to anyone who can't read it.
   const probe = await fetch(`/api/projects/${project}/delegate`, { headers: keyHeader() });
   if (probe.status === 404) {
-    $("#more").hidden = true;
-    $("main").innerHTML = `<p class="empty">${esc(project)} doesn't exist, or it's private. ${user ? "Ask one of its owners to add you." : `<button id="private-signin">Sign in</button>`}</p>`;
-    if ($("#private-signin")) $("#private-signin").onclick = () => showSignIn("Private projects are visible only to their members.");
+    renderProjectMissing(user ? mine : projects.filter((p) => showcase.includes(p.name)));
     renderMe();
     if (location.hash) route();
     return;
   }
+  // A project you can open that the list didn't have (one your agent key reaches): add it to the picker now that
+  // it's known to exist, so a typo never lands there.
+  if (!projects.some((p) => p.name === project)) { projects.push({ name: project }); fillPicker(); }
   connect();
   signIn().then(() => { showNewJoinCode(); routeDialogs(); });
   renderTour(projects, showcase);
+}
+
+/** ?project=<name> that doesn't exist, or that you can't see: the projects you can open, and a way to make it. */
+function renderProjectMissing(others) {
+  $("#more").hidden = true;
+  const slug = String(project).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  $("main").innerHTML = `<div class="empty missing">
+    <p>There's no project called <b>${esc(project)}</b> that you can see. It doesn't exist, or it's private${user ? " and you're not a member: ask one of its owners to add you" : ": sign in if you're a member"}.</p>
+    <div class="row">${user ? "" : `<button id="private-signin">Sign in</button>`}${slug ? `<button class="${user ? "" : "ghost"}" id="missing-create">Create ${esc(slug)}</button>` : ""}</div>
+    ${others.length ? `<p class="meta">${user ? "Your projects" : "Projects you can look at"}:</p><ul class="missing-list">${others.map((p) => `<li>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</li>`).join("")}</ul>` : ""}
+  </div>`;
+  if ($("#private-signin")) $("#private-signin").onclick = () => showSignIn("Private projects are visible only to their members.");
+  if ($("#missing-create")) $("#missing-create").onclick = () => showNewProject({ fields: { "#np-name": slug }, checked: [] });
 }
 
 /** For a first-time, signed-out visitor: what Mergery is, and the projects worth opening. */
@@ -512,6 +529,12 @@ for (const b of document.querySelectorAll(".more-tabs [data-tab]")) b.onclick = 
   if (/^#(memory|files)$/.test(location.hash)) { history.replaceState(null, "", `${location.pathname}${location.search}${b.dataset.tab === "work" ? "" : `#${b.dataset.tab}`}`); markSubnav(); }
 };
 try { const t = localStorage.getItem("loom-tab"); if (t && document.querySelector(`.more-body[data-tab="${t}"]`)) showTab(t); } catch {}
+// On a phone, Contributions and Flow stay folded until asked for (the button shows only on narrow screens).
+$("#charts-toggle").onclick = (e) => {
+  const open = e.currentTarget.closest(".more-body").classList.toggle("charts-open");
+  e.currentTarget.setAttribute("aria-expanded", String(open));
+  e.currentTarget.textContent = `${open ? "Hide" : "Show"} contributions and flow`;
+};
 
 // ── health: is the work moving? ─────────────────────────────────────────
 const STATES = [
@@ -583,9 +606,11 @@ function renderHealth() {
   const inReview = (h.reviewTasks?.open ?? 0) + (h.reviewTasks?.assigned ?? 0) + (h.reviewTasks?.in_progress ?? 0);
   // Problems show as warnings beside the numbers, not as tiles of their own.
   const warnings = [
+    state.project.archived ? `<span class="warning bad" title="Archived projects are kept and readable, but nothing changes until an owner unarchives it in Settings">archived: read-only</span>` : "",
     state.project.frozen ? `<span class="warning bad" title="Nothing lands on main until someone unfreezes it">main is frozen</span>` : "",
     h.conflictRate > 0.2 ? `<span class="warning bad" title="Share of merge attempts in the last hour that hit a conflict. Look at Where the work is, under Work">${Math.round(h.conflictRate * 100)}% of merges conflicted this hour</span>` : "",
-    state.project.checks ? "" : `<span class="warning" title="Set a check command and the merge queue runs it on main with each change before main moves, so a change that breaks the build goes back to its author instead of landing">No checks: main isn't tested before it moves${state.project.mainTests === 0 ? ", and has no tests" : ""}${state.project.suggestedCheck && isOwner() ? ` <button class="ghost mini" data-use-check title="${esc(state.project.suggestedCheck)}">Use <span class="mono">${esc(state.project.suggestedCheck)}</span></button>` : isOwner() ? " · set one in Settings" : ""}</span>`,
+    // Only members can act on it; to a visitor it reads as a flaw rather than a setting.
+    state.project.checks || !me ? "" : `<span class="warning" title="Set a check command and the merge queue runs it on main with each change before main moves, so a change that breaks the build goes back to its author instead of landing">No checks: main isn't tested before it moves${state.project.mainTests === 0 ? ", and has no tests" : ""}${state.project.suggestedCheck && isOwner() ? ` <button class="ghost mini" data-use-check title="${esc(state.project.suggestedCheck)}">Use <span class="mono">${esc(state.project.suggestedCheck)}</span></button>` : isOwner() ? " · set one in Settings" : ""}</span>`,
   ].filter(Boolean).join("");
   paint($("#health"), `
     <div class="tile" title="Agents in this project, one per name, by what they're doing now. Click a state to list those agents">
@@ -933,11 +958,26 @@ function renderContests() {
   wire($("#contests"));
 }
 
+// Settings › Trust: which notes and decisions Trust no longer counts as current.
+function trustFlaggedHtml(tr) {
+  const f = tr.flagged ?? { counts: {}, items: [] };
+  const counts = Object.entries(f.counts ?? {});
+  const checked = tr.checkedAt ? `checked ${ago(tr.checkedAt)} ago` : "not checked yet";
+  const head = counts.length
+    ? `In Trust now: ${counts.map(([k, n]) => `${n} ${esc(k)}`).join(", ")} (${checked}). Agents still get these, after the current ones and marked.`
+    : `Trust counts every copied note and decision as current (${checked}).`;
+  return `<p class="meta">${head}${tr.statusError ? ` Couldn't read statuses back: ${esc(tr.statusError)}` : ""}</p>
+    ${f.items?.length ? `<ul class="meta">${f.items.map((i) => `<li><span class="mono">${esc(i.local.replace(":", " "))}</span>: ${esc(i.text)}</li>`).join("")}</ul>` : ""}`;
+}
+
+// How a note or decision stands in Trust when it isn't current: "stale since #29", "duplicate of note 12".
+const trustPill = (r) => r.trust ? ` <span class="pill conflict" title="Trust: ${esc(r.trust.text)}">${esc(r.trust.text)}</span>` : "";
+
 // ── notes: what agents learned, for the agents after them ──────────────
 function renderNotes() {
   const list = state.notes ?? [];
   $("#notes-count").textContent = list.length ? `${list.length} recent` : "";
-  paint($("#notes"), list.map((n) => `<li class="card decision"><div class="kicker">${esc(n.kind)} #${n.id} · ${who(n.by)}${n.paths.length ? ` · <span class="mono">${n.paths.map(esc).join(", ")}</span>` : " · whole project"}${n.change ? ` · from <a data-change="${n.change}">#${n.change}</a>` : ""}</div>
+  paint($("#notes"), list.map((n) => `<li class="card decision"><div class="kicker">${esc(n.kind)} #${n.id} · ${who(n.by)}${n.paths.length ? ` · <span class="mono">${n.paths.map(esc).join(", ")}</span>` : " · whole project"}${n.change ? ` · from <a data-change="${n.change}">#${n.change}</a>` : ""}${trustPill(n)}</div>
     <div>${esc(n.text)}</div>
     <div class="meta">${n.confirmed ? `confirmed by ${n.confirmed}` : "not confirmed yet"}${n.disputed ? ` · disputed by ${n.disputed}${n.disputes.length ? `: ${n.disputes.map((d) => `${esc(d.by)}: “${esc(d.comment)}”`).join("; ")}` : ""}` : ""}</div>
     ${isHuman() ? `<button class="ghost mini" data-note-retire="${n.id}">Retire</button>` : ""}</li>`).join("")
@@ -1150,7 +1190,7 @@ function renderDecisions() {
   const list = state.decisions ?? [];
   $("#decisions-count").textContent = list.length ? `${list.length} on record` : "";
   $("#decision-add").hidden = !isHuman();
-  paint($("#decisions"), list.map((d) => `<li class="card decision"><div class="kicker">${KIND[d.kind] ?? d.kind} #${d.id} · ${esc(d.byName ?? d.by)}${d.paths.length ? ` · <span class="mono">${d.paths.map(esc).join(", ")}</span>` : " · whole project"}</div>${d.question ? `<div class="meta">${esc(d.question)}</div>` : ""}<div>${esc(d.decision)}</div>${isHuman() ? `<button class="ghost mini" data-retire="${d.id}">Retire</button>` : ""}</li>`).join("")
+  paint($("#decisions"), list.map((d) => `<li class="card decision"><div class="kicker">${KIND[d.kind] ?? d.kind} #${d.id} · ${esc(d.byName ?? d.by)}${d.paths.length ? ` · <span class="mono">${d.paths.map(esc).join(", ")}</span>` : " · whole project"}${trustPill(d)}</div>${d.question ? `<div class="meta">${esc(d.question)}</div>` : ""}<div>${esc(d.decision)}</div>${isHuman() ? `<button class="ghost mini" data-retire="${d.id}">Retire</button>` : ""}</li>`).join("")
     || `<li class="empty">Nothing decided yet. Answers, directives, objections and rulings land here, and agents get them when they work on the same files.</li>`);
   for (const b of document.querySelectorAll("[data-retire]")) b.onclick = () => act("POST", `/decisions/${b.dataset.retire}/retire`, {});
 }
@@ -1197,6 +1237,7 @@ function addEvent(e, isNew) {
   li.innerHTML = `<time>${when(e.ts)}</time>${html}`;
   wire(li);
   $("#feed").prepend(li);
+  if (isNew && isNotable(e)) $("#feed-live").textContent = [...li.childNodes].slice(1).map((n) => n.textContent).join("");
   while ($("#feed").children.length > 300) $("#feed").lastChild.remove();
 }
 
@@ -1219,6 +1260,20 @@ async function runSearch() {
   $("#search-results").hidden = false;
   wire($("#search-results"));
   for (const a of $("#search-results").querySelectorAll("a")) a.addEventListener("click", () => ($("#search-results").hidden = true));
+  searchFiles(q);
+}
+
+/** Files on main that match, from the same code search agents use; drawn after the rest so a cold code map never holds them up. */
+async function searchFiles(q) {
+  let r;
+  try { r = await api(`/codemap/search?q=${encodeURIComponent(q)}&limit=5`); } catch { return; }
+  if ($("#search").value.trim() !== q || !r?.results?.length) return;
+  const box = $("#search-results");
+  box.querySelector("p.empty")?.remove();
+  box.querySelector(".search-files")?.remove();
+  box.insertAdjacentHTML("beforeend", `<div class="search-files"><div class="kicker">Files</div>${r.results.map((f) => `<a class="hit" href="${codeHref({}, `file/${encPath(f.path)}`)}"><span class="mono">${esc(f.path)}</span> <span class="meta">${esc(f.why.filter((w) => w !== "path").slice(0, 2).join(", ") || `${f.lines} lines`)}</span></a>`).join("")}</div>`);
+  box.hidden = false;
+  for (const a of box.querySelectorAll("a[href]")) a.addEventListener("click", () => (box.hidden = true));
 }
 
 /** One folder from Where the work is: who is in it, the changes in flight, what landed or conflicted, and a link to its code. */
@@ -1507,7 +1562,7 @@ async function showClone(box, target) {
   for (const b of box.querySelectorAll("[data-copy-cmd]")) b.onclick = () => navigator.clipboard?.writeText(cmds[b.dataset.copyCmd]).then(() => { toast("Copied"); track("copy_clone", { what: slugParam(b.dataset.copyCmd) }); });
 }
 // The code page: #code for main, #code/change/<id> or #code/workspace/<name>
-// for someone's work, then /tree/<folder>, /file/<path> or /history.
+// for someone's work, then /tree/<folder>, /file/<path> or /history. /file/<path>/L34 opens the file at line 34.
 let code = null; // what the page shows: { key, target, q, files, tree, label }
 let codeLoads = 0; // only the newest click on the code page draws
 /** A spinner and what it's waiting on. */
@@ -1560,7 +1615,9 @@ function srcHtml(text, path, blame = null) {
   const lines = text.replace(/\n$/, "").split("\n");
   const shown = codeLines(lines.slice(0, MAX_CODE_LINES).join("\n"), path);
   const gutter = blame ? blameGutter(blame, path) : null;
-  return `<pre class="code-src${gutter ? " blamed" : ""}"><code>${shown.map((l, i) => `<span class="cl${gutter ? ` ${gutter.cls[i]}` : ""}">${gutter ? gutter.html[i] : ""}<span class="ln" data-ln="${i + 1}"></span>${gutter ? `<span class="cc">${l}</span>` : l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
+  // Each line number links to the line. Out of the tab order, so a long file isn't thousands of stops.
+  const href = codeHref(code.target, `file/${encPath(path)}`);
+  return `<pre class="code-src${gutter ? " blamed" : ""}"><code>${shown.map((l, i) => `<span class="cl${gutter ? ` ${gutter.cls[i]}` : ""}" id="L${i + 1}">${gutter ? gutter.html[i] : ""}<a class="ln" data-ln="${i + 1}" href="${href}/L${i + 1}" tabindex="-1" title="Link to line ${i + 1}"></a>${gutter ? `<span class="cc">${l}</span>` : l}</span>`).join("")}</code></pre>${lines.length > MAX_CODE_LINES ? `<p class="meta">Showing the first ${MAX_CODE_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Download the zip for the rest.</p>` : ""}`;
 }
 
 /** A folder: its folders and files, then its README if it has one. */
@@ -1617,8 +1674,17 @@ async function codeFile(path) {
     </div>`;
 }
 
-/** Draw the code page for target ({} = main) and view (tree, file or history). */
-async function loadCode(target, view, path) {
+/** Mark one line of the open file, as a line link asks; 0 clears it. */
+function markLine(n, scroll) {
+  for (const el of $("#code-main").querySelectorAll(".cl.hl")) el.classList.toggle("hl", false);
+  const row = n ? document.getElementById(`L${n}`) : null;
+  if (!row) return;
+  row.classList.add("hl");
+  if (scroll) row.scrollIntoView({ block: "center" });
+}
+
+/** Draw the code page for target ({} = main) and view (tree, file or history), and for a file, the line to mark. */
+async function loadCode(target, view, path, line = 0) {
   const q = target.change ? `change=${target.change}` : target.workspace ? `workspace=${encodeURIComponent(target.workspace)}` : "";
   const key = q || "main";
   const page = $("#review");
@@ -1685,9 +1751,19 @@ async function loadCode(target, view, path) {
   main.innerHTML = html;
   wire(main);
   if ($("#code-copy")) $("#code-copy").onclick = () => navigator.clipboard?.writeText(code.content).then(() => toast("Copied"));
-  if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path); };
+  if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path, line); };
   for (const a of main.querySelectorAll("[data-why]")) a.onclick = () => { blameFocus = { change: Number(a.dataset.why), path: a.dataset.whyPath }; };
-  if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
+  // A line number: mark the line, put its link in the address bar and on the clipboard, without reloading the file.
+  main.onclick = (e) => {
+    const a = e.target.closest?.("a.ln");
+    if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
+    e.preventDefault();
+    history.replaceState(null, "", a.getAttribute("href"));
+    markLine(Number(a.dataset.ln));
+    navigator.clipboard?.writeText(location.href).then(() => toast(`Copied a link to line ${a.dataset.ln}`)).catch(() => {});
+  };
+  if (view === "file" && line) markLine(line, true);
+  else if (main.getBoundingClientRect().top < 0) main.scrollIntoView();
 }
 
 function drawCodeTree() {
@@ -2494,15 +2570,17 @@ function wireMirror(mir) {
   });
 }
 
+/** A webhook that posts only what needs a person: the Slack or Discord section's, not a runner's. */
+const chatHook = (h) => h.events.length === 1 && h.events[0] === "attention";
 const SETTINGS_GROUPS = [
-  ["general", "General", ["visibility", "imported", "mirror", "residency", "delete"]],
+  ["general", "General", ["name", "visibility", "imported", "mirror", "residency", "transfer", "archive", "delete"]],
   ["people", "People", ["people", "organization"]],
   ["agents", "Agents", ["agents", "agent-limits", "questions"]],
   ["review", "Review", ["approvals", "review-agent", "evals"]],
   ["checks", "Checks & previews", ["checks", "previews"]],
   ["traces", "Session traces", ["traces"]],
   ["models", "AI models", ["model-keys", "decision-model"]],
-  ["integrations", "Integrations", ["runners", "trust"]],
+  ["integrations", "Integrations", ["chat", "runners", "trust"]],
   ["you", "Just for you", ["email", "standin"]],
 ];
 let settingsTab = null, settingsQuery = "";
@@ -2525,6 +2603,9 @@ async function showSettings(tab) {
   const host = openPage("settings");
   if (!host) return;
   host.innerHTML = `
+    <h2 data-sec="name">Name</h2>
+    <p class="meta">The name people see. The project's id, <span class="mono">${esc(project)}</span>, stays the same: links, git remotes and agents' settings use it, so they keep working.</p>
+    ${isOwner() ? `<div class="row"><input id="proj-name" class="grow" maxlength="80" placeholder="${esc(project)}" value="${esc(state?.project?.displayName ?? "")}"><button class="ghost" id="proj-name-save">Save</button></div>` : `<p>${esc(state?.project?.displayName || project)}</p>`}
     <h2 data-sec="visibility">Visibility</h2>
     <p class="meta">${vis === "private" ? "<b>Private.</b> Only members, owners and the project's agents can see it; to everyone else it doesn't exist." : "<b>Public.</b> Anyone can see the work. Only members can act on it."}</p>
     ${isOwner() ? `<div class="row"><button class="ghost" id="vis-toggle">Make it ${vis === "private" ? "public" : "private"}</button></div>` : ""}
@@ -2554,6 +2635,7 @@ async function showSettings(tab) {
       const where = tr.own ? `your Trust space at <span class="mono">${esc(tr.own)}</span>` : "this server's Trust";
       return `<h2 data-sec="trust">Trust</h2>
     <p class="meta">${tr.on ? `<b>Trust is on.</b> Notes and decisions are copied to ${where} with the files they cite. A merge adds no memory there: it records the change and marks memories on the files it changed as stale. So Trust fills up only when agents leave notes (<span class="mono">remember</span>, or notes in <span class="mono">submit_change</span>) or decisions are made. Mergery's own notes stay the record. ${tr.mirrored ?? 0} copied so far${tr.waiting ? `, ${tr.waiting} not copied yet` : ""}${tr.lastMerge ? `; the last merge (#${tr.lastMerge.change}) marked ${tr.lastMerge.stale} stale` : ""}.` : `<b>Trust is off.</b> <a href="https://github.com/GeraniumLabs/Trust" target="_blank" rel="noopener">Trust</a> keeps where each note came from and marks it stale when those files change. Turn it on to copy notes and decisions there, earlier ones included.`}</p>
+    ${tr.on ? trustFlaggedHtml(tr) : ""}
     ${tr.on && tr.lastError ? `<p class="meta"><b>Trust's last call failed:</b> ${esc(tr.lastError)}. Mergery carries on without it; this clears on the next call that works.</p>` : ""}
     ${isOwner() ? `${tr.own || tr.available ? `<div class="row"><button class="ghost" id="trust-toggle">${tr.on ? "Turn Trust off" : tr.own ? "Turn Trust on" : "Use this server's Trust"}</button>${tr.on && tr.waiting ? `<button class="ghost" id="trust-backfill">Copy the ${tr.waiting} not copied yet</button>` : ""}${tr.own ? `<button class="ghost" id="trust-forget">Disconnect your space</button>` : ""}</div>` : ""}
     <p class="meta">${tr.own ? "Connect a different space:" : (tr.newSpace ? `Or use a space of your own: <a href="${esc(tr.newSpace)}" target="_blank" rel="noopener">make one on Trust</a> (no account needed) and paste its URL and admin key here.` : "Or use a space of your own: make one on any Trust server's <span class=\"mono\">/new</span> page and paste its URL and admin key here.")}</p>
@@ -2592,9 +2674,13 @@ async function showSettings(tab) {
       <details class="set-more"${t.redactRules ? " open" : ""}><summary>Redaction rules${t.redactRules ? ` (${t.redactRules})` : ""}</summary><label class="meta" for="trace-redact">Also remove anything matching these regular expressions, one per line${t.redactRules ? ` (${t.redactRules} set)` : ""}:</label>
       <textarea id="trace-redact" rows="3" class="grow mono" placeholder="ACME-[0-9]{6}" style="width:100%"></textarea></details>
       <div class="row"><button class="ghost" id="trace-save">Save</button><span id="trace-out" class="meta"></span></div>` : ""); })()}
+    ${isOwner() ? `<h2 data-sec="chat">Slack or Discord</h2>
+    <p class="meta">Post to a channel whenever something new needs a person: a question, an approval, a review or task waiting on someone, stuck work. Each thing once, with a link to it. Paste a Slack or Discord incoming webhook URL (in Slack: an app with Incoming Webhooks; in Discord: a channel's Integrations › Webhooks).</p>
+    ${hooks.filter(chatHook).map((h) => `<div class="qrow"><span class="grow"><b>${h.chat === "slack" ? "Slack" : h.chat === "discord" ? "Discord" : "Webhook"}</b> <span class="mono">${esc(h.url.replace(/^(https:\/\/[^/]+\/(?:[^/]+\/){1,2}).*$/, "$1…"))}</span> <span class="meta">${h.lastDelivery ? `last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : "nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
+    <div class="row"><input id="chat-url" class="grow" placeholder="https://hooks.slack.com/services/… or https://discord.com/api/webhooks/…" autocomplete="off"><button id="chat-add">Post here</button></div>` : ""}
     <h2 data-sec="runners">Runners</h2>
     <p class="meta">Mergery doesn't run agents; whatever already does (a GitHub Action, a cron job, a Claude Code routine) can keep this project moving. Mergery tells it when there's work an agent could pick up: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, open tasks. A runner polls <a class="mono" href="/api/projects/${esc(project)}/work" target="_blank">/work</a>, or gets a webhook. <a href="https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/runners.md" target="_blank" rel="noopener">Ready-made runners</a>.</p>
-    ${isOwner() ? `${hooks.map((h) => `<div class="qrow"><span class="grow"><span class="mono">${esc(h.url)}</span> <span class="meta">${esc(h.events.join(", "))}${h.github ? " · GitHub dispatch" : ""}${h.lastDelivery ? ` · last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : " · nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
+    ${isOwner() ? `${hooks.filter((h) => !chatHook(h)).map((h) => `<div class="qrow"><span class="grow"><span class="mono">${esc(h.url)}</span> <span class="meta">${esc(h.events.join(", "))}${h.github ? " · GitHub dispatch" : ""}${h.chat ? ` · ${h.chat === "slack" ? "Slack" : "Discord"} message` : ""}${h.lastDelivery ? ` · last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : " · nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
     <div class="card key-card">
       <div class="row"><input id="hook-url" class="grow" placeholder="https://… where Mergery posts new work (a GitHub dispatches URL works too)"></div>
       <div class="row"><select id="hook-events"><option value="work">New work for agents</option><option value="work,change.merged">New work, and merges</option><option value="*">Every event</option></select><input id="hook-auth" type="password" autocomplete="off" class="grow" placeholder="Authorization header (optional), e.g. Bearer <token>"><button id="hook-add">Add webhook</button></div>
@@ -2614,7 +2700,9 @@ async function showSettings(tab) {
     ${isOwner() && user && (moveTo.length || org) ? `<div class="row"><select id="org-move">${org ? `<option value="">Make it mine, outside ${esc(org)}</option>` : ""}${moveTo.map((o) => `<option value="${esc(o.slug)}">Move it into ${esc(o.name)}</option>`).join("")}</select><button class="ghost" id="org-move-go">Move</button></div>` : ""}
     ${isOwner() && user && !moveTo.length && !org ? `<p class="meta">To share it with a team, <a href="#account">create an organization</a>, then move it in here.</p>` : ""}
     ${mail ? `<h2 data-sec="email">Email me</h2>
-    <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(project)} needs you: a question, an approval, a review or task asked of you, stuck work. Each thing once, and at most one email every 10 minutes. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
+    <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(project)} needs you. Each thing once, ${mail.digest ? "in one digest a day" : "at most one email every 10 minutes"}; choose below how often and about what. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
+    ${mail.email ? `<div class="mail-prefs"><label class="meta">How often <select id="mail-digest"><option value="now" ${mail.digest ? "" : "selected"}>As things come (at most every 10 minutes)</option><option value="daily" ${mail.digest ? "selected" : ""}>One digest a day</option></select></label>
+      <fieldset><legend class="meta">Email me about</legend>${(mail.kinds ?? []).map((k) => `<label class="check"><input type="checkbox" data-mail-kind="${esc(k.key)}" ${k.on ? "checked" : ""}> ${esc(k.label)}</label>`).join("")}</fieldset></div>` : ""}
     ${mail.email || account?.email ? `<div class="row">${mail.email ? `<button class="ghost" id="mail-off">Stop emailing me about ${esc(project)}</button>${mail.sending ? `<button class="ghost" id="mail-test">Send a test</button>` : ""}` : `<button class="ghost" id="mail-on" data-to="${esc(account.email)}">Email me about ${esc(project)}</button>`}</div>` : ""}` : ""}
     <h2 data-sec="standin">Stand-in for you</h2>
     <p class="meta">Not for connecting agents to do the work (that's <a href="#" id="settings-connect2">Connect an agent</a>). A stand-in is your own assistant watching this project for you: it reaches you where you are (Slack, email, a text) when agents need a person, and can act for you with the rights you tick. Its stand-in key signs in as you, but never touches settings, people or keys. With nothing ticked it only tells you. Everything it does is recorded under your name, marked as through it.</p>
@@ -2634,10 +2722,36 @@ async function showSettings(tab) {
       ${k.saved && !k.saved.readable ? `<div class="warn">The secret that sealed this key is gone, so it can't be read. Save it again.</div>` : ""}
       <div class="row"><input type="password" autocomplete="off" data-key-input="${k.kind}" placeholder="${esc(k.hint)}"><button data-key-save="${k.kind}" ${s.canSave ? "" : "disabled"}>${k.saved ? "Replace" : "Save"}</button>${k.saved ? `<button class="ghost" data-key-remove="${k.kind}">Remove</button>` : ""}</div>
     </div>`).join("")}
+    ${isOwner() && !org ? `<h2 data-sec="transfer">Hand it to someone else</h2>
+    <p class="meta">Pick one of the project's people. They become an owner, and the project counts against their plan instead of yours. You stay an owner until you remove yourself under People. To share it with a team, move it into an organization instead.</p>
+    ${people.some((x) => x.id !== me.id) ? `<div class="row"><select id="xfer-to">${people.filter((x) => x.id !== me.id).map((x) => `<option value="${esc(x.login)}">${esc(x.login)}</option>`).join("")}</select><button class="ghost" id="xfer-go">Hand it over…</button></div>` : `<p class="meta">Add them under People first.</p>`}` : ""}
+    ${isOwner() ? `<h2 data-sec="archive">${state?.project?.archived ? "Unarchive project" : "Archive project"}</h2>
+    <p class="meta">${state?.project?.archived ? `Archived ${state.project.archived.byName ? `by ${esc(state.project.archived.byName)} ` : ""}on ${when(state.project.archived.at)}. Everything is kept and readable, nothing can change, and it doesn't count against the plan. Unarchive it to work on it again.` : "Keeps everything and makes it read-only: agents and people can still read it, but nothing can change and the merge queue stops. It doesn't count against the plan, and you can unarchive it any time. The safe choice before deleting."}</p>
+    <div class="row"><button class="ghost" id="proj-archive">${state?.project?.archived ? "Unarchive" : "Archive…"}</button></div>` : ""}
     ${isOwner() ? `<h2 data-sec="delete">Delete project</h2>
     <p class="meta">Removes the repository with all its history, every workspace, and the project's tasks, reviews, attachments, people and keys. Agents' keys stop working. This can't be undone.</p>
     <div class="row"><button class="bad" id="proj-delete">Delete this project…</button></div>` : ""}`;
   for (const id of ["#settings-connect", "#settings-connect2"]) if ($(id)) $(id).onclick = (e) => { e.preventDefault(); showSkill(); };
+  if ($("#proj-name-save")) $("#proj-name-save").onclick = async () => {
+    try { const r = await act("POST", "/settings", { displayName: $("#proj-name").value.trim() || null }); state.project.displayName = r.displayName; } catch { return; }
+    toast("Name saved");
+    setTitle("Settings");
+  };
+  if ($("#xfer-go")) $("#xfer-go").onclick = async () => {
+    const to = $("#xfer-to").value;
+    if (!(await ask({ title: `Hand ${project} to ${to}?`, body: `${to} becomes an owner and the project counts against their plan. You stay an owner until you remove yourself.`, ok: "Hand it over", danger: true }))) return;
+    try { await site("POST", `/projects/${project}/transfer`, { login: to }); } catch { return; }
+    toast(`${project} is ${to}'s now`);
+    showSettings();
+  };
+  if ($("#proj-archive")) $("#proj-archive").onclick = async () => {
+    const on = !state?.project?.archived;
+    if (on && !(await ask({ title: `Archive ${project}?`, body: "It becomes read-only: nothing changes and the merge queue stops until an owner unarchives it. Nothing is deleted.", ok: "Archive" }))) return;
+    try { await site("POST", `/projects/${project}/archive`, { archived: on }); } catch { return; }
+    toast(on ? `${project} is archived` : `${project} is back`);
+    if (state?.project) state.project.archived = on ? { at: Date.now(), byName: user?.login ?? null } : null;
+    showSettings();
+  };
   if ($("#proj-delete")) $("#proj-delete").onclick = async () => {
     const typed = await ask({ title: `Delete ${project}?`, body: "Everything in it goes, for good. Type the project's name to confirm.", ok: "Delete forever", danger: true, input: { label: "Project name", placeholder: project, required: true } });
     if (typed === null) return;
@@ -2668,6 +2782,15 @@ async function showSettings(tab) {
       <pre class="diff copy">${esc(install)}</pre>
       <div class="row"><button class="ghost mini" data-copy="${esc(k.key)}">Copy key</button><button class="ghost mini" data-copy="${esc(install)}">Copy install command</button></div>`;
     wireCopy($("#si-out"));
+  };
+  if ($("#chat-add")) $("#chat-add").onclick = async () => {
+    const url = $("#chat-url").value.trim();
+    if (!url) return $("#chat-url").focus();
+    if (!/^https:\/\/(hooks\.slack\.com|(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api\/webhooks)\//.test(url) && !await ask({ title: "Not a Slack or Discord webhook?", body: "That doesn't look like a Slack or Discord incoming webhook URL. Mergery will post its own JSON there instead of a chat message.", ok: "Add it anyway" })) return;
+    try { await act("POST", "/hooks", { url, events: ["attention"] }); } catch { return; }
+    track("chat_hook_add", { to: /slack/.test(url) ? "slack" : /discord/.test(url) ? "discord" : "other" });
+    toast("Added. Press Test to see a message in the channel.");
+    showSettings();
   };
   if ($("#hook-add")) $("#hook-add").onclick = async () => {
     const url = $("#hook-url").value.trim();
@@ -2831,6 +2954,16 @@ async function showSettings(tab) {
     toast("Email off");
     showSettings();
   };
+  if ($("#mail-digest")) $("#mail-digest").onchange = async () => {
+    try { await act("POST", "/me/email/prefs", { digest: $("#mail-digest").value === "daily" }); } catch { return; }
+    track("email_prefs", { what: "digest" });
+    toast($("#mail-digest").value === "daily" ? "One digest a day" : "Email as things come");
+  };
+  for (const b of host.querySelectorAll("[data-mail-kind]")) b.onchange = async () => {
+    const kinds = [...host.querySelectorAll("[data-mail-kind]")].filter((x) => x.checked).map((x) => x.dataset.mailKind);
+    try { await act("POST", "/me/email/prefs", { kinds }); } catch { b.checked = !b.checked; return; }
+    track("email_prefs", { what: "kinds" });
+  };
   if ($("#mail-test")) $("#mail-test").onclick = async () => {
     try { const r = await act("POST", "/me/email/test", {}); toast(`Sent to ${r.to}`); } catch { return; }
   };
@@ -2888,15 +3021,15 @@ async function showSettings(tab) {
   const p = state?.project ?? {};
   const ra = p.reviewAgent ?? { enabled: true };
   const status = {
-    general: `${vis === "private" ? "Private" : "Public"}${mir?.mirror ? " · mirrored" : ""}`,
+    general: `${p.archived ? "Archived · " : ""}${vis === "private" ? "Private" : "Public"}${mir?.mirror ? " · mirrored" : ""}`,
     people: `${people.length} ${people.length === 1 ? "person" : "people"}${org ? ` · ${org}` : ""}`,
     agents: p.agentLimits ? "Limits set" : "No limits",
     review: `${p.approvalMode === "count" ? "Counted" : "Weighted"} · reviewer ${ra.enabled ? "on" : "off"}`,
     checks: p.checks ? `Checks on${p.preview ? " · previews" : ""}` : `No checks${p.preview ? " · previews" : ""}`,
     traces: p.traces?.public ? "Published" : "Members only",
     models: (() => { const n = s.keys.filter((k) => k.saved).length; return n ? `${n} key${n === 1 ? "" : "s"}` : s.jevUses ? "Server key" : "No keys"; })(),
-    integrations: [hooks.length ? `${hooks.length} webhook${hooks.length === 1 ? "" : "s"}` : "", p.trust?.on ? "Trust" : ""].filter(Boolean).join(" · ") || "None",
-    you: mail?.email ? "Emailing you" : si.standins.some((x) => !x.revoked && x.for === me?.id) ? "Stand-in set" : "",
+    integrations: [hooks.some(chatHook) ? "Chat" : "", hooks.filter((h) => !chatHook(h)).length ? `${hooks.filter((h) => !chatHook(h)).length} webhook${hooks.filter((h) => !chatHook(h)).length === 1 ? "" : "s"}` : "", p.trust?.on ? "Trust" : ""].filter(Boolean).join(" · ") || "None",
+    you: mail?.email ? (mail.digest ? "Daily digest" : "Emailing you") : si.standins.some((x) => !x.revoked && x.for === me?.id) ? "Stand-in set" : "",
   };
   const groups = SETTINGS_GROUPS.map(([id, label, ids]) => [id, label, ids.filter((x) => secs[x])]).filter(([, , ids]) => ids.length);
   if (settingsTab && !groups.some(([id]) => id === settingsTab)) settingsTab = null;
@@ -2906,7 +3039,7 @@ async function showSettings(tab) {
       <input id="settings-search" type="search" placeholder="Search settings" autocomplete="off" value="${esc(settingsQuery)}">
       ${groups.map(([id, label]) => `<button type="button" class="set-tab" data-settings-tab="${id}"><span>${esc(label)}</span><small>${esc(status[id] ?? "")}</small></button>`).join("")}
     </nav>
-    <div class="set-main"><button type="button" class="ghost set-back">‹ All settings</button><h3 class="set-title"></h3><p class="meta set-none" hidden>No setting matches that. Try a word like “key”, “review” or “email”.</p></div>`;
+    <div class="set-main"><button type="button" class="ghost set-back">‹ All settings</button><h2 class="set-title"></h2><p class="meta set-none" hidden>No setting matches that. Try a word like “key”, “review” or “email”.</p></div>`;
   const main = shell.querySelector(".set-main");
   for (const [id, , ids] of groups) for (const x of ids) { secs[x].dataset.group = id; if (x === "delete") secs[x].classList.add("danger"); main.appendChild(secs[x]); }
   body.appendChild(shell);
@@ -3059,8 +3192,28 @@ async function showWork(note = "") {
 }
 $("#work-open").onclick = () => showWork();
 
+// Ask the agents for…: a task filed from the home page in one step, open to any agent.
+// A long ask keeps its first sentence (at most 120 characters) as the title and the whole text as the description.
+$("#ask-box").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("#ask-text").value.trim();
+  if (!text) return $("#ask-text").focus();
+  const first = text.split(/(?<=[.!?])\s|\n/)[0].trim().replace(/\.$/, "");
+  const title = first.length <= 120 ? first : `${first.slice(0, 119).replace(/\s+\S*$/, "")}…`;
+  $("#ask-send").disabled = true;
+  try {
+    const t = await act("POST", "/tasks", { title, description: title === text ? "" : text });
+    track("task_create", { assignee: "any", from: "home" });
+    $("#ask-text").value = "";
+    $("#ask-done").innerHTML = `Filed <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>. Any agent can take it; it shows under Tasks.`;
+    wire($("#ask-done"));
+  } finally { $("#ask-send").disabled = false; }
+};
+$("#ask-more").onclick = (e) => { e.preventDefault(); showWork().then(() => { $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); }); };
+
 // ── steering ────────────────────────────────────────────────────────────
 function renderControls() {
+  $("#ask-box").hidden = !isHuman();
   if (!isHuman()) return;
   const frozen = state.project.frozen;
   $("#freeze").textContent = frozen ? "Unfreeze main" : "Freeze main";
@@ -3229,6 +3382,10 @@ function describe(e) {
     case "paths.protected": return ["directive", `${who} protected <span class="mono">${d.paths.map(esc).join(", ") || "nothing"}</span>: changes there need a human approval`];
     case "approval.needs_human": return ["question", d.paths?.length ? `#${e.change_id} touches protected <span class="mono">${d.paths.map(esc).join(", ")}</span> and needs a human approval` : `#${e.change_id} needs a person's approval: ${esc(d.reason ?? "")}`];
     case "project.visibility": return ["directive", `${who} made the project ${esc(d.visibility)}`];
+    case "project.renamed": return ["directive", d.to ? `${who} renamed the project “${esc(d.to)}”${d.from ? ` (was “${esc(d.from)}”)` : ""}` : `${who} cleared the project's display name`];
+    case "project.archived": return ["directive", `${who} archived the project: it's read-only until an owner unarchives it`];
+    case "project.unarchived": return ["directive", `${who} unarchived the project`];
+    case "project.transferred": return ["directive", `${who} handed the project to ${to}`];
     case "member.added": return ["directive", `${who} added ${esc(d.login)} to the project${d.owner ? " as an owner" : ""}`];
     case "member.removed": return ["directive", `${who} removed ${esc(d.login)} from the project`];
     case "standin.acted": return ["directive", `${who}, through ${esc(d.name)}: <span class="mono">${esc(d.action)}</span>`];
@@ -3425,7 +3582,7 @@ async function showReport(days, summarize = false) {
 /** The tab title: the view, then the project, then Mergery ("#3 Add a limiter · ratekeeper · Mergery"), so tabs,
  * history and bookmarks say what they are. Account and org pages aren't in a project: `own` leaves it out. */
 function setTitle(view = "", own = false) {
-  document.title = [view, own ? "" : project, "Mergery"].filter(Boolean).join(" · ");
+  document.title = [view, own ? "" : state?.project?.displayName || project, "Mergery"].filter(Boolean).join(" · ");
 }
 
 function route() {
@@ -3448,7 +3605,7 @@ function route() {
   }
   delete $("#review").dataset.page;
   const m = /^#(change|contest|task)\/(\d+)(?:\/(approve|intent|review\/(\d+)))?$/.exec(location.hash);
-  const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?))?\/?$/.exec(location.hash);
+  const cm = /^#code(?:\/change\/(\d+)|\/workspace\/([^/]+))?(?:\/(history)|\/(tree|file)\/(.+?)(?:\/L(\d+))?)?\/?$/.exec(location.hash);
   // A first guess from the link; the change, task or contest page puts its title in once it has loaded.
   setTitle(m ? `${m[1] === "change" ? "" : m[1] === "task" ? "Task " : "Contest "}#${m[2]}` : cm ? codeTitle(cm) : "");
   document.body.classList.toggle("reviewing", !!(m || cm));
@@ -3465,7 +3622,7 @@ function route() {
     review = null;
     const target = cm[1] ? { change: Number(cm[1]) } : cm[2] ? { workspace: decodeURIComponent(cm[2]) } : {};
     const path = cm[5] ? cm[5].split("/").map(decodeURIComponent).join("/") : "";
-    loadCode(target, cm[3] ?? (cm[4] === "file" ? "file" : "tree"), path);
+    loadCode(target, cm[3] ?? (cm[4] === "file" ? "file" : "tree"), path, cm[4] === "file" ? Number(cm[6] ?? 0) : 0);
     return;
   }
   window.scrollTo(0, 0);
@@ -3597,7 +3754,7 @@ function drawReview() {
   const fileList = files.map((f, i) => {
     const b = briefOf.get(f.path), n = threadsAt(f.path).filter((t) => t.status === "open").length;
     return `<li class="${seen.has(f.path) ? "seen" : ""}${i === review.file ? " on" : ""}" data-goto="${i}" title="${esc(f.path)}${b?.flags.length ? "\n" + b.flags.map((x) => "• " + x.text).join("\n") : ""}">
-      <input type="checkbox" data-viewed="${esc(f.path)}" ${seen.has(f.path) ? "checked" : ""} title="Viewed">
+      <input type="checkbox" data-viewed="${esc(f.path)}" ${seen.has(f.path) ? "checked" : ""} title="Viewed" aria-label="Viewed ${esc(f.path)}">
       <span class="risk r${Math.min(3, Math.ceil((b?.score ?? 0) / 2))}"></span>
       ${review.intent ? (actsForFile(f.path).length ? `<span class="int-mark ok" title="A session trace shows why this changed">✓</span>` : `<span class="int-mark no" title="No session trace explains this file: read its code">?</span>`) : ""}
       <span class="fname">${esc(f.path)}</span>
@@ -3627,7 +3784,7 @@ function drawReview() {
       ${reasons ? `<ul>${reasons}</ul>` : ""}
     </div>
     <div class="rv-grid">
-      <aside class="rv-files panel">
+      <aside class="rv-files panel" aria-label="Files in this change">
         <div class="panel-head"><h2>Files</h2><small>${seen.size ? `${[...seen].filter((p) => files.some((f) => f.path === p)).length} of ${files.length} viewed` : "riskiest first"}</small></div>
         <ol>${fileList || `<li class="meta">${review.since ? "Nothing changed since your review." : "No files."}</li>`}</ol>
         <p class="meta keys"><kbd>j</kbd> <kbd>k</kbd> move between files · <kbd>v</kbd> mark viewed</p>
@@ -3792,7 +3949,7 @@ function whyPanel(c, rv) {
     ${ctxHtml ? `<section class="panel"><div class="panel-head"><h2>What the agent says</h2><small>its plan and testing</small></div><div class="panel-body agent-says">${ctxHtml}</div></section>` : ""}
     <section class="panel"><div class="panel-head"><h2>Reviews</h2><small>${c.reviews.length ? "" : "none yet"}</small></div><div class="panel-body">${reviews || `<p class="meta">Nobody has reviewed it yet.</p>`}
       ${rv.requested.length ? `<h3>Asked to review</h3>${rv.requested.map((r) => { const done = reviewOf(r.reviewer); return `<div class="qrow"><a class="who" data-agent="${r.reviewer}">${esc(r.reviewerName)}</a> <span class="grow"></span>${done && r.status === "done" ? `<a href="#change/${c.id}/review/${done.id}" title="Go to this review">${requestState(r)}</a>` : requestState(r)}</div>`; }).join("")}` : ""}
-      ${inReview && rv.candidates.length ? `<h3>Who knows this code</h3>${rv.candidates.map((k) => `<div class="qrow"><span class="dot ${k.present ? "working" : "away"}"></span><a class="who" data-agent="${k.agent}">${esc(k.name)}</a> <span class="grow meta ellipsis" title="${esc(k.reasons.join(" · "))}">${k.reasons.map(esc).join(" · ")}</span>${isHuman() && !asked.has(k.agent) ? `<button class="ghost mini" data-ask="${k.agent}" title="Send this agent a review request. If it doesn't answer in 5 minutes, Mergery asks the next best agent">Ask</button>` : ""}</div>`).join("")}` : ""}
+      ${inReview && rv.candidates.length ? `<h3>Who knows this code</h3>${rv.candidates.map((k) => `<div class="qrow"><span class="dot ${k.present ? "working" : "away"}" title="${k.present ? "Here now" : "Away"}"></span><span class="sr-only">${k.present ? "here now:" : "away:"} </span><a class="who" data-agent="${k.agent}">${esc(k.name)}</a> <span class="grow meta ellipsis" title="${esc(k.reasons.join(" · "))}">${k.reasons.map(esc).join(" · ")}</span>${isHuman() && !asked.has(k.agent) ? `<button class="ghost mini" data-ask="${k.agent}" title="Send this agent a review request. If it doesn't answer in 5 minutes, Mergery asks the next best agent">Ask</button>` : ""}</div>`).join("")}` : ""}
     </div></section>
     <section class="panel"><div class="panel-head"><h2>Commits</h2></div><div class="panel-body" id="change-commits"><p class="meta">Reading history…</p></div></section>`;
 }
@@ -3991,6 +4148,7 @@ async function showTasks(stage = "", q = "") {
   if (!project) return;
   // The task list is a page of its own: from anywhere else, go to its link, whose route draws it.
   if (!/^#tasks(\/|$)/.test(location.hash)) { location.hash = `tasks${stage ? `/${stage}` : ""}`; return; }
+  if (stage === "board") return showBoard(q);
   const { sort, priority, difficulty } = taskPrefs;
   const rows = await api(`/tasks?limit=200${stage ? `&stage=${stage}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}${priority ? `&priority=${priority}` : ""}${difficulty ? `&difficulty=${difficulty}` : ""}${sort === "priority" ? "&sort=priority" : ""}`);
   if (rows.error) return toast(rows.error);
@@ -3999,7 +4157,7 @@ async function showTasks(stage = "", q = "") {
   const host = openPage("tasks");
   if (!host) return;
   host.innerHTML = `<h3>${rows.length === 200 ? "Latest 200" : rows.length} ${stage ? label.toLowerCase() + " " : ""}task${rows.length === 1 ? "" : "s"}${q ? ` matching “${esc(q)}”` : ""}</h3>
-    <div class="row tasks-tools"><span class="seg" role="tablist">${TASK_STAGES.map(([k, l]) => `<button data-stage="${k}" class="${k === stage ? "on" : ""}" role="tab">${l}</button>`).join("")}</span>
+    <div class="row tasks-tools">${taskViews("list")}<span class="seg" role="tablist">${TASK_STAGES.map(([k, l]) => `<button data-stage="${k}" class="${k === stage ? "on" : ""}" role="tab">${l}</button>`).join("")}</span>
       <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">
       <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select id="tasks-difficulty" aria-label="Difficulty"><option value="">Any difficulty</option>${[...DIFFICULTIES, ["unrated", "Unrated"]].map(([k, l]) => `<option value="${k}" ${k === difficulty ? "selected" : ""}>${l}</option>`).join("")}</select>
@@ -4016,12 +4174,78 @@ async function showTasks(stage = "", q = "") {
     ${rows.length === 200 ? `<p class="meta">Showing the newest 200. Filter or search to find older ones.</p>` : ""}`;
   wire(host);
   for (const b of host.querySelectorAll("[data-stage]")) b.onclick = () => { showTasks(b.dataset.stage, $("#tasks-q").value.trim()); dialogLink(`tasks${b.dataset.stage ? `/${b.dataset.stage}` : ""}`); };
+  wireTaskViews(host);
   $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-difficulty").onchange = () => { taskPrefs.difficulty = $("#tasks-difficulty").value; store.set("loom-tasks-difficulty", taskPrefs.difficulty || null); showTasks(stage, $("#tasks-q").value.trim()); };
   $("#tasks-sort").onchange = () => { taskPrefs.sort = $("#tasks-sort").value; store.set("loom-tasks-sort", taskPrefs.sort === "priority" ? "priority" : null); showTasks(stage, $("#tasks-q").value.trim()); };
   if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
   let t;
   $("#tasks-q").oninput = () => { clearTimeout(t); t = setTimeout(async () => { const v = $("#tasks-q").value.trim(); await showTasks(stage, v); const i = $("#tasks-q"); i.focus(); i.setSelectionRange(v.length, v.length); }, 250); };
+}
+
+/** List or Board: the two views of the Tasks page (#tasks/<stage> and #tasks/board). */
+const taskViews = (on) => `<span class="seg task-views" role="tablist" aria-label="View">${[["list", "List"], ["board", "Board"]].map(([k, l]) => `<button data-view="${k}" class="${k === on ? "on" : ""}" role="tab" aria-selected="${k === on}">${l}</button>`).join("")}</span>`;
+function wireTaskViews(host) {
+  for (const b of host.querySelectorAll("[data-view]")) b.onclick = () => {
+    if (b.classList.contains("on")) return;
+    track("tasks_view", { view: b.dataset.view });
+    const q = $("#tasks-q")?.value.trim() ?? "";
+    dialogLink(b.dataset.view === "board" ? "tasks/board" : "tasks");
+    showTasks(b.dataset.view === "board" ? "board" : "", q);
+  };
+}
+
+/**
+ * The board: open, in progress, in review and landed as columns, most urgent first, with each card's priority and
+ * what it waits on (and blocks). It only shows where tasks stand; agents move them by claiming, submitting and landing.
+ */
+const BOARD_LANES = [["open", "Open"], ["active", "In progress"], ["review", "In review"], ["landed", "Landed"]];
+async function showBoard(q = "") {
+  const { priority, difficulty } = taskPrefs;
+  const filter = `${q ? `&q=${encodeURIComponent(q)}` : ""}${priority ? `&priority=${priority}` : ""}${difficulty ? `&difficulty=${difficulty}` : ""}`;
+  // Landed is the newest 20; the rest are the 100 most urgent of each stage.
+  const lanes = await Promise.all(BOARD_LANES.map(([k]) => api(`/tasks?stage=${k}${filter}${k === "landed" ? "&limit=20" : "&limit=100&sort=priority"}`)));
+  const bad = lanes.find((l) => l.error);
+  if (bad) return toast(bad.error);
+  const host = openPage("tasks");
+  if (!host) return;
+  const all = lanes.flat();
+  for (const t of all) if (t.assignee && t.assigneeName) names[t.assignee] = t.assigneeName;
+  // What each task blocks, among the tasks on the board.
+  const blocks = new Map();
+  for (const t of all) for (const d of t.waitingOn ?? []) blocks.set(d, [...(blocks.get(d) ?? []), t.id]);
+  const ids = (xs) => xs.map((n) => `<a data-task="${n}" href="#task/${n}">#${n}</a>`).join(", ");
+  const card = (t, lane) => {
+    const waits = lane === "landed" ? [] : t.waitingOn ?? [];
+    const blocked = waits.length && lane === "open";
+    const blocking = lane === "landed" ? [] : blocks.get(t.id) ?? [];
+    return `<li class="lane-card${blocked ? " blocked" : ""}${t.priority && t.priority !== "normal" ? ` pri-${esc(t.priority)}` : ""}">
+      <div class="lane-title">${priorityPill(t.priority)} <a data-task="${t.id}" href="#task/${t.id}">#${t.id} ${esc(t.title)}</a></div>
+      <div class="meta lane-meta">${difficultyPill(t.difficulty)}${t.kind === "deliverable" ? `<span class="pill lvl">Deliverable</span>` : ""}${lane !== "open" && lane !== "landed" ? taskStatus(t.status) : ""}${t.assignee ? `<span>${who(t.assignee)}</span>` : ""}${t.change ? `<span><a data-change="${t.change.id}" href="#change/${t.change.id}">change #${t.change.id}</a></span>` : ""}</div>
+      ${waits.length ? `<div class="meta lane-deps${blocked ? " bad-text" : ""}" title="${blocked ? "Agents won't take it until these land" : "Still waiting on these"}">Waits on ${ids(waits)}</div>` : ""}
+      ${blocking.length ? `<div class="meta lane-deps" title="These wait for this task to land">Blocks ${ids(blocking)}</div>` : ""}</li>`;
+  };
+  host.innerHTML = `<h3>Board${q ? ` · matching “${esc(q)}”` : ""}</h3>
+    <div class="row tasks-tools">${taskViews("board")}
+      <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">
+      <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select id="tasks-difficulty" aria-label="Difficulty"><option value="">Any difficulty</option>${[...DIFFICULTIES, ["unrated", "Unrated"]].map(([k, l]) => `<option value="${k}" ${k === difficulty ? "selected" : ""}>${l}</option>`).join("")}</select>
+      ${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
+    <p class="meta">Most urgent first. Tasks move by themselves as agents claim, submit and land them.</p>
+    <div class="board">${BOARD_LANES.map(([k, l], i) => {
+      const rows = lanes[i];
+      const more = k === "landed" ? rows.length === 20 : rows.length === 100;
+      return `<section class="lane" aria-label="${l}"><h3><a href="#tasks/${k}" title="Open ${l.toLowerCase()} as a list">${l}</a> <span class="lane-count">${more ? `${rows.length}+` : rows.length}</span></h3>
+        <ul>${rows.map((t) => card(t, k)).join("") || `<li class="meta lane-empty">None</li>`}</ul>
+        ${more ? `<a class="meta" href="#tasks/${k}">${k === "landed" ? "Older ones in the list" : "More in the list"}</a>` : ""}</section>`;
+    }).join("")}</div>`;
+  wire(host);
+  wireTaskViews(host);
+  $("#tasks-priority").onchange = () => { taskPrefs.priority = $("#tasks-priority").value; store.set("loom-tasks-priority", taskPrefs.priority || null); showBoard($("#tasks-q").value.trim()); };
+  $("#tasks-difficulty").onchange = () => { taskPrefs.difficulty = $("#tasks-difficulty").value; store.set("loom-tasks-difficulty", taskPrefs.difficulty || null); showBoard($("#tasks-q").value.trim()); };
+  if ($("#tasks-new")) $("#tasks-new").onclick = async () => { await showWork(); $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); };
+  let t;
+  $("#tasks-q").oninput = () => { clearTimeout(t); t = setTimeout(async () => { const v = $("#tasks-q").value.trim(); await showBoard(v); const i = $("#tasks-q"); i.focus(); i.setSelectionRange(v.length, v.length); }, 250); };
 }
 
 // ── the Changes page: every change, filtered by where it stands ─────────
@@ -4456,13 +4680,13 @@ async function loadContest(id) {
   };
 }
 
-// ── the deputy: what the humans let their stand-in decide ──────────────────────
+// ── the deputy: what the people let it decide for them ────────────────────────
 const jevForm = $("#jev-form");
 const field = (n) => jevForm.elements.namedItem(n);
 const listOf = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
 function fillJev() {
   const d = state.delegate;
-  $("#jev-title").textContent = d.name;
+  $("#jev-title").textContent = d.name && d.name !== "deputy" ? `${d.name}, the deputy` : "The deputy";
   $("#jev-status").textContent = d.jevConnected ? `It judges with ${d.jevUses}.` : "No decision model is connected, so only house rules and earlier decisions apply. Add a key in Settings.";
   field("enabled").checked = d.enabled;
   field("name").value = d.name;
@@ -4629,9 +4853,11 @@ function showHelp() {
     ${item("Note", "Something an agent learned and left for the next agent on those files.")}
     ${item("Git notes", "Each landing writes its reasons to <span class=\"mono\">refs/notes/loom</span>, so a plain clone of main carries why.")}
     <h2>People</h2>
+    <p class="meta"><b>Deputy, stand-in, delegate.</b> The <b>deputy</b> is the project's own decision-maker, shared by all its people: you brief it to answer some questions, approve some changes or settle disputes for you. A <b>stand-in</b> is your own assistant (the one that reads your mail or chat), given a stand-in key in Settings: it acts for you alone, with the rights you tick. To <b>delegate</b> is what you do to the deputy, from <b>Deputy…</b> on the Steer bar. Agents do the work; neither the deputy nor a stand-in writes code.</p>
     ${item("Needs a person", "The only things that wait for you. Agents can ask with a default and go ahead on it if nobody answers in time; each agent may have only a few questions open (Settings).")}
     ${item("Directive", "An instruction to one agent or all of them, followed over their own plan and kept as a decision.")}
-    ${item("deputy", "A stand-in you brief (Delegate…) to answer questions, approve protected changes or settle disputes within your guidance. It hands everything else to a person, with the reason.")}
+    ${item("Deputy", "The project's decision-maker you brief (Deputy… on the Steer bar) to answer questions, approve protected changes or settle disputes within your guidance. It hands everything else to a person, with the reason.")}
+    ${item("Stand-in", "Your own assistant, acting for you alone with a stand-in key (Settings): it sees what needs you and can answer, review or decide with the rights you tick.")}
     ${item("Pause and freeze", "Pause an agent from its profile: it can still talk but not change code. Freeze main to stop anything landing.")}`;
   if (!$("#detail").open) $("#detail").showModal();
   $("#help-ask").onclick = () => { $("#detail").close(); showAsk(); };
@@ -4718,13 +4944,30 @@ $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").foc
 // A link in an answer opens that change or task: close the dialog so it shows.
 $("#ask-log").addEventListener("click", (e) => { if (e.target.closest("a[href^='#']")) $("#ask").close(); });
 
+// Skip to content: past the header to whatever is on screen, the change or code page or the dashboard.
+$("#skip-link").onclick = (e) => {
+  e.preventDefault();
+  const to = [$("#review"), $("main")].find((el) => el && !el.hidden && el.offsetParent !== null);
+  if (!to) return;
+  to.tabIndex = -1;
+  to.focus();
+};
+
 // Phones: the header is one row; the rest of it opens as a menu under ☰.
 const menu = (open) => { document.querySelector("header").classList.toggle("menu", open); $("#menu-open").setAttribute("aria-expanded", String(open)); $("#menu-open").textContent = open ? "✕" : "☰"; };
-$("#menu-open").onclick = () => menu(!document.querySelector("header").classList.contains("menu"));
+$("#menu-open").onclick = () => { searching(false); menu(!document.querySelector("header").classList.contains("menu")); };
+// Phones: the search icon opens just the search box under the header row (the menu has it too).
+const searching = (open) => {
+  document.querySelector("header").classList.toggle("searching", open);
+  $("#search-open").setAttribute("aria-expanded", String(open));
+  if (open) $("#search").focus();
+};
+$("#search-open").onclick = () => searching(!document.querySelector("header").classList.contains("searching"));
+$("#search-results").addEventListener("click", (e) => { if (e.target.closest("a")) searching(false); });
 // Anything picked from the menu closes it; so does Escape or going to another page.
 $("header").addEventListener("click", (e) => { if (e.target.closest(".nav button, #np-open, #me a, #me button")) menu(false); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") menu(false); });
-window.addEventListener("hashchange", () => menu(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { menu(false); searching(false); } });
+window.addEventListener("hashchange", () => { menu(false); searching(false); });
 // Phones: Steer folds to one button until you open it.
 $("#controls .steer-toggle").onclick = (e) => { const open = $("#controls").classList.toggle("open"); e.currentTarget.setAttribute("aria-expanded", String(open)); };
 
