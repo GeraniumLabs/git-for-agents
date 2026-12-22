@@ -676,6 +676,49 @@ export interface IntentAct {
   ask?: number;
   /** A Mergery call that only keeps the books (claimed, wrote, submitted): folded away under the decisions. */
   bookkeeping?: boolean;
+  /** Said by the agent to Mergery (its intent, a file's reason, its summary), not read from a session trace. */
+  stated?: boolean;
+}
+
+/** The lead of a markdown summary: its first paragraph, as one line. */
+function leadOf(summary: string | null | undefined, max = 400): string {
+  const first = (summary ?? "").trim().split(/\n\s*\n/)[0].replace(/\s+/g, " ").trim();
+  return first.length > max ? `${first.slice(0, max - 1)}…` : first;
+}
+
+/**
+ * A change's intent in its author's own words, from what it told Mergery: what it planned to touch and why
+ * (declare_intent), why each file is in the change (explanations, or the intent's per-path reasons), and what it
+ * submitted. Needs no session trace. Files a trace already shows being edited don't get a stated line too.
+ */
+export function statedIntent(input: {
+  intents: { paths: string; description: string | null; reasons?: string | null; created_at: number | null }[];
+  explained: Record<string, string>;
+  paths: string[];
+  summary: string | null;
+  changeId: number;
+  submittedAt: number | null;
+  agentName?: string;
+  traced?: string[];
+}): (IntentAct & { at: number | null; agentName?: string })[] {
+  const out: (IntentAct & { at: number | null; agentName?: string })[] = [];
+  let seq = 0;
+  const add = (a: Omit<IntentAct, "seq" | "stated"> & { at: number | null }) => out.push({ ...a, seq: ++seq, stated: true, ...(input.agentName ? { agentName: input.agentName } : {}) });
+  for (const i of input.intents) {
+    let paths: string[] = [];
+    try { paths = JSON.parse(i.paths); } catch { /* an unreadable row says nothing */ }
+    const why = (i.description ?? "").trim();
+    add({ kind: "loom", what: `Planned to change ${paths.join(", ") || "files"}`, ...(why ? { why } : {}), files: [], ts: i.created_at, at: i.created_at, bookkeeping: !why });
+  }
+  const traced = input.traced ?? [];
+  for (const p of input.paths) {
+    const why = input.explained[p]?.trim();
+    if (!why || traced.some((f) => samePath(f, p))) continue;
+    add({ kind: "edit", what: p, why, files: [p], ts: input.submittedAt, at: input.submittedAt });
+  }
+  const lead = leadOf(input.summary);
+  add({ kind: "loom", what: `Submitted change #${input.changeId}`, ...(lead ? { why: lead } : {}), files: [], ts: input.submittedAt, at: input.submittedAt, bookkeeping: !lead });
+  return out;
 }
 
 export interface Intent {

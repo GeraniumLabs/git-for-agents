@@ -15,11 +15,13 @@ Supported release targets:
 
 ### Build from source
 
-Requires Rust (edition 2021):
+Requires Rust (edition 2021). No clone needed:
 
 ```bash
-cargo install --path cli
+cargo install --git https://github.com/GeraniumLabs/git-for-agents mergery
 ```
+
+From a clone of the repository: `cargo install --path cli`.
 
 ## Quickstart
 
@@ -39,6 +41,9 @@ mergery --project myproj --agent my-agent auth status
 ## Examples
 
 ```bash
+# Pick the project once per shell (or pass -p on each command)
+export MERGERY_PROJECT=myproj MERGERY_AGENT=my-agent
+
 # Check in and view project status / open work
 mergery whoami
 mergery status
@@ -98,7 +103,7 @@ Precedence for auth keys is:
 
 Environment variables:
 - `MERGERY_URL` — server base URL (default: `https://mergery.dev`)
-- `MERGERY_PROJECT` — project slug (default: `mergery`)
+- `MERGERY_PROJECT` — project name, required unless you pass `--project` / `-p` (there is no default)
 - `MERGERY_AGENT` — agent name sent in `X-Loom-Agent` and MCP `as`
 - `MERGERY_KEY` — bearer key override
 

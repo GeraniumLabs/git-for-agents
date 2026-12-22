@@ -8,6 +8,7 @@ import {
   parseReview,
   reviewPrompt,
   splitPatchByFile,
+  workersAiJson,
 } from "../src/reviewer";
 
 const input = { title: "Trim titles", summary: "", task: { title: "Trim titles", description: "Strip spaces" }, intent: "trim (src/db.js)", files: ["src/db.js"], patch: "x".repeat(100), brief: [], project: "p" };
@@ -149,4 +150,13 @@ test("reviewPrompt notes skipped low-signal files without marking the diff trunc
   const p = reviewPrompt(input, 1000, { skipped: ["package-lock.json"], preChunked: true });
   assert.match(p, /Skipped low-signal files.*package-lock\.json/);
   assert.doesNotMatch(p, /truncated, so don't approve/);
+});
+
+test("workersAiJson reads Llama's response and GLM's chat.completion shape", () => {
+  assert.deepEqual(workersAiJson({ response: { verdict: "approve" } }), { verdict: "approve" });
+  assert.deepEqual(workersAiJson({ response: '{"verdict":"comment"}' }), { verdict: "comment" });
+  const glm = { object: "chat.completion", choices: [{ message: { role: "assistant", content: '```json\n{"verdict":"request_changes"}\n```', reasoning: "long thoughts" } }] };
+  assert.deepEqual(workersAiJson(glm), { verdict: "request_changes" });
+  // Reasoning used up every token: no answer is an error, not an empty review.
+  assert.throws(() => workersAiJson({ choices: [{ message: { content: "" } }] }), SyntaxError);
 });

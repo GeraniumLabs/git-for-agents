@@ -1768,12 +1768,42 @@ test("a change's intent: the person's asks and decisions, the agent's acts and r
   const it = await admin.req("GET", `/changes/${ch.id}/intent`);
   assert.deepEqual(it.paths, ["src/db.js"]);
   assert.deepEqual(it.person.map((p: any) => [p.kind, p.text]), [["ask", "Trim titles before saving"], ["review", "approved: Trimming at the source is right"]]);
-  assert.deepEqual(it.agent.map((a: any) => a.kind), ["edit", "command"], "the push in the turn that edited db.js; not the later one");
+  assert.equal(it.traced, true);
+  assert.deepEqual(it.agent.filter((a: any) => !a.stated).map((a: any) => a.kind), ["edit", "command"], "the push in the turn that edited db.js; not the later one");
+  assert.deepEqual(it.agent.filter((a: any) => a.stated).map((a: any) => [a.kind, a.what]), [["loom", `Submitted change #${ch.id}`]], "the agent's own account comes along");
   assert.match(it.agent[0].why, /keeps every caller covered/);
   assert.equal(it.agent[0].trace, tr.id);
   assert.deepEqual(it.evidence.map((e: any) => [e.trace, e.sha256]), [[tr.id, tr.sha256]]);
   assert.deepEqual(it.unexplained, []);
   assert.equal((await admin.change(ch.id)).status !== undefined, true, "the public change view still works");
+});
+
+test("a change with no trace still has an Intent: the agent's plan, its reasons per file and its summary", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-stated");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "stated intent", files: SEED, requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.req("POST", "/intents", { taskId: t.id, paths: ["src/db.js", "src/server.js"], description: "Trim titles where they're saved" });
+  const files = { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n", "src/server.js": (await ada.read("src/server.js", ws)) + "\n// note\n" };
+  await ada.write(ws, files, "trim");
+  const ch = await ada.req("POST", "/changes", { taskId: t.id, title: t.title, summary: "Titles are trimmed before saving.\n\n## What changed\n- db.js", explanations: { "src/db.js": "Trim before insert so every caller is covered" } });
+  assert.match(ch.explainHint, /1 of 2 files have no reason.*src\/server\.js/, "submit names the files a reviewer gets no reason for");
+  const it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(it.traced, false);
+  assert.deepEqual(it.agent.map((a: any) => [a.kind, a.what, a.stated]), [
+    ["loom", "Planned to change src/db.js, src/server.js", true],
+    ["edit", "src/db.js", true],
+    ["loom", `Submitted change #${ch.id}`, true],
+  ]);
+  assert.equal(it.agent[1].why, "Trim before insert so every caller is covered");
+  assert.deepEqual(it.unexplained, ["src/server.js"]);
+  const upd = await ada.req("POST", `/changes/${ch.id}/update`, { explanations: { "src/server.js": "A note for the next reader" } });
+  assert.equal(upd.explainHint, undefined, "every file has a reason now");
+  assert.deepEqual((await admin.req("GET", `/changes/${ch.id}/intent`)).unexplained, []);
 });
 
 test("session traces are opt-in: a person's trace key installs the hook, uploads as their agent, and can do nothing else", { skip: !url, timeout: 120_000 }, async () => {
@@ -3077,6 +3107,60 @@ test("a team speaks to people through its lead, and its change needs one approva
   const r2 = await outsider.review(ch.id, "approve", "fine");
   assert.equal(r2.approval.outsideNeeded, false);
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
+});
+
+test("personal tokens act as their person on the project API until revoked; browser sessions are listed and signed out from elsewhere", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-pat");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "tokens and sessions", requiredApprovals: 1 });
+  const login = `pat${Date.now().toString(36).slice(-5)}`;
+  await admin.req("POST", "/members", { login });
+  const signIn = async (ua: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual", headers: { "user-agent": ua } })).headers.get("set-cookie") ?? "").split(";")[0];
+  const laptop = await signIn("Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0");
+  const phone = await signIn("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1");
+  const site = (cookie: string, method: string, path: string, body?: unknown) => fetch(`${url}/api${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const meVia = (headers: Record<string, string>) => fetch(`${url}/api/projects/${name}/me`, { headers }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  // Tokens: made from a browser, shown once, listed without the secret, and they act as the person.
+  assert.equal((await site(laptop, "POST", "/account/tokens", { name: "" })).status, 400);
+  const made = await site(laptop, "POST", "/account/tokens", { name: "release script", days: 30 });
+  assert.equal(made.status, 200);
+  const token = made.body.token as string;
+  assert.match(token, /^mergery_pat_[A-Za-z0-9]{32}$/);
+  const list = (await site(laptop, "GET", "/account/tokens")).body;
+  assert.equal(list.length, 1);
+  assert.equal(list[0].last4, token.slice(-4));
+  assert.ok(!JSON.stringify(list).includes(token), "the list never shows the token");
+  const asPerson = await meVia({ authorization: `Bearer ${token}` });
+  assert.equal(asPerson.status, 200);
+  assert.equal(asPerson.body.agent.name, login, "the token acts as its person");
+  assert.equal((await fetch(`${url}/api/account/tokens`, { headers: { authorization: `Bearer ${token}` } })).status, 401, "a token can't manage tokens");
+  assert.equal((await site(phone, "DELETE", `/account/tokens/pat_nosuchtoken`)).status, 404);
+  assert.equal((await site(phone, "DELETE", `/account/tokens/${made.body.id}`)).status, 200);
+  assert.equal((await meVia({ authorization: `Bearer ${token}` })).status, 401, "a revoked token stops working");
+  assert.equal((await meVia({ authorization: "Bearer mergery_pat_madeup" })).status, 401);
+
+  // Sessions: each sign-in is listed with its browser, the asking one marked.
+  const sessions = (await site(laptop, "GET", "/account/sessions")).body;
+  assert.deepEqual(sessions.map((x: any) => x.device).sort(), ["Firefox on Linux", "Safari on iOS"]);
+  assert.equal(sessions.find((x: any) => x.current).device, "Firefox on Linux");
+  const phoneId = sessions.find((x: any) => !x.current).id;
+  assert.equal((await site(laptop, "DELETE", `/account/sessions/${phoneId}`)).status, 200);
+  assert.equal((await site(phone, "GET", "/account")).status, 401, "the phone is signed out");
+  assert.equal((await site(laptop, "GET", "/account")).status, 200, "the laptop isn't");
+
+  // Sign out everywhere else keeps this browser only.
+  const tablet = await signIn("Mozilla/5.0 (X11; CrOS x86_64) Chrome/120.0 Safari/537.36");
+  assert.equal((await site(tablet, "GET", "/account")).status, 200);
+  assert.equal((await site(laptop, "POST", "/account/sessions/others", {})).body.revoked, 1);
+  assert.equal((await site(tablet, "GET", "/account")).status, 401);
+  assert.equal((await site(laptop, "GET", "/account")).status, 200);
+  assert.equal((await site(laptop, "GET", "/account/sessions")).body.length, 1);
+
+  // Signing out ends the session for good, even for a copy of its cookie.
+  await fetch(`${url}/auth/logout`, { method: "POST", headers: { cookie: laptop } });
+  assert.equal((await site(laptop, "GET", "/account")).status, 401);
 });
 
 test("an owner renames, archives and hands over a project: the id stays, archived is read-only and reversible, only owners can", { skip: !url, timeout: 120_000 }, async () => {

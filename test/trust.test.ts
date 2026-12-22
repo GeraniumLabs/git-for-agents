@@ -156,12 +156,12 @@ test("a slow Trust is named in the error, and a merge waits longer than a note",
     });
     return t.f(url, init);
   }) as unknown as typeof fetch;
-  const link = new TrustLink({ url: "http://trust.test", canCreate: true, project: "demo", store, fetch: slow, timeoutMs: 30, mergeTimeoutMs: 200 });
+  const link = new TrustLink({ url: "http://trust.test", canCreate: true, project: "demo", store, fetch: slow, timeoutMs: 100, mergeTimeoutMs: 3000 });
   await link.remember("note:1", "agent-a", { title: "a", body: "a", kind: "fact", sources: [], derivation: "observed" });
-  delay = 80;
+  delay = 400;
   await assert.rejects(link.remember("note:2", "agent-b", { title: "b", body: "b", kind: "fact", sources: [], derivation: "observed" }), /Trust didn't answer POST \/sessions within 0 s/);
   const out = await link.merged("agent-a", "def456", "#3", ["src/a.ts"]);
-  assert.deepEqual(out.flagged, ["e9"], "80 ms is inside the merge's limit");
+  assert.deepEqual(out.flagged, ["e9"], "400 ms is inside the merge's limit");
 });
 
 test("a merge reports at most MERGE_PATHS_MAX files", async () => {

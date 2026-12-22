@@ -28,13 +28,15 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, sha256 as digestOf, typeOf } from "./attachments";
-import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, statedIntent, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
+import { searchWords } from "./search";
 import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
+import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "./runners";
@@ -470,6 +472,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS help_quota (who TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, minute INTEGER NOT NULL DEFAULT 0, mn INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (who, day));
       CREATE TABLE IF NOT EXISTS account_usage (account TEXT NOT NULL, month TEXT NOT NULL, meter TEXT NOT NULL, used REAL NOT NULL DEFAULT 0, warned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, month, meter));
       ${ORG_TABLES}
+      ${PERSONAL_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
         task_id INTEGER, change_id INTEGER, path TEXT, line INTEGER, title TEXT,
@@ -1166,6 +1169,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const body = (m === "POST" || m === "PUT") && !rawUpload ? await req.json<any>().catch(() => ({})) : {};
     // Where links in webhooks point; the Durable Object only learns its origin from requests.
     if (url.hostname !== "do" && this.meta("project") && this.meta("origin") !== url.origin) this.setMeta("origin", url.origin);
+    // The public origin for links we hand back. Calls from the MCP endpoint and the Worker arrive as "https://do",
+    // which is no address anyone can open, so they get the origin the project last saw from outside.
+    const origin = url.hostname !== "do" ? url.origin : this.meta("origin") ?? "";
 
     // Egress instances: the Worker retries GitHub's token exchange from here when github.com
     // rate-limits its own location. Only the Worker's internal calls (host "do") reach it.
@@ -1279,6 +1285,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
         }
         const r = this.sql.exec("SELECT name, owner, org, archived, private FROM projects WHERE name = ?", name).one();
         return json({ name, owner: r.owner ?? null, org: r.org ?? null, archived: !!r.archived, private: !!r.private });
+      }
+      // People's own tokens and browser sessions (src/personal.ts).
+      if (b && ["tokens", "token", "sessions", "session"].includes(b)) {
+        try { return json(await personalRegistry(this.sql, m, b, c, url, body)); } catch (e) { if (e instanceof PersonalError) throw new HttpError(e.status, e.message); throw e; }
       }
       // Organizations, their people and invites, and people's own settings (src/orgs.ts).
       if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person", "email-invites", "invite-mail", "mail-optout"].includes(b)) {
@@ -1395,7 +1405,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
+      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
       if (a === "overview") return json(this.overview());
       if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
       if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
@@ -1440,7 +1450,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
-      if (a === "skill") return new Response(skill(url.origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      if (a === "skill") return new Response(skill(origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
       if (a === "members") return json(this.members());
@@ -1472,12 +1482,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "traces" && b === "upload" && c && !d && m === "POST") return json(await this.uploadByLink(c, req, Object.fromEntries(url.searchParams)));
 
     // Agents register themselves with a join code an owner shared.
-    if (a === "join" && m === "POST") return json(await this.join(body, url.origin));
+    if (a === "join" && m === "POST") return json(await this.join(body, origin));
     if (a === "standin-skill" && m === "GET") {
       // Fetched with a stand-in key, the skill names the person and the key's rights.
       const by = req.headers.get("authorization") ? await this.authenticate(req).catch(() => null) : null;
       const si = by && by !== "admin" && by.standin ? by : null;
-      return new Response(standinSkill(url.origin, this.project, si?.name ?? null, si?.standin?.scopes ?? null), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      return new Response(standinSkill(origin, this.project, si?.name ?? null, si?.standin?.scopes ?? null), { headers: { "content-type": "text/markdown; charset=utf-8" } });
     }
 
     const who = await this.authenticate(req);
@@ -1519,16 +1529,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("delete the project");
       return json(await this.deleteProject(url.searchParams.get("confirm") ?? body.confirm ?? ""));
     }
-    if (a === "attention" && m === "GET") return json(await this.attentionFeed(actor, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin));
+    if (a === "attention" && m === "GET") return json(await this.attentionFeed(actor, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin));
     if (a === "standins") {
       if (b === "me" && m === "GET") {
         if (!actor.standin) throw new HttpError(400, "this isn't a stand-in key");
-        return json(this.standinInfo(actor, url.origin));
+        return json(this.standinInfo(actor, origin));
       }
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only people make stand-ins, for themselves");
       if (m === "GET" && !b) return json(this.standins(actor));
-      if (m === "POST" && !b) return json(await this.createStandin(actor, body, url.origin));
-      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, url.origin));
+      if (m === "POST" && !b) return json(await this.createStandin(actor, body, origin));
+      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, origin));
       if (m === "POST" && b && !c) return json(await this.updateStandin(actor, b, body));
       if (m === "DELETE" && b) return json(this.revokeStandin(actor, b));
     }
@@ -1537,7 +1547,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("manage webhooks");
       if (m === "GET" && !b) return json(this.hookRows());
       if (m === "POST" && !b) return json(await this.createHook(actor, body));
-      if (m === "POST" && b && c === "test") return json(await this.testHook(b, url.origin));
+      if (m === "POST" && b && c === "test") return json(await this.testHook(b, origin));
       if (m === "DELETE" && b) return json(this.revokeHook(actor, b));
     }
     if (a === "join-codes") {
@@ -1550,7 +1560,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "me" && b === "key" && m === "POST") return json(await this.rotateKey(actor, actor.id));
     if (a === "me" && b === "email") {
       if (m === "GET") return json(this.emailView(actor));
-      if (m === "POST" && c === "test") return json(await this.testEmail(actor, url.origin));
+      if (m === "POST" && c === "test") return json(await this.testEmail(actor, origin));
       if (m === "POST" && c === "prefs") return json(this.setEmailPrefs(actor, body));
       if (m === "POST") return json(this.setEmail(actor, body.email));
     }
@@ -1644,7 +1654,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("import issues");
       return json(await this.importIssues(actor, body));
     }
-    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, url.origin));
+    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
     if (a === "me") return json(await this.withSkills(actor, this.me(actor), "whoami"));
     if (a === "skills" && b === "starter" && m === "POST") return json(await this.starterSkillTask(actor));
@@ -2750,7 +2760,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Who already knows this code, so the author can ask them to review it.
     const traceAsk = this.traceAsk(actor, id);
     const hint = summaryHint(body.summary);
-    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}) };
+    const explainHint = this.unexplainedHint(id);
+    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
@@ -2800,7 +2811,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
     const hint = body.summary != null ? summaryHint(body.summary) : null;
-    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}) };
+    const explainHint = this.unexplainedHint(id);
+    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   /**
@@ -8629,7 +8641,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const total = agents.length;
     const tasks = text ? this.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ? ORDER BY updated_at DESC LIMIT 8", like, num || -1).toArray().map((t) => ({ ...t, assigneeName: this.agentName(t.assignee as string) })) : [];
     const changes = text ? this.sql.exec("SELECT id, title, status, agent_id FROM changes WHERE instr(lower(title), ?) > 0 OR id = ? OR instr(lower(files), ?) > 0 ORDER BY updated_at DESC LIMIT 8", like, num || -1, like).toArray().map((c) => ({ ...c, agentName: this.agentName(c.agent_id as string) })) : [];
-    return { agents: agents.slice(0, limit), total, tasks, changes };
+    // Decisions and agent notes still in force, matched by every word that carries the query.
+    const words = text ? searchWords(text) : [];
+    const all = (expr: string) => words.map(() => `instr(lower(${expr}), ?) > 0`).join(" AND ");
+    const decisions = words.length ? this.decisionRows(`retired_at IS NULL AND ${all("coalesce(question, '') || ' ' || decision || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
+      .map((d: any) => ({ id: d.id, kind: d.kind, question: d.question, decision: d.decision, paths: d.paths, by: d.by, byName: d.byName, task: d.task_id, change: d.change_id, createdAt: d.created_at })) : [];
+    const notes = words.length ? this.noteRows(`retired_at IS NULL AND ${all("text || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
+      .map((n) => ({ id: n.id, kind: n.kind, text: n.text, paths: n.paths, by: n.by, byName: n.byName, task: n.task, change: n.change, createdAt: n.createdAt })) : [];
+    return { agents: agents.slice(0, limit), total, tasks, changes, decisions, notes };
   }
 
   /** One agent, when someone needs to track it down. */
@@ -9023,7 +9042,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (this.env.LOOM_REVIEW_MODEL_URL) return "Claude, through a local stand-in";
     if (saved) return "Claude, with the project's Anthropic key, through AI Gateway";
     if (this.env.ANTHROPIC_API_KEY) return "Claude, with the server's Anthropic key, through AI Gateway";
-    if (this.env.AI) return "Llama 4 Scout on Workers AI, through AI Gateway (no key needed)";
+    if (this.env.AI) return "GLM 5.3 on Workers AI, through AI Gateway (no key needed)";
     return null;
   }
 
@@ -10374,15 +10393,36 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (people.has(r.reviewer as string)) person.push({ kind: "review", text: `${r.verdict === "approve" ? "approved" : "requested changes"}${r.body ? `: ${r.body}` : ""}`, at: r.created_at, by: r.reviewer, byName: this.agentName(r.reviewer as string) });
     }
     person.sort((x, y) => (x.at ?? 0) - (y.at ?? 0));
+    // What the agent told Mergery itself: its plan, why each file is in the change, and what it submitted. Every change has
+    // some of this, so the Intent view works with no session trace; a trace pins acts to steps, these are marked stated.
+    const stated = statedIntent({
+      intents: this.sql.exec("SELECT paths, description, reasons, created_at FROM intents WHERE task_id = ? AND agent_id = ? ORDER BY id", ch.task_id, ch.agent_id).toArray() as any[],
+      explained: this.explainedFor(ch), paths, summary: ch.summary as string | null, changeId: id, submittedAt: ch.created_at as number, agentName: this.agentName(ch.agent_id as string) ?? undefined,
+      traced: agent.filter((a) => a.kind === "edit").flatMap((a) => a.files as string[]),
+    });
+    const plans = stated.filter((a) => a.what.startsWith("Planned"));
+    agent.unshift(...plans);
+    agent.push(...stated.filter((a) => !plans.includes(a)));
     return {
-      change: id, title: ch.title, summary: ch.summary, paths,
+      change: id, title: ch.title, summary: ch.summary, paths, traced: traces.length > 0,
       task: { id: task.id, title: task.title, description: task.description, by: task.created_by, byName: task.created_by ? this.agentName(task.created_by as string) : null, byPerson: people.has(task.created_by as string), from: this.taskFrom(task).from },
       // The person the change's agent worked for when it was submitted.
       directedBy: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id))?.login ?? null,
       person, agent,
       evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id), person: this.humanRef(this.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
-      unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
+      unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && (a.why || a.trace) && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
     };
+  }
+
+  /** The files of a change that neither a trace nor the author's own words explain, for a nudge at submit. */
+  private unexplainedHint(id: number): string | null {
+    const ch = this.change(id);
+    const why = this.explainedFor(ch);
+    const files = (ch.files as FileChange[]).map((f) => f.path);
+    const missing = files.filter((p) => !why[p]);
+    if (files.length < 2 || !missing.length) return null;
+    const shown = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ` and ${missing.length - 5} more` : "");
+    return `${missing.length} of ${files.length} files have no reason a reviewer can read in the Intent view (${shown}). Add one line each with update_change {changeId: ${id}, explanations: {path: why}}: what you changed there and why.`;
   }
 
   /** Check a trace's stored log still matches the fingerprint taken when it arrived. */

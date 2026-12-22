@@ -1158,16 +1158,17 @@ const ACT_LABEL = { edit: "Edited", loom: "Mergery", command: "Ran", refused: "R
 const PERSON_LABEL = { ask: "Asked", decision: "Decided", review: "Reviewed" };
 
 const samePathUi = (a, b) => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
-const actId = (a) => `act-${a.trace}-${a.seq}`;
+const actId = (a) => (a.trace ? `act-${a.trace}-${a.seq}` : `act-s-${a.seq}`);
 /** The agent's acts that touched a file, from the change's intent. */
 const actsForFile = (path) => (review?.intent?.agent ?? []).filter((a) => a.files.some((f) => samePathUi(f, path)));
 const askOf = (a) => review?.intent?.person.find((p) => p.kind === "ask" && p.trace === a.trace && p.seq === a.ask);
-const pin = (x) => (x.trace ? `<span class="meta" title="Step ${x.seq} of session trace #${x.trace}">trace #${x.trace} · step ${x.seq}</span>` : "");
+const pin = (x) => (x.trace ? `<span class="meta" title="Step ${x.seq} of session trace #${x.trace}">trace #${x.trace} · step ${x.seq}</span>`
+  : x.stated ? `<span class="meta stated" title="The agent said this to Mergery; no session trace backs it">stated</span>` : "");
 
 /** Above a file's diff: why it changed (the agent's reason and what it was asked), or that no trace says. */
 function fileIntentHtml(path) {
   const acts = actsForFile(path);
-  if (!acts.length) return `<div class="file-intent none">No session trace shows why this file changed. Its code is the only record: read it closely.</div>`;
+  if (!acts.length) return `<div class="file-intent none">Neither the agent nor a session trace says why this file changed. Its code is the only record: read it closely.</div>`;
   return `<div class="file-intent">${acts.slice(0, 3).map((a) => {
     const ask = askOf(a);
     return `<div class="fi-row"><span class="k">${ACT_LABEL[a.kind] ?? a.kind}</span>
@@ -1215,12 +1216,13 @@ function intentHtml(it, shown = [], canComment = false) {
   return `<div class="intent">
     <h3>What was asked</h3>
     ${it.task ? `<p class="meta">Task #${it.task.id} “${esc(it.task.title)}”${it.task.byName ? `, filed by ${esc(it.task.byName)}${it.task.byPerson ? "" : it.task.from ? ` (an agent, for ${esc(it.task.from)})` : " (an agent)"}` : ""}${it.task.description ? `: ${esc(it.task.description)}` : ""}</p>` : ""}
-    ${person ? `<ol class="int-list">${person}</ol>` : `<p class="meta">No person's words reach this change in its traces.</p>`}
+    ${person ? `<ol class="int-list">${person}</ol>` : `<p class="meta">${it.traced ? "No person's words reach this change in its traces." : "No person's decisions or reviews on this change yet."}</p>`}
     <h3>What the agent did, and why</h3>
     ${it.directedBy ? `<p class="meta">The agent works for <b>${esc(it.directedBy)}</b>${it.task?.from && it.task.from !== it.directedBy ? `; the task came from ${esc(it.task.from)}` : ""}.</p>` : ""}
     ${agent ? `<ol class="int-list">${agent}</ol>` : `<p class="meta">The traces don't show the agent working on this change's files.</p>`}
-    ${it.unexplained.length ? `<p class="warn">No trace shows how these changed: ${it.unexplained.map(codeLink).join(", ")}. Review their code.</p>` : `<p class="meta">Every file in the change is accounted for in a trace.</p>`}
-    <p class="meta">Evidence: ${it.evidence.map((e) => `trace #${e.trace}${e.version > 1 ? ` v${e.version}` : ""} by ${esc(e.agentName)}${e.person ? ` (for ${esc(e.person)})` : ""}${e.sha256 ? ` <span class="mono" title="${esc(e.sha256)}">sha256 ${esc(e.sha256.slice(0, 12))}</span>` : ""}`).join(" · ")}</p>
+    ${it.unexplained.length ? `<p class="warn">Nothing says why these changed: ${it.unexplained.map(codeLink).join(", ")}. Review their code.</p>` : `<p class="meta">Every file in the change has a reason${it.traced ? "" : ", in the agent's own words"}.</p>`}
+    ${it.traced ? "" : `<p class="meta">Evidence: what the agent told Mergery (its intent, a reason per file, its summary), marked <b>stated</b>. No session trace backs it yet; with traces on, each act is pinned to a fingerprinted step of the session${isOwner() ? ` (<a href="#settings/traces">Session traces</a>)` : ""}.</p>`}
+    ${it.traced ? `<p class="meta">Evidence: ${it.evidence.map((e) => `trace #${e.trace}${e.version > 1 ? ` v${e.version}` : ""} by ${esc(e.agentName)}${e.person ? ` (for ${esc(e.person)})` : ""}${e.sha256 ? ` <span class="mono" title="${esc(e.sha256)}">sha256 ${esc(e.sha256.slice(0, 12))}</span>` : ""}`).join(" · ")}</p>` : ""}
   </div>`;
 }
 
@@ -1315,6 +1317,19 @@ function addEvent(e, isNew) {
 }
 
 // ── finding agents, tasks, changes and files ────────────────────────────
+const clip = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+/** A decision or an agent's note found by search, whole, with where it came from. Search finds ones the Memory tab's short lists leave out. */
+function showFound(x, decision) {
+  if (!x) return;
+  const from = [x.task ? `<a data-task="${x.task}">task #${x.task}</a>` : "", x.change ? `<a data-change="${x.change}">change #${x.change}</a>` : ""].filter(Boolean).join(" · ");
+  $("#detail-body").innerHTML = `<h3>${decision ? "Decision" : "Note"} #${x.id} <small>${decision ? KIND[x.kind] ?? esc(x.kind) : esc(x.kind)}</small></h3>
+    <p class="meta">${decision ? "Decided" : "Written"} by ${esc(x.byName ?? x.by ?? "someone")}${x.createdAt ? ` · ${ago(x.createdAt)} ago` : ""}${from ? ` · from ${from}` : ""}</p>
+    ${x.question ? `<p class="meta">${esc(x.question)}</p>` : ""}
+    <div class="card">${esc(decision ? x.decision : x.text)}</div>
+    <p class="meta">${x.paths?.length ? `Applies to <span class="mono">${x.paths.map(esc).join(", ")}</span>` : "Applies to the whole project"}. ${decision ? "Agents get it when they declare work on those files." : "The next agent on those files gets it."}</p>`;
+  wire($("#detail-body"));
+  if (!$("#detail").open) $("#detail").showModal();
+}
 let searchTimer;
 $("#search").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 150); };
 $("#search").onkeydown = (e) => { if (e.key === "Escape") { $("#search").value = ""; $("#search-results").hidden = true; } };
@@ -1329,9 +1344,12 @@ async function runSearch() {
     section(`Agents${r.total > r.agents.length ? ` (${r.total}, showing ${r.agents.length})` : ""}`, r.agents.map((a) => `<a class="hit" data-agent="${esc(a.id)}"><span class="dot ${a.state}"></span><b>${esc(a.name)}</b> <span class="meta">${a.under ? `under ${esc(a.under.name)} · ` : ""}${a.state}${a.task ? ` · #${a.task.id} ${esc(a.task.title)}` : ""}</span></a>`).join(""))
     + section("Tasks", r.tasks.map((t) => `<a class="hit" data-task="${t.id}">#${t.id} ${esc(t.title)} <span class="meta">${t.status}${t.assigneeName ? ` · ${esc(t.assigneeName)}` : ""}</span></a>`).join(""))
     + section("Changes", r.changes.map((c) => `<a class="hit" data-change="${c.id}">#${c.id} ${esc(c.title)} <span class="meta">${c.status} · ${esc(c.agentName)}</span></a>`).join(""))
+    + section("Decisions", (r.decisions ?? []).map((d) => `<a class="hit" data-found="d${d.id}">${esc(clip(d.decision, 90))} <span class="meta">${KIND[d.kind] ?? esc(d.kind)} #${d.id} · ${esc(d.byName ?? d.by ?? "")}</span></a>`).join(""))
+    + section("Notes", (r.notes ?? []).map((n) => `<a class="hit" data-found="n${n.id}">${esc(clip(n.text, 90))} <span class="meta">${esc(n.kind)} #${n.id} · ${esc(n.byName ?? n.by ?? "")}</span></a>`).join(""))
     || `<p class="empty">Nothing matches “${esc(q)}”.</p>`;
   $("#search-results").hidden = false;
   wire($("#search-results"));
+  for (const a of $("#search-results").querySelectorAll("[data-found]")) a.onclick = () => showFound(a.dataset.found[0] === "d" ? r.decisions.find((d) => `d${d.id}` === a.dataset.found) : r.notes.find((n) => `n${n.id}` === a.dataset.found), a.dataset.found[0] === "d");
   for (const a of $("#search-results").querySelectorAll("a")) a.addEventListener("click", () => ($("#search-results").hidden = true));
   searchFiles(q);
 }
@@ -2458,6 +2476,14 @@ async function showAccount() {
     <p class="meta">An organization owns projects. Everyone you invite to it is a member of all of them, and its owners own them, so you add people once instead of project by project.</p>
     ${a.orgs.length ? a.orgs.map((o) => `<div class="qrow"><a class="grow" href="#org/${esc(o.slug)}">${esc(o.name)}</a><span class="role">${esc(o.role)}</span><span class="meta">${o.projects} project${o.projects === 1 ? "" : "s"}</span></div>`).join("") : `<p class="meta">You aren't in one yet.</p>`}
     <div class="row"><input id="org-name" class="grow" placeholder="New organization's name, e.g. Acme"><input id="org-slug" placeholder="its link: acme" pattern="[a-z0-9-]+"><button class="ghost" id="org-create">Create</button></div>
+    <h2>Personal tokens</h2>
+    <p class="meta">For your own scripts and command-line tools: a token acts as you on the project API (<span class="mono">Authorization: Bearer mergery_pat_…</span>), with the same rights you have. Agents should connect as agents instead, so their work is theirs. Mergery keeps only a hash, so a token is shown once.</p>
+    <div id="acct-tokens"></div>
+    <div class="row"><input id="tok-name" class="grow" placeholder="What will use it, e.g. release script"><select id="tok-days"><option value="30">30 days</option><option value="90">90 days</option><option value="366">1 year</option><option value="">No expiry</option></select><button class="ghost" id="tok-make">Make token</button></div>
+    <div id="tok-out"></div>
+    <h2>Signed-in browsers</h2>
+    <p class="meta">Where you're signed in to Mergery. Sign out any you don't recognize.</p>
+    <div id="acct-sessions"></div>
     <h2>Your projects</h2>
     ${a.projects.length ? `<p>${a.projects.map(projectLink).join(" · ")}</p><p class="meta"><a href="#inbox">See what needs you in each, and how each is doing →</a></p>` : `<p class="meta">None of your own yet.</p>`}
     <div class="row"><button class="ghost" id="acct-new">New project</button></div>`);
@@ -2478,6 +2504,49 @@ async function showAccount() {
     toast($("#acct-email").value.trim() ? "Saved" : "Email address removed");
   };
   $("#acct-new").onclick = () => showNewProject();
+  loadCredentials();
+  $("#tok-make").onclick = async () => {
+    const name = $("#tok-name").value.trim();
+    if (!name) return toast("Name it after what will use it");
+    const days = $("#tok-days").value;
+    let t;
+    try { t = await site("POST", "/account/tokens", { name, days: days ? Number(days) : null }); } catch { return; }
+    $("#tok-name").value = "";
+    $("#tok-out").innerHTML = `<div class="card key-card"><p class="meta">Copy it now: Mergery won't show it again.</p><div class="row"><input class="grow mono" readonly value="${esc(t.token)}" id="tok-new"><button class="ghost" id="tok-copy">Copy</button></div></div>`;
+    $("#tok-copy").onclick = () => navigator.clipboard?.writeText(t.token).then(() => toast("Token copied"));
+    loadCredentials();
+  };
+}
+
+/** The account page's personal tokens and signed-in browsers, each with a way to end it. */
+async function loadCredentials() {
+  const [tokens, sessions] = await Promise.all([site("GET", "/account/tokens").catch(() => null), site("GET", "/account/sessions").catch(() => null)]);
+  const when = (t) => new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  if ($("#acct-tokens") && tokens) {
+    $("#acct-tokens").innerHTML = tokens.length ? tokens.map((t) => `<div class="qrow"><span class="grow"><b>${esc(t.name)}</b> <span class="meta mono">…${esc(t.last4)}</span></span><span class="meta">${t.lastUsed ? `used ${ago(t.lastUsed)} ago` : "not used yet"} · ${t.expiresAt ? `expires ${when(t.expiresAt)}` : "no expiry"}</span><button class="ghost mini" data-tok-revoke="${esc(t.id)}">Revoke</button></div>`).join("") : `<p class="meta">No tokens.</p>`;
+    for (const b of $("#acct-tokens").querySelectorAll("[data-tok-revoke]")) b.onclick = async () => {
+      if (!(await ask({ title: "Revoke this token?", body: "Anything using it stops working right away.", ok: "Revoke", danger: true }))) return;
+      try { await site("DELETE", `/account/tokens/${b.dataset.tokRevoke}`); } catch { return; }
+      toast("Token revoked");
+      loadCredentials();
+    };
+  }
+  if ($("#acct-sessions") && sessions) {
+    const others = sessions.filter((x) => !x.current).length;
+    $("#acct-sessions").innerHTML = (sessions.length ? sessions.map((x) => `<div class="qrow"><span class="grow"><b>${esc(x.device)}</b>${x.current ? ` <span class="role">this browser</span>` : ""}</span><span class="meta">signed in ${when(x.createdAt)} · seen ${ago(x.lastSeen)} ago</span>${x.current ? "" : `<button class="ghost mini" data-sess-end="${esc(x.id)}">Sign out</button>`}</div>`).join("") : `<p class="meta">Sessions from before this list existed aren't shown; "Sign out everywhere else" ends them too.</p>`)
+      + `<div class="row"><button class="ghost" id="sess-others">Sign out everywhere else${others ? ` (${others})` : ""}</button></div>`;
+    for (const b of $("#acct-sessions").querySelectorAll("[data-sess-end]")) b.onclick = async () => {
+      try { await site("DELETE", `/account/sessions/${b.dataset.sessEnd}`); } catch { return; }
+      toast("Signed out there");
+      loadCredentials();
+    };
+    $("#sess-others").onclick = async () => {
+      if (!(await ask({ title: "Sign out everywhere else?", body: "Every other browser signed in as you is signed out, including ones from before this list. This one stays signed in.", ok: "Sign out the others", danger: true }))) return;
+      try { await site("POST", "/account/sessions/others", {}); } catch { return; }
+      toast("Signed out everywhere else");
+      loadCredentials();
+    };
+  }
 }
 
 /** An organization: its people, invite links, projects and plan. */
@@ -3728,9 +3797,9 @@ async function loadReview(id, mode) {
   review = { id, c, rv, pending: prev?.pending ?? [], view: store.get("loom-diff-view") ?? "unified", since: prev?.since ?? null, inter: null, file: prev?.file ?? 0,
     intent: prev?.intent ?? null, mode: mode ?? prev?.mode ?? "code", modeChosen: !!mode || !!prev?.modeChosen, descOpen: prev?.descOpen ?? false, moreOpen: prev?.moreOpen ?? new Set() };
   intentFirst();
-  // Intent comes from the session traces, which only the project's people read unless an owner published them:
+  // Intent comes from the session traces and the agent's own account, which only the project's people read unless an owner published traces:
   // fetched alongside (the overview saying whether they're published may not have arrived yet), drawn when it arrives.
-  if (c.traceCount && (canReadTraces() || !state)) traceFetch(`/changes/${id}/intent`).then((it) => {
+  if (canReadTraces() || !state) traceFetch(`/changes/${id}/intent`).then((it) => {
     if (review?.id !== id) return;
     review.intent = it;
     const first = intentFirst();
@@ -3757,7 +3826,8 @@ async function loadReview(id, mode) {
 function intentFirst() {
   const it = review?.intent;
   if (!it || review.modeChosen || review.mode === "intent") return false;
-  if (it.unexplained?.length || !it.agent?.length) return false;
+  // Only what traces back opens first; the agent's own account alone waits for a click.
+  if (it.traced === false || it.unexplained?.length || !it.agent?.length) return false;
   if (review.pending.length || [...$("#review").querySelectorAll("textarea")].some((x) => x.value.trim())) return false;
   review.mode = "intent";
   track("intent_first");
@@ -3831,7 +3901,7 @@ function drawReview() {
     return `<li class="${seen.has(f.path) ? "seen" : ""}${i === review.file ? " on" : ""}" data-goto="${i}" title="${esc(f.path)}${b?.flags.length ? "\n" + b.flags.map((x) => "• " + x.text).join("\n") : ""}">
       <input type="checkbox" data-viewed="${esc(f.path)}" ${seen.has(f.path) ? "checked" : ""} title="Viewed" aria-label="Viewed ${esc(f.path)}">
       <span class="risk r${Math.min(3, Math.ceil((b?.score ?? 0) / 2))}"></span>
-      ${review.intent ? (actsForFile(f.path).length ? `<span class="int-mark ok" title="A session trace shows why this changed">✓</span>` : `<span class="int-mark no" title="No session trace explains this file: read its code">?</span>`) : ""}
+      ${review.intent ? (actsForFile(f.path).length ? `<span class="int-mark ok" title="${actsForFile(f.path).some((a) => a.trace) ? "A session trace shows why this changed" : "The agent said why this changed"}">✓</span>` : `<span class="int-mark no" title="Nothing explains this file: read its code">?</span>`) : ""}
       <span class="fname">${esc(f.path)}</span>
       ${n ? `<span class="tcount" title="open threads">${n}</span>` : ""}
       <span class="add">+${f.plus}</span><span class="del">−${f.minus}</span></li>`;
@@ -3870,7 +3940,7 @@ function drawReview() {
           ${review.intent ? `<span class="seg" title="Read the change as code, or as what was asked and what the agent chose (i)"><button data-mode="code" class="${review.mode === "code" ? "on" : ""}">Code</button><button data-mode="intent" class="${review.mode === "intent" ? "on" : ""}">Intent</button></span>` : ""}
           <span class="seg"><button data-view="unified" class="${review.view === "unified" ? "on" : ""}" title="Old and new lines in one column">Unified</button><button data-view="split" class="${review.view === "split" ? "on" : ""}" title="Old on the left, new on the right">Split</button></span>
           ${review.lastMine ? `<span class="seg"><button data-since="0" class="${review.since ? "" : "on"}">All changes</button><button data-since="1" class="${review.since ? "on" : ""}">Since your review</button></span>` : ""}
-          <span class="meta grow">${canReview ? (review.intent && review.mode === "intent" ? "Comment on a step to question a decision." : "Click a line to comment on it.") : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
+          <span class="meta grow">${canReview ? (review.intent && review.mode === "intent" ? (review.intent.traced ? "Comment on a step to question a decision." : "To comment, switch to Code and click a line.") : "Click a line to comment on it.") : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
           ${open.length ? `<span class="pill changes_requested">${plural(open.length, ["open thread", "open threads"])}</span>` : ""}
         </div>
         ${review.since ? `<p class="meta since">Showing what changed since you reviewed it (${review.lastMine.slice(0, 7)} → ${c.head.slice(0, 7)}).</p>` : ""}
