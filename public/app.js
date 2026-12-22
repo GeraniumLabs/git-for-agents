@@ -2865,7 +2865,7 @@ async function showSettings(tab) {
       <div class="row"><input type="password" autocomplete="off" data-key-input="${k.kind}" placeholder="${esc(k.hint)}"><button data-key-save="${k.kind}" ${s.canSave ? "" : "disabled"}>${k.saved ? "Replace" : "Save"}</button>${k.saved ? `<button class="ghost" data-key-remove="${k.kind}">Remove</button>` : ""}</div>
     </div>`).join("")}
     ${isOwner() && !org ? `<h2 data-sec="transfer">Hand it to someone else</h2>
-    <p class="meta">Pick one of the project's people. They become an owner, and the project counts against their plan instead of yours. You stay an owner until you remove yourself under People. To share it with a team, move it into an organization instead.</p>
+    <p class="meta">Pick one of the project's people. They aren't asked first: as soon as you confirm, they become an owner and the project counts against their plan instead of yours. You stay an owner too until you remove yourself under People. To share it with a team, move it into an organization instead.</p>
     ${people.some((x) => x.id !== me.id) ? `<div class="row"><select id="xfer-to">${people.filter((x) => x.id !== me.id).map((x) => `<option value="${esc(x.login)}">${esc(x.login)}</option>`).join("")}</select><button class="ghost" id="xfer-go">Hand it over…</button></div>` : `<p class="meta">Add them under People first.</p>`}` : ""}
     ${isOwner() ? `<h2 data-sec="archive">${state?.project?.archived ? "Unarchive project" : "Archive project"}</h2>
     <p class="meta">${state?.project?.archived ? `Archived ${state.project.archived.byName ? `by ${esc(state.project.archived.byName)} ` : ""}on ${when(state.project.archived.at)}. Everything is kept and readable, nothing can change, and it doesn't count against the plan. Unarchive it to work on it again.` : "Keeps everything and makes it read-only: agents and people can still read it, but nothing can change and the merge queue stops. It doesn't count against the plan, and you can unarchive it any time. The safe choice before deleting."}</p>
@@ -2881,7 +2881,7 @@ async function showSettings(tab) {
   };
   if ($("#xfer-go")) $("#xfer-go").onclick = async () => {
     const to = $("#xfer-to").value;
-    if (!(await ask({ title: `Hand ${project} to ${to}?`, body: `${to} becomes an owner and the project counts against their plan. You stay an owner until you remove yourself.`, ok: "Hand it over", danger: true }))) return;
+    if (!(await ask({ title: `Hand ${project} to ${to}?`, body: `${to} isn't asked to accept: this happens right away. ${to} becomes an owner and the project counts against their plan instead of yours. You stay an owner too, until you remove yourself under People.`, ok: "Hand it over", danger: true }))) return;
     try { await site("POST", `/projects/${project}/transfer`, { login: to }); } catch { return; }
     toast(`${project} is ${to}'s now`);
     showSettings();
