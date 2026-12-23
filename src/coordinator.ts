@@ -6122,7 +6122,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (r.subscription) await unsubscribe(this.env, r.subscription as string);
         await this.store.delete(name);
       } catch (e) {
-        console.error("deleting workspace", name, e);
+        // Try again after another grace period, not on the next alarm: the alarm re-arms for the
+        // oldest done_at, so leaving it in the past re-ran this failing delete every 100 ms
+        // (mergery's object did ~7 alarms a second for three days, Dec 2026).
+        console.error("deleting workspace", name, e instanceof Error ? e.message : e);
+        this.sql.exec("UPDATE workspaces SET done_at = ? WHERE name = ?", Date.now(), name);
         continue;
       }
       this.sql.exec("UPDATE workspaces SET status = 'deleted' WHERE name = ?", name);
