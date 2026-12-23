@@ -1,6 +1,7 @@
 mod client;
 mod commands;
 mod config;
+mod intent;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -12,6 +13,7 @@ use crate::commands::{
     CheckoutArgs, JoinArgs, ReviewCmd, TaskCmd, TeamCmd, WorkArgs,
 };
 use crate::config::Config;
+use crate::intent::{handle_intent, handle_trace, IntentArgs, TraceCmd};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -81,6 +83,14 @@ enum Commands {
     #[command(subcommand)]
     Team(TeamCmd),
 
+    /// Review a change by its intent: what was asked, what people decided, what the agent
+    /// did and why, and which files nothing explains.
+    Intent(IntentArgs),
+
+    /// Send session logs to Mergery: attach one by hand, or install the upload hook.
+    #[command(subcommand)]
+    Trace(TraceCmd),
+
     /// Call any Mergery MCP tool directly with a JSON argument object.
     Call {
         /// MCP tool name (e.g. `declare_intent`, `ack_directive`, `run_checks`).
@@ -131,6 +141,14 @@ fn main() -> Result<()> {
         Commands::Team(cmd) => {
             let client = MergeryClient::new(config)?;
             handle_team(&client, cmd)
+        }
+        Commands::Intent(args) => {
+            let client = MergeryClient::new(config)?;
+            handle_intent(&client, args)
+        }
+        Commands::Trace(cmd) => {
+            let client = MergeryClient::new(config)?;
+            handle_trace(&client, cmd)
         }
         Commands::Call { tool, args } => {
             let client = MergeryClient::new(config)?;
