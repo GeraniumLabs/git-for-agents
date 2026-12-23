@@ -51,6 +51,7 @@ import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, val
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
+import { OverviewCoalescer } from "./overview";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -320,6 +321,22 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private repos?: RepoStore;
   /** Long-polls waiting for events; each is woken only by events it would receive. */
   private waiters = new Set<{ wants: (e: LoomEvent) => boolean; wake: () => void }>();
+  /** Newest event seq this instance emitted; keys the shared overview copy. */
+  private eventSeq = 0;
+  /** One overview per second for every open page (src/overview.ts). */
+  private overviews = new OverviewCoalescer({
+    compute: () => this.overview(),
+    seq: () => this.eventSeq,
+    now: () => Date.now(),
+    later: (fn, ms) => { setTimeout(fn, ms); },
+    subscribers: () => this.overviewSockets().length,
+    push: (overview) => {
+      const msg = JSON.stringify({ kind: "overview", overview });
+      for (const ws of this.overviewSockets()) {
+        try { ws.send(msg); } catch {}
+      }
+    },
+  });
   private mergingSince: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -849,10 +866,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       )
       .one();
     const event: LoomEvent = { seq: row.seq as number, ts, type, actor: e.actor ?? null, task_id: e.task ?? null, change_id: e.change ?? null, to_agent: e.to ?? null, data: e.data ?? {} };
+    this.eventSeq = event.seq;
     const msg = JSON.stringify({ kind: "event", event });
     for (const ws of this.ctx.getWebSockets()) {
       try { ws.send(msg); } catch {}
     }
+    this.overviews.changed();
     for (const w of this.waiters) {
       if (w.wants(event)) { this.waiters.delete(w); w.wake(); }
     }
@@ -1438,7 +1457,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (m === "GET") {
       if (a === "state") return json(this.state());
       if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
-      if (a === "overview") return json(this.overview());
+      if (a === "overview") return json(this.overviews.get());
       if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
       if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
       if (a === "teams" && b && c === "handoffs") return json(this.listTeamHandoffs(Number(b)));
@@ -10986,7 +11005,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer) {
     if (msg === "state") ws.send(JSON.stringify({ kind: "state", state: this.state() }));
-    if (msg === "overview") ws.send(JSON.stringify({ kind: "overview", overview: this.overview() }));
+    if (msg === "overview") {
+      // Asking once subscribes the page: from then on the overview is pushed to it, at most once a second.
+      if (!ws.deserializeAttachment()?.overview) ws.serializeAttachment({ ...(ws.deserializeAttachment() ?? {}), overview: true });
+      ws.send(JSON.stringify({ kind: "overview", overview: this.overviews.get() }));
+    }
+  }
+
+  /** Pages that asked for the overview and get it pushed. The flag survives hibernation in the socket's attachment. */
+  private overviewSockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      try { return !!ws.deserializeAttachment()?.overview; } catch { return false; }
+    });
   }
 }
 
