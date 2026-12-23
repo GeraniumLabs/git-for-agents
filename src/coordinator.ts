@@ -3,6 +3,7 @@
 // tracks what every agent intends to touch, runs review, and serializes merges
 // into main through a queue. Main is only ever written by this object.
 
+import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
 import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileConflict, type FileChange, type Remote, type TagObject, type TagUpdate } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
@@ -53,6 +54,7 @@ import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintR
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
 import { DIRECTIVE_TTL, HttpError, PRIORITY_RANK, aliveAt, json, since } from "./coordinator/shared";
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { OverviewCoalescer } from "./overview";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -304,6 +306,22 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private repos?: RepoStore;
   /** Long-polls waiting for events; each is woken only by events it would receive. */
   private waiters = new Set<{ wants: (e: LoomEvent) => boolean; wake: () => void }>();
+  /** Newest event seq this instance emitted; keys the shared overview copy. */
+  private eventSeq = 0;
+  /** One overview per second for every open page (src/overview.ts). */
+  private overviews = new OverviewCoalescer({
+    compute: () => this.overview(),
+    seq: () => this.eventSeq,
+    now: () => Date.now(),
+    later: (fn, ms) => { setTimeout(fn, ms); },
+    subscribers: () => this.overviewSockets().length,
+    push: (overview) => {
+      const msg = JSON.stringify({ kind: "overview", overview });
+      for (const ws of this.overviewSockets()) {
+        try { ws.send(msg); } catch {}
+      }
+    },
+  });
   private mergingSince: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -833,10 +851,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       )
       .one();
     const event: LoomEvent = { seq: row.seq as number, ts, type, actor: e.actor ?? null, task_id: e.task ?? null, change_id: e.change ?? null, to_agent: e.to ?? null, data: e.data ?? {} };
+    this.eventSeq = event.seq;
     const msg = JSON.stringify({ kind: "event", event });
     for (const ws of this.ctx.getWebSockets()) {
       try { ws.send(msg); } catch {}
     }
+    this.overviews.changed();
     for (const w of this.waiters) {
       if (w.wants(event)) { this.waiters.delete(w); w.wake(); }
     }
@@ -1422,7 +1442,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (m === "GET") {
       if (a === "state") return json(this.state());
       if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), teamParam(this, url.searchParams.get("team"))));
-      if (a === "overview") return json(this.overview());
+      if (a === "overview") return json(this.overviews.get());
       if (a === "teams" && !b) return json(listTeams(this, url.searchParams.get("status")));
       if (a === "teams" && b && c === "budget") return json(getTeamBudget(this, Number(b)));
       if (a === "teams" && b && c === "handoffs") return json(listTeamHandoffs(this, Number(b)));
@@ -3580,7 +3600,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now());
   }
 
+  /** Backs the alarm off when a deadline stays due alarm after alarm (src/alarmbreaker.ts). */
+  private breaker = newBreaker();
+
   async alarm() {
+    const alarmStarted = Date.now();
     const nextDeadline = Math.min(this.sweepReviewRequests() ?? Infinity, this.sweepQuestions() ?? Infinity, this.sweepAgentReviews() ?? Infinity, this.sweepAgentEvals() ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
     sweepTeamHealth(this);
@@ -3645,8 +3669,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
-    const next = Math.min(mirrorAgain ?? Infinity, retry ?? Infinity, deadline ?? Infinity, asked ?? Infinity, this.agentReviewDue() ?? Infinity, this.agentEvalDue() ?? Infinity, nextRelease(this.holdings(), Date.now()) ?? Infinity, done != null ? done + WORKSPACE_GRACE_MS : Infinity);
-    if (next < Infinity) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 100));
+    const { at, trip } = nextAlarm(this.breaker, {
+      mirror: mirrorAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
+      agentReview: this.agentReviewDue(), agentEval: this.agentEvalDue(),
+      quietTask: nextRelease(this.holdings(), Date.now()), workspaceSweep: done != null ? done + WORKSPACE_GRACE_MS : null,
+    }, alarmStarted);
+    if (trip) console.error(`alarm loop: the ${trip} deadline stayed due for ${this.breaker.streak} quick alarms in a row; backing off`);
+    if (at != null) await this.ctx.storage.setAlarm(at);
   }
 
   /**
@@ -10038,7 +10067,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer) {
     if (msg === "state") ws.send(JSON.stringify({ kind: "state", state: this.state() }));
-    if (msg === "overview") ws.send(JSON.stringify({ kind: "overview", overview: this.overview() }));
+    if (msg === "overview") {
+      // Asking once subscribes the page: from then on the overview is pushed to it, at most once a second.
+      if (!ws.deserializeAttachment()?.overview) ws.serializeAttachment({ ...(ws.deserializeAttachment() ?? {}), overview: true });
+      ws.send(JSON.stringify({ kind: "overview", overview: this.overviews.get() }));
+    }
+  }
+
+  /** Pages that asked for the overview and get it pushed. The flag survives hibernation in the socket's attachment. */
+  private overviewSockets(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      try { return !!ws.deserializeAttachment()?.overview; } catch { return false; }
+    });
   }
 }
 
