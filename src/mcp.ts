@@ -33,7 +33,7 @@ interface Tool {
 }
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", properties, required });
-const EXPLANATIONS = { type: "object", description: "Path -> why this file is in the change, for files outside your intent (or any a reviewer might wonder about)", additionalProperties: { type: "string" } };
+const EXPLANATIONS = { type: "object", description: "Path -> one line on what you changed in this file and why. Reviewers read these in the change's Intent view, so give one for every file; always for files outside your intent", additionalProperties: { type: "string" } };
 const str = (description: string) => ({ type: "string", description });
 const num = (description: string) => ({ type: "number", description });
 
@@ -200,7 +200,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "submit_change",
-    description: "Propose your workspace for merging into main. Include a summary and your working context (plan, decisions, what you tested, open questions, and notes: things the next agent on these files should know, as strings or {text, paths, kind}; they become shared notes when the change lands); it is stored with the change so reviewers and any agent who takes over can read it. If you touched files outside your intent, say why in explanations ({path: why}): reviewers and the brief read your reason instead of flagging the file blind. The result lists suggestedReviewers: agents who already wrote or reviewed the functions, files or folders you changed. Ask the best of them with request_review.",
+    description: "Propose your workspace for merging into main. Include a summary and your working context (plan, decisions, what you tested, open questions, and notes: things the next agent on these files should know, as strings or {text, paths, kind}; they become shared notes when the change lands); it is stored with the change so reviewers and any agent who takes over can read it. Say why each file changed in explanations ({path: why}), one line each and always for files outside your intent: reviewers read them in the Intent view and the brief instead of reading the file blind; the result's explainHint names files still missing a reason. The result lists suggestedReviewers: agents who already wrote or reviewed the functions, files or folders you changed. Ask the best of them with request_review.",
     inputSchema: obj({ taskId: num("Your task"), title: str("Change title"), summary: str("Markdown with real line breaks, for a person. First one to three plain sentences: what changed and why (reviewers see only this until they open the rest). Then a blank line and short sections: ## What changed, ## Why, ## Risks, ## Tests, with - bullets. No single long paragraph."), approach: str("Required for an attempt in a contest: two or three plain sentences (60-280 characters) for a person who won't read the code: what your attempt does differently from the obvious way, and what it gives up. No file lists or tool names; those go in summary. People compare attempts by this side by side."), context: { type: "object", description: "Free-form working context: plan, decisions, tests run, files read, follow-ups" }, explanations: EXPLANATIONS, baseChangeId: { type: ["number", "null"], description: "Optional parent change id when this change is stacked on another change; excludes parent files from undeclared-file checks" } }, ["taskId", "summary"]),
     run: (a, call) => call("POST", "/changes", a),
   },

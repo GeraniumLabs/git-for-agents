@@ -28,7 +28,7 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, sha256 as digestOf, typeOf } from "./attachments";
-import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, statedIntent, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { searchWords } from "./search";
@@ -36,6 +36,7 @@ import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
+import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "./runners";
@@ -48,7 +49,7 @@ import { type TeamBudget, type TeamBudgetUsage, evaluateTeamBudget, parseTeamBud
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, validateBaseChange } from "./stacking";
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
-import { buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
+import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -487,6 +488,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS help_quota (who TEXT NOT NULL, day TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, minute INTEGER NOT NULL DEFAULT 0, mn INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (who, day));
       CREATE TABLE IF NOT EXISTS account_usage (account TEXT NOT NULL, month TEXT NOT NULL, meter TEXT NOT NULL, used REAL NOT NULL DEFAULT 0, warned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, month, meter));
       ${ORG_TABLES}
+      ${PERSONAL_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
         task_id INTEGER, change_id INTEGER, path TEXT, line INTEGER, title TEXT,
@@ -1183,6 +1185,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const body = (m === "POST" || m === "PUT") && !rawUpload ? await req.json<any>().catch(() => ({})) : {};
     // Where links in webhooks point; the Durable Object only learns its origin from requests.
     if (url.hostname !== "do" && this.meta("project") && this.meta("origin") !== url.origin) this.setMeta("origin", url.origin);
+    // The public origin for links we hand back. Calls from the MCP endpoint and the Worker arrive as "https://do",
+    // which is no address anyone can open, so they get the origin the project last saw from outside.
+    const origin = url.hostname !== "do" ? url.origin : this.meta("origin") ?? "";
 
     // Egress instances: the Worker retries GitHub's token exchange from here when github.com
     // rate-limits its own location. Only the Worker's internal calls (host "do") reach it.
@@ -1296,6 +1301,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
         }
         const r = this.sql.exec("SELECT name, owner, org, archived, private FROM projects WHERE name = ?", name).one();
         return json({ name, owner: r.owner ?? null, org: r.org ?? null, archived: !!r.archived, private: !!r.private });
+      }
+      // People's own tokens and browser sessions (src/personal.ts).
+      if (b && ["tokens", "token", "sessions", "session"].includes(b)) {
+        try { return json(await personalRegistry(this.sql, m, b, c, url, body)); } catch (e) { if (e instanceof PersonalError) throw new HttpError(e.status, e.message); throw e; }
       }
       // Organizations, their people and invites, and people's own settings (src/orgs.ts).
       if (b && ["orgs", "org", "members", "invites", "invite", "project-org", "person", "email-invites", "invite-mail", "mail-optout"].includes(b)) {
@@ -1412,7 +1421,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
+      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
       if (a === "overview") return json(this.overview());
       if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
       if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
@@ -1457,7 +1466,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
-      if (a === "skill") return new Response(skill(url.origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      if (a === "skill") return new Response(skill(origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
       if (a === "members") return json(this.members());
@@ -1489,12 +1498,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "traces" && b === "upload" && c && !d && m === "POST") return json(await this.uploadByLink(c, req, Object.fromEntries(url.searchParams)));
 
     // Agents register themselves with a join code an owner shared.
-    if (a === "join" && m === "POST") return json(await this.join(body, url.origin));
+    if (a === "join" && m === "POST") return json(await this.join(body, origin));
     if (a === "standin-skill" && m === "GET") {
       // Fetched with a stand-in key, the skill names the person and the key's rights.
       const by = req.headers.get("authorization") ? await this.authenticate(req).catch(() => null) : null;
       const si = by && by !== "admin" && by.standin ? by : null;
-      return new Response(standinSkill(url.origin, this.project, si?.name ?? null, si?.standin?.scopes ?? null), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      return new Response(standinSkill(origin, this.project, si?.name ?? null, si?.standin?.scopes ?? null), { headers: { "content-type": "text/markdown; charset=utf-8" } });
     }
 
     const who = await this.authenticate(req);
@@ -1536,16 +1545,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("delete the project");
       return json(await this.deleteProject(url.searchParams.get("confirm") ?? body.confirm ?? ""));
     }
-    if (a === "attention" && m === "GET") return json(await this.attentionFeed(actor, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), url.origin));
+    if (a === "attention" && m === "GET") return json(await this.attentionFeed(actor, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin));
     if (a === "standins") {
       if (b === "me" && m === "GET") {
         if (!actor.standin) throw new HttpError(400, "this isn't a stand-in key");
-        return json(this.standinInfo(actor, url.origin));
+        return json(this.standinInfo(actor, origin));
       }
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only people make stand-ins, for themselves");
       if (m === "GET" && !b) return json(this.standins(actor));
-      if (m === "POST" && !b) return json(await this.createStandin(actor, body, url.origin));
-      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, url.origin));
+      if (m === "POST" && !b) return json(await this.createStandin(actor, body, origin));
+      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, origin));
       if (m === "POST" && b && !c) return json(await this.updateStandin(actor, b, body));
       if (m === "DELETE" && b) return json(this.revokeStandin(actor, b));
     }
@@ -1554,7 +1563,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("manage webhooks");
       if (m === "GET" && !b) return json(this.hookRows());
       if (m === "POST" && !b) return json(await this.createHook(actor, body));
-      if (m === "POST" && b && c === "test") return json(await this.testHook(b, url.origin));
+      if (m === "POST" && b && c === "test") return json(await this.testHook(b, origin));
       if (m === "DELETE" && b) return json(this.revokeHook(actor, b));
     }
     if (a === "join-codes") {
@@ -1567,7 +1576,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "me" && b === "key" && m === "POST") return json(await this.rotateKey(actor, actor.id));
     if (a === "me" && b === "email") {
       if (m === "GET") return json(this.emailView(actor));
-      if (m === "POST" && c === "test") return json(await this.testEmail(actor, url.origin));
+      if (m === "POST" && c === "test") return json(await this.testEmail(actor, origin));
       if (m === "POST" && c === "prefs") return json(this.setEmailPrefs(actor, body));
       if (m === "POST") return json(this.setEmail(actor, body.email));
     }
@@ -1644,6 +1653,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!Array.isArray(body.protectedPaths)) throw new HttpError(400, "protectedPaths is a list of paths");
         this.protect(actor, body.protectedPaths.map(String));
       }
+      if (body.rulesProtected !== undefined) {
+        this.setMeta("rules_protected", body.rulesProtected ? "on" : "off");
+        this.emit("paths.protected", { actor: actor.id, data: { paths: this.protectedPaths, rules: this.rulesProtected } });
+      }
       if (body.noReviewPaths !== undefined) this.setNoReviewPaths(actor, body.noReviewPaths);
       if (body.visibility !== undefined) await this.setVisibility(actor, body.visibility);
       if (body.checks !== undefined) this.setChecks(body.checks);
@@ -1660,13 +1673,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.setMeta("approval_mode", body.approvalMode);
       }
       this.auditSettings(actor, before, this.auditedSettings());
-      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
+      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
     }
     if (a === "import" && b === "issues" && m === "POST") {
       ownerOnly("import issues");
       return json(await this.importIssues(actor, body));
     }
-    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, url.origin));
+    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
     if (a === "audit" && !b && m === "GET") {
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read its audit log");
@@ -2776,7 +2789,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Who already knows this code, so the author can ask them to review it.
     const traceAsk = this.traceAsk(actor, id);
     const hint = summaryHint(body.summary);
-    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}) };
+    const explainHint = this.unexplainedHint(id);
+    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
@@ -2826,7 +2840,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
     const hint = body.summary != null ? summaryHint(body.summary) : null;
-    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}) };
+    const explainHint = this.unexplainedHint(id);
+    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   /**
@@ -2860,7 +2875,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private guardedFiles(files: FileChange[]): string[] {
     const prot = this.protectedPaths;
-    return files.map((f) => f.path).filter((f) => prot.some((p) => matches(p, f)));
+    const rules = this.rulesProtected;
+    return files.map((f) => f.path).filter((f) => prot.some((p) => matches(p, f)) || (rules && isRuleFile(f)));
+  }
+
+  /** Repo rule files (guides and skills) need a person's approval unless an owner turned that off (task 36). */
+  private get rulesProtected(): boolean {
+    return this.meta("rules_protected") !== "off";
   }
 
   /**
@@ -2925,7 +2946,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.emit("review.requested", { actor: author, change: id, task: this.change(id).task_id, data: { reviewers: reviewers.map((r) => r.id) } });
     const ch = this.change(id);
     const guarded = this.guardedFiles(ch.files);
-    if (guarded.length) this.emit("approval.needs_human", { change: id, task: ch.task_id, data: { paths: guarded, reason: "touches protected paths; a human must approve" } });
+    const prot = this.protectedPaths;
+    const onlyRules = guarded.length > 0 && guarded.every((p) => isRuleFile(p) && !prot.some((g) => matches(g, p)));
+    if (guarded.length) this.emit("approval.needs_human", { change: id, task: ch.task_id, data: { paths: guarded, reason: onlyRules ? "changes the repo's rules for agents (guides or skills); a person approves those" : "touches protected paths; a human must approve" } });
   }
 
   /** Head, merge base, changed files and patch of a workspace against main. */
@@ -3330,7 +3353,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         WHERE r.change_id = ? AND r.status = 'accepted' AND a.role != 'human' AND r.deadline > ?`, id, Date.now()).toArray()
       .map((r) => this.agentName(r.reviewer as string) ?? (r.reviewer as string));
     const team = ch.team ? { id: ch.team as number, name: (this.sql.exec("SELECT name FROM teams WHERE id = ?", ch.team).toArray()[0]?.name as string) ?? `#${ch.team}` } : null;
-    return { mode: this.approvalMode, needed, noReview, weight, approvers, humanNeeded, guarded, openThreads, reviewing, team, outsideNeeded, ok: weight >= needed && !humanNeeded && !outsideNeeded && !openThreads && !reviewing.length };
+    // Rule files (guides, skills) the change touches: the Rules badge on the change page.
+    const rules = (ch.files as FileChange[]).map((f) => f.path).filter(isRuleFile);
+    return { mode: this.approvalMode, needed, noReview, weight, approvers, humanNeeded, guarded, rules, openThreads, reviewing, team, outsideNeeded, ok: weight >= needed && !humanNeeded && !outsideNeeded && !openThreads && !reviewing.length };
   }
 
   /** A person-readable track record and the weight it earns. */
@@ -8421,7 +8446,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const waitedFor = (id: number) => (this.sql.exec("SELECT MAX(ts) AS t FROM events WHERE change_id = ? AND type = 'change.queued'", id).one().t as number) ?? now;
 
     return {
-      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       health: {
         agents: { total: named.filter((a) => a.state !== "gone").length, records: agents.filter((a) => a.state !== "human" && a.state !== "gone").length, byState, releaseAfterMs: RELEASE_MS, goneAfterMs: GONE_MS },
@@ -10444,15 +10469,36 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (people.has(r.reviewer as string)) person.push({ kind: "review", text: `${r.verdict === "approve" ? "approved" : "requested changes"}${r.body ? `: ${r.body}` : ""}`, at: r.created_at, by: r.reviewer, byName: this.agentName(r.reviewer as string) });
     }
     person.sort((x, y) => (x.at ?? 0) - (y.at ?? 0));
+    // What the agent told Mergery itself: its plan, why each file is in the change, and what it submitted. Every change has
+    // some of this, so the Intent view works with no session trace; a trace pins acts to steps, these are marked stated.
+    const stated = statedIntent({
+      intents: this.sql.exec("SELECT paths, description, reasons, created_at FROM intents WHERE task_id = ? AND agent_id = ? ORDER BY id", ch.task_id, ch.agent_id).toArray() as any[],
+      explained: this.explainedFor(ch), paths, summary: ch.summary as string | null, changeId: id, submittedAt: ch.created_at as number, agentName: this.agentName(ch.agent_id as string) ?? undefined,
+      traced: agent.filter((a) => a.kind === "edit").flatMap((a) => a.files as string[]),
+    });
+    const plans = stated.filter((a) => a.what.startsWith("Planned"));
+    agent.unshift(...plans);
+    agent.push(...stated.filter((a) => !plans.includes(a)));
     return {
-      change: id, title: ch.title, summary: ch.summary, paths,
+      change: id, title: ch.title, summary: ch.summary, paths, traced: traces.length > 0,
       task: { id: task.id, title: task.title, description: task.description, by: task.created_by, byName: task.created_by ? this.agentName(task.created_by as string) : null, byPerson: people.has(task.created_by as string), from: this.taskFrom(task).from },
       // The person the change's agent worked for when it was submitted.
       directedBy: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id))?.login ?? null,
       person, agent,
       evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id), person: this.humanRef(this.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
-      unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
+      unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && (a.why || a.trace) && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
     };
+  }
+
+  /** The files of a change that neither a trace nor the author's own words explain, for a nudge at submit. */
+  private unexplainedHint(id: number): string | null {
+    const ch = this.change(id);
+    const why = this.explainedFor(ch);
+    const files = (ch.files as FileChange[]).map((f) => f.path);
+    const missing = files.filter((p) => !why[p]);
+    if (files.length < 2 || !missing.length) return null;
+    const shown = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ` and ${missing.length - 5} more` : "");
+    return `${missing.length} of ${files.length} files have no reason a reviewer can read in the Intent view (${shown}). Add one line each with update_change {changeId: ${id}, explanations: {path: why}}: what you changed there and why.`;
   }
 
   /** Check a trace's stored log still matches the fingerprint taken when it arrived. */
@@ -10576,7 +10622,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events ORDER BY seq DESC LIMIT 150").toArray()).reverse();
     return {
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
-      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       agents, agentStates: this.agentStates(), tasks, reviewTasks: this.reviewTasks(), intents: this.activeIntents(), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
       threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => this.thread(r.id as number)),

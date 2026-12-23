@@ -3,7 +3,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_URL: &str = "https://mergery.dev";
-pub const DEFAULT_PROJECT: &str = "mergery";
+
+/// Pick the project from the flag, then the environment. There is no default: guessing one
+/// would send a new user's first command to somebody else's project.
+fn resolve_project(flag: Option<String>, env: Option<String>) -> Result<String> {
+    let project = flag.or(env).unwrap_or_default().trim().to_lowercase();
+    if project.is_empty() {
+        bail!(
+            "no project given.\nPass --project <name> (or -p), or set MERGERY_PROJECT.\n\
+             The name is the part after /?project= in your project's mergery.dev address."
+        );
+    }
+    Ok(project)
+}
 
 /// Resolved runtime configuration for talking to a Mergery server.
 #[derive(Debug, Clone)]
@@ -29,14 +41,7 @@ impl Config {
             &url.or_else(|| non_empty_env("MERGERY_URL"))
                 .unwrap_or_else(|| DEFAULT_URL.to_string()),
         )?;
-        let project = project
-            .or_else(|| non_empty_env("MERGERY_PROJECT"))
-            .unwrap_or_else(|| DEFAULT_PROJECT.to_string())
-            .trim()
-            .to_lowercase();
-        if project.is_empty() {
-            bail!("project name cannot be empty");
-        }
+        let project = resolve_project(project, non_empty_env("MERGERY_PROJECT"))?;
         let agent = agent
             .or_else(|| non_empty_env("MERGERY_AGENT"))
             .map(|s| s.trim().to_string())
@@ -81,7 +86,10 @@ impl Config {
         } else {
             format!("/{path}")
         };
-        format!("{}/api/projects/{}{}", self.url, self.project, normalized_path)
+        format!(
+            "{}/api/projects/{}{}",
+            self.url, self.project, normalized_path
+        )
     }
 }
 
@@ -165,7 +173,10 @@ fn resolve_key(
     project: &str,
     agent: Option<&str>,
 ) -> Result<(Option<String>, Option<String>)> {
-    if let Some(k) = cli_key.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+    if let Some(k) = cli_key
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
         return Ok((Some(k), Some("--key".to_string())));
     }
     if let Some(k) = non_empty_env("MERGERY_KEY") {
@@ -201,6 +212,21 @@ pub fn redact_key(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_project_has_no_default() {
+        assert!(resolve_project(None, None).is_err());
+        assert!(resolve_project(Some("  ".into()), None).is_err());
+    }
+
+    #[test]
+    fn resolve_project_prefers_flag_then_env() {
+        assert_eq!(
+            resolve_project(Some("Mine".into()), Some("env".into())).unwrap(),
+            "mine"
+        );
+        assert_eq!(resolve_project(None, Some("env".into())).unwrap(), "env");
+    }
 
     #[test]
     fn normalize_url_trims_trailing_slashes() {

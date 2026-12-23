@@ -463,15 +463,53 @@ pub fn handle_status(client: &MergeryClient) -> Result<()> {
             for r in stalled {
                 let cid = r.get("changeId").and_then(Value::as_u64).unwrap_or(0);
                 let title = r.get("title").and_then(Value::as_str).unwrap_or("");
-                let mins = r
-                    .get("waitingMinutes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let mins = r.get("waitingMinutes").and_then(Value::as_u64).unwrap_or(0);
                 println!("  - change #{cid}: {title} ({mins}m waiting)");
             }
         }
     }
     Ok(())
+}
+
+/// One line of `mergery work`. `list_work` items carry `kind`, `text` (a full sentence that
+/// already names the task or change), `task`/`change` ids and, for tasks, `priority` and
+/// `difficulty`. Older servers sent `title`/`taskId`/`changeId`, so those still work.
+fn work_line(item: &Value) -> String {
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("work");
+    let id = ["change", "changeId"]
+        .iter()
+        .find_map(|k| item.get(*k).and_then(Value::as_u64))
+        .map(|n| format!("change #{n}"))
+        .or_else(|| {
+            ["task", "taskId"]
+                .iter()
+                .find_map(|k| item.get(*k).and_then(Value::as_u64))
+                .map(|n| format!("task #{n}"))
+        })
+        .unwrap_or_default();
+    let text = item
+        .get("text")
+        .or_else(|| item.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut tags = Vec::new();
+    if let Some(p) = item.get("priority").and_then(Value::as_str) {
+        if p != "normal" {
+            tags.push(p.to_string());
+        }
+    }
+    if let Some(d) = item.get("difficulty").and_then(Value::as_str) {
+        tags.push(d.to_string());
+    }
+    let mut head = format!("[{kind}]");
+    if !id.is_empty() {
+        head.push(' ');
+        head.push_str(&id);
+    }
+    if !tags.is_empty() {
+        head.push_str(&format!(" ({})", tags.join(", ")));
+    }
+    format!("{head}: {text}")
 }
 
 pub fn handle_work(client: &MergeryClient, args: WorkArgs) -> Result<()> {
@@ -495,24 +533,8 @@ pub fn handle_work(client: &MergeryClient, args: WorkArgs) -> Result<()> {
         println!("No work items waiting.");
         return Ok(());
     }
-    for item in items {
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("work");
-        let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-        let id = item
-            .get("taskId")
-            .or_else(|| item.get("changeId"))
-            .and_then(Value::as_u64)
-            .map(|n| format!("#{n}"))
-            .unwrap_or_default();
-        let priority = item
-            .get("priority")
-            .and_then(Value::as_str)
-            .unwrap_or("normal");
-        let diff = item
-            .get("difficulty")
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        println!("[{kind}] {id} ({priority}, {diff}) {title}");
+    for item in &items {
+        println!("{}", work_line(item));
     }
     Ok(())
 }
@@ -855,4 +877,32 @@ pub fn print_json(value: &Value) -> Result<()> {
         serde_json::to_string_pretty(value).context("failed to serialize JSON output")?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::work_line;
+    use serde_json::json;
+
+    #[test]
+    fn work_line_reads_list_work_fields() {
+        let item = json!({"kind": "task", "task": 63, "priority": "high", "difficulty": "hard",
+            "text": "[high] Task #63 \"Teams phase 2\" (hard) from jonathanherr"});
+        assert_eq!(work_line(&item), "[task] task #63 (high, hard): [high] Task #63 \"Teams phase 2\" (hard) from jonathanherr");
+    }
+
+    #[test]
+    fn work_line_prefers_the_change_for_fixes() {
+        let item = json!({"kind": "fix", "change": 56, "task": 36, "text": "Change #56 is changes requested"});
+        assert_eq!(
+            work_line(&item),
+            "[fix] change #56: Change #56 is changes requested"
+        );
+    }
+
+    #[test]
+    fn work_line_accepts_older_field_names() {
+        let item = json!({"kind": "task", "taskId": 7, "title": "Old shape", "priority": "normal"});
+        assert_eq!(work_line(&item), "[task] task #7: Old shape");
+    }
 }
