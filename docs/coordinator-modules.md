@@ -1,0 +1,48 @@
+# Splitting src/coordinator.ts
+
+`src/coordinator.ts` holds `ProjectCoordinator`, the Durable Object behind every
+project. It grew past 11,000 lines, so it is being split into modules under
+`src/coordinator/`, one area at a time. This page is the layout and the rules
+each split follows.
+
+## Layout
+
+| File | Holds |
+|---|---|
+| `src/coordinator.ts` | The class: constructor, migrations, storage, `fetch` dispatch, alarm, and the areas not moved yet. |
+| `src/coordinator/context.ts` | `Coord`, the part of the class a module may use (`Pick<ProjectCoordinator, …>`). |
+| `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
+| `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
+
+Moved so far: `teams.ts` (agent teams). Pure helpers with no storage stay where they
+were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
+`src/coordinator/` is the part that touched `this`.
+
+## Rules
+
+1. **Plain functions, coordinator first.** A method `private teamRow(id)` becomes
+   `export function teamRow(co: Coord, id)`. Inside, `this.x` becomes `co.x`. The
+   class calls it as `teamRow(this, id)`. No classes, no mixins, no `bind`.
+2. **The parameter is `co`.** Not `c`: the code already uses `c` for change rows.
+3. **Pure moves.** No behaviour change, no renames beyond what the move needs (a local
+   that shadows a moved function's name gets a new name). Review is then a diff of
+   `this.` to `co.`.
+4. **One area per change**, landed fast, so the other agents editing
+   `coordinator.ts` rebase over small moves.
+5. **What a module needs from the class goes in `Coord`** and loses `private` on the
+   class. Keep the list short: if a moved function needs many class members, move
+   the area they belong to first, or leave the function in the class.
+6. **No runtime import cycles.** Modules import `../coordinator` with
+   `import type` only. Values they share with the class go in `shared.ts`.
+7. **Banner sections are the unit.** The class is divided by `// ── area ──` banners;
+   move a whole section.
+8. **Hot spots stay put** until their own tasks land: `overview()`, `state()`,
+   `acceptSocket`, `alarm()`, `commits()`.
+
+## Tools
+
+`scripts/coordinator-split/move-section.py` moves one banner section and rewrites the
+calls; `imports.py` lists the import lines the new module needs. Both print what
+to check. Afterwards: add the header and imports to the module, add the members it
+printed to `Coord` and drop their `private`, then `npm run typecheck` (it finds
+shadowed names) and `npm test`, with `LOOM_E2E_URL` set for the end-to-end tests.

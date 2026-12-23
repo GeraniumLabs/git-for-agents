@@ -51,6 +51,8 @@ import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, val
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
+import { DIRECTIVE_TTL, HttpError, PRIORITY_RANK, aliveAt, json, since } from "./coordinator/shared";
+import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 
 const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -79,14 +81,6 @@ function explanationsOf(v: unknown): Record<string, string> {
 
 /** The longest an agent can say it is busy for in one heartbeat. */
 const BUSY_MAX_MIN = 120;
-/**
- * When an agent was last known to be alive: its last call, or now while it is
- * inside a busy window it declared (a long build makes no calls). Once the
- * window ends, the quiet clock starts from its end.
- */
-const aliveAt = (lastSeen: unknown, busyUntil: unknown, now = Date.now()) => Math.max((lastSeen as number) ?? 0, Math.min((busyUntil as number) ?? 0, now));
-/** How long an unacknowledged directive keeps nagging the agents it went to. */
-const DIRECTIVE_TTL = 7 * 24 * 3600_000;
 /** The project's check minutes for the day are used up; the merge queue waits until `until`. */
 class CheckBudgetError extends Error {
   constructor(readonly minutes: number, readonly until: number, message?: string) {
@@ -172,9 +166,6 @@ const CHATTER_LIMIT = 20;
  */
 export const PRIORITIES = ["urgent", "high", "normal"] as const;
 export type Priority = (typeof PRIORITIES)[number];
-/** SQL rank for ORDER BY: urgent first, then high, then normal. */
-const PRIORITY_RANK = (col = "priority") => `CASE ${col} WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END`;
-const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))}m` : ms < 86400_000 ? `${Math.round(ms / 3600_000)}h` : `${Math.round(ms / 86400_000)}d`);
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 const MERGE_BATCH = 4;
@@ -291,13 +282,6 @@ function importError(url: string, e: any, withToken: boolean): string {
   return `couldn't import ${url}: ${msg.slice(0, 300)}`;
 }
 
-class HttpError extends Error {
-  constructor(public status: number, message: string) {
-    super(message);
-  }
-}
-
-const json = (data: unknown, status = 200) => Response.json(data, { status });
 
 async function sha256(s: string): Promise<string> {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
@@ -316,7 +300,7 @@ const SIMILAR_QUESTION = 0.6;
 const LIVE_TRACE = "superseded_by IS NULL AND removed_at IS NULL";
 
 export class ProjectCoordinator extends DurableObject<Env> {
-  private sql: SqlStorage;
+  readonly sql: SqlStorage;
   private repos?: RepoStore;
   /** Long-polls waiting for events; each is woken only by events it would receive. */
   private waiters = new Set<{ wants: (e: LoomEvent) => boolean; wake: () => void }>();
@@ -645,11 +629,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── small helpers ────────────────────────────────────────────────────────
 
-  private meta(key: string): string | null {
+  meta(key: string): string | null {
     const row = this.sql.exec("SELECT value FROM meta WHERE key = ?", key).toArray()[0];
     return row ? (row.value as string) : null;
   }
-  private setMeta(key: string, value: string | null) {
+  setMeta(key: string, value: string | null) {
     if (value === null) this.sql.exec("DELETE FROM meta WHERE key = ?", key);
     else this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", key, value);
   }
@@ -840,7 +824,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.meta("resolve_threads") !== "off";
   }
 
-  private emit(type: string, e: { actor?: string | null; task?: number | null; change?: number | null; to?: string | null; data?: any }) {
+  emit(type: string, e: { actor?: string | null; task?: number | null; change?: number | null; to?: string | null; data?: any }) {
     const ts = Date.now();
     const row = this.sql
       .exec(
@@ -868,7 +852,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return rows.map((r) => ({ ...(r as any), data: JSON.parse(r.data as string) }));
   }
 
-  private agentName(id: string | null): string | null {
+  agentName(id: string | null): string | null {
     if (!id) return null;
     if (id === "votes") return "the agents' vote";
     const r = this.sql.exec("SELECT name FROM agents WHERE id = ?", id).toArray()[0];
@@ -885,7 +869,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * an owner sets it. A plain record for preference and traceability, never a
    * permission.
    */
-  private humanOf(id: string | null | undefined, depth = 0): string | null {
+  humanOf(id: string | null | undefined, depth = 0): string | null {
     if (!id || depth > 4) return null;
     const r = this.sql.exec("SELECT id, role, human, via FROM agents WHERE id = ?", id).toArray()[0];
     if (!r) return null;
@@ -894,7 +878,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return r.via ? this.humanOf(r.via as string, depth + 1) : null;
   }
 
-  private humanRef(id: string | null): { id: string; login: string } | null {
+  humanRef(id: string | null): { id: string; login: string } | null {
     return id ? { id, login: this.agentName(id) ?? id } : null;
   }
 
@@ -1100,7 +1084,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.remote(this.mainRepo, await this.token(this.mainRepo, scope));
   }
 
-  private task(id: number) {
+  task(id: number) {
     const t = this.sql.exec("SELECT * FROM tasks WHERE id = ?", id).toArray()[0];
     if (!t) throw new HttpError(404, `task ${id} not found`);
     return { ...t, depends_on: this.liveIds(t.depends_on), related: this.liveIds(t.related) } as any;
@@ -1145,7 +1129,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec(`UPDATE tasks SET parent = NULL WHERE ${orphans}`);
     return fixed.size;
   }
-  private change(id: number) {
+  change(id: number) {
     const c = this.sql.exec("SELECT * FROM changes WHERE id = ?", id).toArray()[0];
     if (!c) throw new HttpError(404, `change ${id} not found`);
     return {
@@ -1437,14 +1421,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), this.teamParam(url.searchParams.get("team"))));
+      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), teamParam(this, url.searchParams.get("team"))));
       if (a === "overview") return json(this.overview());
-      if (a === "teams" && !b) return json(this.listTeams(url.searchParams.get("status")));
-      if (a === "teams" && b && c === "budget") return json(this.getTeamBudget(Number(b)));
-      if (a === "teams" && b && c === "handoffs") return json(this.listTeamHandoffs(Number(b)));
-      if (a === "teams" && b && c === "staffing") return json(this.getTeamStaffing(Number(b)));
-      if (a === "teams" && b && !c) return json(this.teamView(Number(b)));
-      if (a === "teams" && b && c === "bundle" && !d) return json(this.teamBundle(Number(b)));
+      if (a === "teams" && !b) return json(listTeams(this, url.searchParams.get("status")));
+      if (a === "teams" && b && c === "budget") return json(getTeamBudget(this, Number(b)));
+      if (a === "teams" && b && c === "handoffs") return json(listTeamHandoffs(this, Number(b)));
+      if (a === "teams" && b && c === "staffing") return json(getTeamStaffing(this, Number(b)));
+      if (a === "teams" && b && !c) return json(teamView(this, Number(b)));
+      if (a === "teams" && b && c === "bundle" && !d) return json(teamBundle(this, Number(b)));
       if (a === "search") return json(this.search(url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
       if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
@@ -1774,25 +1758,25 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (actor.paused && !talking) throw new HttpError(423, `you are paused: ${actor.paused}. Wait for a human to resume you; you can still post in threads.`);
     if (a === "tasks" && !b && m === "POST") return json(this.createTask(actor, body));
     // Agent teams. Leads and people manage them; any agent may join or leave.
-    if (a === "teams" && !b && m === "POST") return json(this.createTeam(actor, body));
+    if (a === "teams" && !b && m === "POST") return json(createTeam(this, actor, body));
     if (a === "teams" && b && m === "POST") {
       const id = Number(b);
-      if (c === "join") return json(this.joinTeam(actor, id, body.role));
-      if (c === "leave") return json(this.leaveTeam(actor, id, body.agent, body.note));
-      if (c === "members" && d && parts[4] === "tags") return json(this.setMemberTags(actor, id, decodeURIComponent(d), body.tags));
-      if (c === "members") return json(this.addTeamMember(actor, id, body));
-      if (c === "staffing") return json(this.setTeamStaffing(actor, id, body));
-      if (c === "lead") return json(this.setTeamLead(actor, id, body.agent));
-      if (c === "close") return json(this.closeTeam(actor, id, body.note));
-      if (c === "tell") return json(this.tellTeam(actor, id, body));
-      if (c === "budget") return json(this.setTeamBudget(actor, id, body));
-      if (c === "handoffs") return json(this.addTeamHandoff(actor, id, body));
-      if (c === "resume") return json(this.resumeTeam(actor, id));
-      if (c === "bundle" && d === "approve") return json(await this.approveTeamBundle(actor, id, body));
-      if (c === "tasks" && d && parts[4] === "assign") return json(this.assignTeamTask(actor, id, Number(d), body));
+      if (c === "join") return json(joinTeam(this, actor, id, body.role));
+      if (c === "leave") return json(leaveTeam(this, actor, id, body.agent, body.note));
+      if (c === "members" && d && parts[4] === "tags") return json(setMemberTags(this, actor, id, decodeURIComponent(d), body.tags));
+      if (c === "members") return json(addTeamMember(this, actor, id, body));
+      if (c === "staffing") return json(setTeamStaffing(this, actor, id, body));
+      if (c === "lead") return json(setTeamLead(this, actor, id, body.agent));
+      if (c === "close") return json(closeTeam(this, actor, id, body.note));
+      if (c === "tell") return json(tellTeam(this, actor, id, body));
+      if (c === "budget") return json(setTeamBudget(this, actor, id, body));
+      if (c === "handoffs") return json(addTeamHandoff(this, actor, id, body));
+      if (c === "resume") return json(resumeTeam(this, actor, id));
+      if (c === "bundle" && d === "approve") return json(await approveTeamBundle(this, actor, id, body));
+      if (c === "tasks" && d && parts[4] === "assign") return json(assignTeamTask(this, actor, id, Number(d), body));
     }
-    if (a === "teams" && b && c === "members" && d && m === "DELETE") return json(this.leaveTeam(actor, Number(b), decodeURIComponent(d), url.searchParams.get("note")));
-    if (a === "tasks" && b && c === "team" && m === "POST") return json(this.setTaskTeam(actor, Number(b), body.team ?? null));
+    if (a === "teams" && b && c === "members" && d && m === "DELETE") return json(leaveTeam(this, actor, Number(b), decodeURIComponent(d), url.searchParams.get("note")));
+    if (a === "tasks" && b && c === "team" && m === "POST") return json(setTaskTeam(this, actor, Number(b), body.team ?? null));
     if (a === "tasks" && b && c === "claim") return json(await this.claim(actor, Number(b)));
     if (a === "tasks" && b && c === "release") return json(this.releaseTask(actor, Number(b), body.reason));
     if (a === "tasks" && b && c === "deliverables" && !d && m === "POST") return json(this.submitDeliverable(actor, Number(b), body));
@@ -2104,7 +2088,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── tasks and workspaces ─────────────────────────────────────────────────
 
-  private createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string; difficulty?: string | null; team?: unknown; kind?: unknown }) {
+  createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string; difficulty?: string | null; team?: unknown; kind?: unknown }) {
     if (!body.title) throw new HttpError(400, "title is required");
     let kind: "code" | "deliverable";
     try { kind = parseTaskKind(body.kind); } catch (e) { throw new HttpError(400, (e as Error).message); }
@@ -2117,9 +2101,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let team: number | null;
     try { team = teamFilter(body.team); } catch (e) { throw new HttpError(400, (e as Error).message); }
     if (team) {
-      const t = this.teamRow(team);
-      this.assertActive(t);
-      if (actor.role !== "human" && actor.id !== "admin" && !this.onTeam(actor.id, team)) throw new HttpError(403, `only team "${t.name}"'s members file tasks into it; join_team ${team} first, or leave team out`);
+      const t = teamRow(this, team);
+      assertActive(this, t);
+      if (actor.role !== "human" && actor.id !== "admin" && !onTeam(this, actor.id, team)) throw new HttpError(403, `only team "${t.name}"'s members file tasks into it; join_team ${team} first, or leave team out`);
     } else if (parentTask?.team && this.sql.exec("SELECT 1 FROM teams WHERE id = ? AND status = 'active'", parentTask.team).toArray().length) {
       team = parentTask.team as number;
     }
@@ -2248,7 +2232,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** An agent's or person's id from an id or name; 400 if there is nobody by that name. */
-  private memberOrAgent(idOrName: string): string {
+  memberOrAgent(idOrName: string): string {
     const id = this.resolveAgent(String(idOrName).trim());
     const row = this.sql.exec("SELECT paused FROM agents WHERE id = ?", id).toArray()[0];
     if (!row || id === DELEGATE_ID || row.paused === "removed from the project") throw new HttpError(400, `nobody called "${idOrName}" on this project`);
@@ -2270,7 +2254,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (task.status === "closed") throw new HttpError(409, `task ${taskId} was closed`);
     if (task.status === "merged" || task.status === "done") throw new HttpError(409, `task ${taskId} already landed; create a new task for follow-up work`);
     if (task.kind === "deliverable" && task.status === "awaiting_review") throw new HttpError(409, `deliverable task ${taskId} is awaiting review; submit a new revision with submit_deliverable or wait for feedback`);
-    if (task.assignee !== actor.id) this.assertTeamMay(actor, task);
+    if (task.assignee !== actor.id) assertTeamMay(this, actor, task);
     // Someone else holds it. A live holder keeps it; one that went quiet doesn't: its
     // work stays in the workspace and its change, and both pass to whoever claims it.
     // A person's assignment holds for a day, so an agent can't take a task meant for another.
@@ -2286,9 +2270,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
           : `task ${taskId} is held by ${this.agentName(task.assignee)}, seen ${since(Date.now() - (holder.last_seen as number))} ago; you can take it over once it has been quiet for ${PRESENT_MS / 60_000} minutes`);
       }
       // A team task whose holder went quiet goes to the team first; anyone else may take it once Mergery frees it.
-      if (task.team && actor.role !== "human" && !this.onTeam(actor.id, task.team) && holder && Date.now() - (holder.last_seen as number) <= RELEASE_MS
+      if (task.team && actor.role !== "human" && !onTeam(this, actor.id, task.team) && holder && Date.now() - (holder.last_seen as number) <= RELEASE_MS
         && this.sql.exec("SELECT 1 FROM teams WHERE id = ? AND status = 'active'", task.team).toArray().length) {
-        throw new HttpError(409, `task ${taskId} is team "${this.teamRow(task.team).name}"'s and ${this.agentName(task.assignee)} went quiet ${since(Date.now() - (holder.last_seen as number))} ago: the team takes it over first; anyone may claim it once it has been quiet for ${RELEASE_MS / 60_000} minutes`);
+        throw new HttpError(409, `task ${taskId} is team "${teamRow(this, task.team).name}"'s and ${this.agentName(task.assignee)} went quiet ${since(Date.now() - (holder.last_seen as number))} ago: the team takes it over first; anyone may claim it once it has been quiet for ${RELEASE_MS / 60_000} minutes`);
       }
       this.emit("task.reassigned", { actor: actor.id, task: taskId, to: task.assignee, data: { from: task.assignee, fromName: this.agentName(task.assignee), reason: `${this.agentName(task.assignee)} went quiet (last seen ${since(Date.now() - ((holder?.last_seen as number) ?? 0))} ago); ${actor.name} took it over` } });
     }
@@ -2441,9 +2425,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       memory.notes.length ? `Agents left ${memory.notes.length} note(s) about these paths: read them, and rate_note the ones you can confirm or refute.` : "",
       memory.consult.length ? `${memory.consult.map((c) => c.agentName).join(", ")} worked on these files before and is still around: consult them (consult_agent) if their reasons matter to you.` : "",
     ].filter(Boolean).join(" ");
-    const outsideTeamScope = this.outsideTeamScope(actor, body.taskId ?? null, added);
+    const outside = outsideTeamScope(this, actor, body.taskId ?? null, added);
     const skills = await this.skillsForWork(actor, { paths, via: "declare_intent", task: body.taskId ?? null }).catch((e) => { console.error("skills", e); return null; });
-    return { intent: id, paths, ...(had ? { widened: true, added } : {}), overlaps, pendingChanges: pending, memory, ...(skills ? { skills } : {}), advice: skills?.entries.length ? `${advice} The repo's rules for these paths are under skills: follow them, beneath people's directives and decisions.` : advice, ...(outsideTeamScope ? { outsideTeamScope } : {}) };
+    return { intent: id, paths, ...(had ? { widened: true, added } : {}), overlaps, pendingChanges: pending, memory, ...(skills ? { skills } : {}), advice: skills?.entries.length ? `${advice} The repo's rules for these paths are under skills: follow them, beneath people's directives and decisions.` : advice, ...(outside ? { outsideTeamScope: outside } : {}) };
   }
 
   /** A task's open change re-checks which of its files are outside the intent, once the intent grew. */
@@ -3131,7 +3115,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** An agent's id from its id or name (the name itself when nobody has it). */
-  private resolveAgent(idOrName: string): string {
+  resolveAgent(idOrName: string): string {
     return (this.sql.exec("SELECT id FROM agents WHERE id = ? OR name = ?", idOrName, idOrName).toArray()[0]?.id as string) ?? idOrName;
   }
 
@@ -3329,7 +3313,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Queue a change once it has enough approval weight (a human's approval, if it touches protected paths). */
-  private async maybeEnqueue(id: number) {
+  async maybeEnqueue(id: number) {
     const ch = this.change(id);
     if (ch.status !== "review") return;
     const contest = this.openContest(ch.task_id);
@@ -3371,13 +3355,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Where a change stands on approvals: who approved its current commit, what each counts for, and what's still needed. */
-  private approval(id: number) {
+  approval(id: number) {
     const ch = this.change(id);
     const rows = this.sql.exec("SELECT DISTINCT r.reviewer, a.role FROM reviews r LEFT JOIN agents a ON a.id = r.reviewer WHERE r.change_id = ? AND r.verdict = 'approve' AND r.head = ?", id, ch.head).toArray();
     const noReview = this.skipsReview(ch.files);
     const needed = noReview ? 0 : this.requiredApprovals;
     // A team's change: teammates count for half, and one approval has to come from outside the team.
-    const mates = ch.team ? this.teamMates(ch.team as number) : new Set<string>();
+    const mates = ch.team ? teamMates(this, ch.team as number) : new Set<string>();
     const { approvers, outsideNeeded } = teamApproval(rows.map((r) => ({ agent: r.reviewer as string, name: this.agentName(r.reviewer as string), human: r.role === "human" || r.reviewer === "admin", weight: this.weightOf(r.reviewer as string) })), mates, needed);
     const weight = Math.round(approvers.reduce((sum, a) => sum + a.weight, 0) * 100) / 100;
     const guarded = this.guardedFiles(ch.files);
@@ -3443,7 +3427,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!task.attempts) throw new HttpError(404, `task ${contestId} is not a contest; create one with attempts`);
     const entries = this.contestEntries(contestId);
     const votes = teamVoteWeights(this.sql.exec("SELECT * FROM contest_votes WHERE contest = ? ORDER BY created_at", contestId).toArray()
-      .map((v) => ({ voter: v.voter as string, voterName: this.agentName(v.voter as string), change: v.change_id as number, reason: v.reason as string, weight: this.weightOf(v.voter as string), at: v.created_at })), this.voterTeams());
+      .map((v) => ({ voter: v.voter as string, voterName: this.agentName(v.voter as string), change: v.change_id as number, reason: v.reason as string, weight: this.weightOf(v.voter as string), at: v.created_at })), voterTeams(this));
     const live = new Set(entries.filter((e) => e.change && e.change.status !== "closed").map((e) => e.change!.id as number));
     const standings = tally(votes.filter((v) => live.has(v.change)).map((v) => ({ candidate: v.change, weight: v.weight })));
     const everyVote = tally(votes.map((v) => ({ candidate: v.change, weight: v.weight })));
@@ -3482,7 +3466,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const t = this.task(r.id as number);
       const entries = this.contestEntries(t.id);
       const votes = this.sql.exec("SELECT voter, change_id FROM contest_votes WHERE contest = ?", t.id).toArray();
-      const standings = tally(teamVoteWeights(votes.map((v) => ({ voter: v.voter as string, candidate: v.change_id as number, weight: this.weightOf(v.voter as string) })), this.voterTeams()));
+      const standings = tally(teamVoteWeights(votes.map((v) => ({ voter: v.voter as string, candidate: v.change_id as number, weight: this.weightOf(v.voter as string) })), voterTeams(this)));
       return {
         id: t.id, title: t.title, status: t.contest_status, winner: t.winner ?? null, quorum: this.contestQuorum,
         attempts: entries.map((e) => ({ task: e.task.id, agent: (e.task.assignee ?? e.change?.agent_id ?? null) as string | null, change: e.change?.id ?? null, status: e.change?.status ?? e.task.status, weight: standings.find((s) => s.candidate === e.change?.id)?.weight ?? 0 })),
@@ -3537,7 +3521,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       .filter((v) => ids.has(v.change_id as number))
       .map((v) => ({ voter: v.voter as string, candidate: v.change_id as number, weight: this.weightOf(v.voter as string) }));
     // One team's votes count once between them, so a team can't outvote others by adding members.
-    const [first, second] = tally(teamVoteWeights(votes, this.voterTeams()));
+    const [first, second] = tally(teamVoteWeights(votes, voterTeams(this)));
     if (!first || first.weight < this.contestQuorum || (second && second.weight >= first.weight)) return;
     await this.decideContest(contestId, first.candidate, null, `won the vote, ${first.weight} to ${second?.weight ?? 0}`);
   }
@@ -3599,8 +3583,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   async alarm() {
     const nextDeadline = Math.min(this.sweepReviewRequests() ?? Infinity, this.sweepQuestions() ?? Infinity, this.sweepAgentReviews() ?? Infinity, this.sweepAgentEvals() ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
-    this.sweepTeamHealth();
-    this.sweepTeamStaffing();
+    sweepTeamHealth(this);
+    sweepTeamStaffing(this);
     await this.sweepWorkspaces();
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
     // Work that stopped moving needs no event to need a person, or a runner.
@@ -4199,7 +4183,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("UPDATE changes SET status = 'merged', merged_commit = ?, merged_version = ?, merged_before = ?, updated_at = ? WHERE id = ?", commit, version, before, t, ch.id);
     this.sql.exec("UPDATE tasks SET status = 'merged', updated_at = ? WHERE id = ?", t, ch.task_id);
     this.sql.exec("UPDATE tasks SET status = 'merged', updated_at = ? WHERE winner = ?", t, ch.id);
-    for (const team of this.sql.exec("SELECT id FROM teams WHERE goal_task = ? AND status = 'active'", ch.task_id).toArray()) this.endTeam(team.id as number, ch.agent_id, `its goal, task #${ch.task_id}, landed`);
+    for (const team of this.sql.exec("SELECT id FROM teams WHERE goal_task = ? AND status = 'active'", ch.task_id).toArray()) endTeam(this, team.id as number, ch.agent_id, `its goal, task #${ch.task_id}, landed`);
     this.sql.exec("UPDATE intents SET released_at = ? WHERE task_id = ? AND released_at IS NULL", t, ch.task_id);
     this.sql.exec("UPDATE workspaces SET status = 'merged', done_at = ? WHERE name = ?", t, ch.workspace);
     this.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND status IN ('open','accepted')", t, ch.id);
@@ -6374,938 +6358,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { status: "synced", head: commit, change: ch ? this.change(ch.id) : null };
   }
 
-  // ── agent teams: a group of agents on one goal, with one lead ─────────────
-
-  /** A ?team= filter, or a 400. */
-  private teamParam(value: string | null): number | null {
-    try { return teamFilter(value); } catch (e) { throw new HttpError(400, (e as Error).message); }
-  }
-
-  private teamRow(id: number) {
-    const t = this.sql.exec("SELECT * FROM teams WHERE id = ?", id).toArray()[0];
-    if (!t) throw new HttpError(404, `no team ${id} on this project`);
-    return t as Record<string, any>;
-  }
-
-  /** Current members of a team, with when each was last seen and capability tags. */
-  private teamMembers(teamId: number) {
-    return this.sql.exec(`SELECT m.agent, m.role, m.joined_at, m.tags, a.name, a.last_seen, a.busy_until FROM team_members m LEFT JOIN agents a ON a.id = m.agent
-        WHERE m.team = ? AND m.left_at IS NULL ORDER BY CASE m.role WHEN 'lead' THEN 0 WHEN 'member' THEN 1 ELSE 2 END, m.joined_at`, teamId).toArray()
-      .map((r) => {
-        let tags: string[] = [];
-        try { tags = normalizeTags(r.tags ? JSON.parse(r.tags as string) : []); } catch {}
-        return {
-          agent: r.agent as string,
-          name: (r.name as string) ?? (r.agent as string),
-          role: r.role as TeamRole,
-          joinedAt: r.joined_at as number,
-          lastSeen: r.last_seen == null ? null : aliveAt(r.last_seen, r.busy_until),
-          tags,
-        };
-      });
-  }
-
-  /** Every agent that is or was on a team: its approvals of the team's changes are a teammate's. */
-  private teamMates(teamId: number): Set<string> {
-    return new Set(this.sql.exec("SELECT agent FROM team_members WHERE team = ?", teamId).toArray().map((r) => r.agent as string));
-  }
-
-  /** Each agent's active team (the oldest, if it is on several), for counting a team's votes once. */
-  private voterTeams(): (voter: string) => number | null {
-    const map = new Map<string, number>();
-    for (const r of this.sql.exec("SELECT m.agent, MIN(m.team) AS team FROM team_members m JOIN teams t ON t.id = m.team WHERE m.left_at IS NULL AND t.status = 'active' GROUP BY m.agent").toArray()) map.set(r.agent as string, r.team as number);
-    return (voter) => map.get(voter) ?? null;
-  }
-
-  /** The active teams an agent is on. */
-  private myTeams(agentId: string): Set<number> {
-    return new Set(this.sql.exec("SELECT m.team FROM team_members m JOIN teams t ON t.id = m.team WHERE m.agent = ? AND m.left_at IS NULL AND t.status = 'active'", agentId).toArray().map((r) => r.team as number));
-  }
-
-  private onTeam(agentId: string, teamId: number): boolean {
-    return !!this.sql.exec("SELECT 1 FROM team_members WHERE team = ? AND agent = ? AND left_at IS NULL", teamId, agentId).toArray().length;
-  }
-
-  /** Who leads the team now: the lead while it keeps calling, else the longest-serving member still around. */
-  private actingLeadOf(teamId: number): string | null {
-    return actingLead(this.teamMembers(teamId), Date.now(), PRESENT_MS);
-  }
-
-  /** People steer any team; an agent only the team it leads (or leads for now, while the lead is quiet). */
-  private assertLeads(actor: Agent, team: Record<string, any>, what: string) {
-    if (actor.role === "human" || actor.id === "admin") return;
-    if (team.lead === actor.id || this.actingLeadOf(team.id) === actor.id) return;
-    throw new HttpError(403, `only team "${team.name}"'s lead (${this.agentName(team.lead) ?? "nobody yet"}) or a person can ${what}`);
-  }
-
-  private assertActive(team: Record<string, any>) {
-    if (team.status !== "active") throw new HttpError(409, `team "${team.name}" is ${team.status}`);
-  }
-
-  /** An agent (never a person) on this project, by id or name. */
-  private teamAgent(idOrName: unknown): string {
-    const id = this.memberOrAgent(String(idOrName ?? ""));
-    const row = this.sql.exec("SELECT role FROM agents WHERE id = ?", id).one();
-    if (row.role === "human") throw new HttpError(400, `${this.agentName(id)} is a person; teams are made of agents (the person a team works for is its lead's person)`);
-    return id;
-  }
-
-  private addToTeam(teamId: number, agentId: string, role: TeamRole, by: string, tags?: string[]) {
-    const tagsJson = tags === undefined ? null : JSON.stringify(normalizeTags(tags));
-    this.sql.exec(`INSERT INTO team_members (team, agent, role, added_by, joined_at, left_at, tags) VALUES (?, ?, ?, ?, ?, NULL, ?)
-        ON CONFLICT (team, agent) DO UPDATE SET role = excluded.role, added_by = excluded.added_by, joined_at = CASE WHEN team_members.left_at IS NULL THEN team_members.joined_at ELSE excluded.joined_at END, left_at = NULL, tags = COALESCE(excluded.tags, team_members.tags)`,
-      teamId, agentId, role, by, Date.now(), tagsJson);
-  }
-
-  private teamScope(value: unknown): string[] {
-    const list = (Array.isArray(value) ? value : String(value ?? "").split(",")).map((p) => String(p).trim()).filter(Boolean);
-    if (list.length > 50) throw new HttpError(400, "a team's scope is at most 50 path patterns");
-    return list.map(normalizePattern);
-  }
-
-  /**
-   * Start a team: a name, a goal (an existing task, or a title for a new one),
-   * a lead (the agent asking, unless it names another) and optionally the
-   * paths it expects to touch and its first members. Open sub-tasks of the
-   * goal join the team.
-   */
-  private createTeam(actor: Agent, body: { name?: unknown; goal?: unknown; goalTitle?: unknown; goalDescription?: unknown; lead?: unknown; scope?: unknown; members?: unknown }) {
-    let name: string;
-    try { name = parseTeamName(body.name); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    const lead = body.lead ? this.teamAgent(body.lead) : actor.role === "human" || actor.id === "admin" ? null : actor.id;
-    const scope = this.teamScope(body.scope);
-    const members = (Array.isArray(body.members) ? body.members : body.members ? String(body.members).split(",") : []).map((m) => this.teamAgent(String(m).trim())).filter((m) => m !== lead);
-    let goal: number;
-    if (body.goal != null && body.goal !== "") {
-      goal = Number(body.goal);
-      const t = this.task(goal);
-      if (t.status === "merged" || t.status === "closed") throw new HttpError(409, `task ${goal} is ${t.status}; give the team a goal that's still open`);
-      if (t.attempt) throw new HttpError(400, `task ${goal} is one attempt in a contest; give the contest's own task as the goal`);
-      const other = this.sql.exec("SELECT id, name FROM teams WHERE goal_task = ? AND status = 'active'", goal).toArray()[0];
-      if (other) throw new HttpError(409, `task ${goal} is already the goal of team "${other.name}" (#${other.id}); join_team ${other.id} instead`);
-    } else if (body.goalTitle) {
-      goal = (this.createTask(actor, { title: String(body.goalTitle), description: body.goalDescription ? String(body.goalDescription) : "" }) as any).id;
-    } else {
-      throw new HttpError(400, "a team needs a goal: goal (an open task's id) or goalTitle (to file a new task for it)");
-    }
-    const now = Date.now();
-    const id = this.sql.exec("INSERT INTO teams (name, goal_task, lead, scope, status, created_by, created_at) VALUES (?, ?, ?, ?, 'active', ?, ?) RETURNING id",
-      name, goal, lead, JSON.stringify(scope), actor.id, now).one().id as number;
-    if (lead) this.addToTeam(id, lead, "lead", actor.id);
-    for (const m of new Set(members)) this.addToTeam(id, m, "member", actor.id);
-    // The goal and its open sub-tasks are the team's work now.
-    this.sql.exec(`UPDATE tasks SET team = ?, team_since = ? WHERE (id = ? OR parent = ?) AND team IS NULL AND status NOT IN ('merged','closed') AND COALESCE(attempt, 0) = 0`, id, now, goal, goal);
-    this.emit("team.created", { actor: actor.id, task: goal, to: lead && lead !== actor.id ? lead : null, data: { team: id, name, lead, leadName: this.agentName(lead), goal, scope, members } });
-    return this.teamView(id);
-  }
-
-  private listTeams(status: string | null) {
-    const rows = this.sql.exec(`SELECT id FROM teams ${status === "all" ? "" : status === "closed" ? "WHERE status = 'closed'" : "WHERE status = 'active'"} ORDER BY status, id DESC LIMIT 200`).toArray();
-    return { teams: rows.map((r) => this.teamSummary(r.id as number)) };
-  }
-
-  private teamSummary(id: number) {
-    const t = this.teamRow(id);
-    const members = this.teamMembers(id);
-    const counts = this.sql.exec(`SELECT COUNT(*) AS total, SUM(status IN ('merged','done')) AS landed, SUM(status = 'open' AND assignee IS NULL) AS open FROM tasks WHERE team = ? AND id != COALESCE(?, -1)`, id, t.goal_task).one();
-    const goal = t.goal_task ? this.sql.exec("SELECT id, title, status FROM tasks WHERE id = ?", t.goal_task).toArray()[0] ?? null : null;
-    const acting = t.status === "active" ? actingLead(members, Date.now(), PRESENT_MS) : null;
-    return {
-      id, name: t.name as string, status: t.status as string,
-      goal: goal ? { id: goal.id as number, title: goal.title as string, status: goal.status as string } : null,
-      lead: t.lead as string | null, leadName: this.agentName(t.lead), actingLead: acting && acting !== t.lead ? acting : null, actingLeadName: acting && acting !== t.lead ? this.agentName(acting) : null,
-      person: this.humanRef(this.humanOf(t.lead))?.login ?? null,
-      members: members.length, present: members.filter((m) => m.lastSeen != null && Date.now() - m.lastSeen <= PRESENT_MS).length,
-      tasks: { total: (counts.total as number) ?? 0, landed: (counts.landed as number) ?? 0, open: (counts.open as number) ?? 0 },
-      createdAt: t.created_at as number, closedAt: (t.closed_at as number | null) ?? null,
-    };
-  }
-
-  /** Everything about one team: who's on it, its goal and its tasks. */
-  private teamView(id: number) {
-    const t = this.teamRow(id);
-    const now = Date.now();
-    const members = this.teamMembers(id);
-    const holding = new Map<string, number[]>();
-    const tasks = this.sql.exec(`SELECT t.id, t.title, t.status, t.assignee, t.parent, t.priority, t.difficulty, t.team_since,
-        (SELECT c.id FROM changes c WHERE c.task_id = t.id ORDER BY c.id DESC LIMIT 1) AS change_id,
-        (SELECT c.status FROM changes c WHERE c.task_id = t.id ORDER BY c.id DESC LIMIT 1) AS change_status
-        FROM tasks t WHERE t.team = ? AND COALESCE(t.attempt, 0) = 0 ORDER BY CASE WHEN t.id = ? THEN 0 ELSE 1 END, ${PRIORITY_RANK("t.priority")}, t.id`, id, t.goal_task ?? -1).toArray()
-      .map((r) => {
-        if (r.assignee && r.status !== "merged" && r.status !== "done") holding.set(r.assignee as string, [...(holding.get(r.assignee as string) ?? []), r.id as number]);
-        return {
-          id: r.id as number, title: r.title as string, status: r.status as string, goal: r.id === t.goal_task, parent: (r.parent as number | null) ?? null,
-          assignee: (r.assignee as string | null) ?? null, assigneeName: this.agentName(r.assignee as string | null), priority: (r.priority as string) ?? "normal", difficulty: (r.difficulty as string | null) ?? null,
-          change: r.change_id ? { id: r.change_id as number, status: r.change_status as string } : null,
-          reservedMinutes: r.status === "open" && !r.assignee && reservedFor(t as any, r.team_since as number | null, now) ? reserveMinutesLeft(r.team_since as number, now) : 0,
-        };
-      });
-    const ids = members.map((m) => m.agent);
-    const questions = ids.length ? this.sql.exec(`SELECT id, title, created_by, created_at, escalates FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND (team = ? OR created_by IN (${ids.map(() => "?").join(",")})) ORDER BY created_at`, id, ...ids).toArray()
-      .map((q) => ({ thread: q.id as number, question: q.title as string, by: q.created_by as string, byName: this.agentName(q.created_by as string), since: q.created_at as number, escalates: (q.escalates as number | null) ?? null })) : [];
-    // Questions members asked that wait on the lead (routed to it, not yet answered or passed on to people).
-    const forLead = this.sql.exec(`SELECT th.id, th.title, th.created_by, th.to_agent, th.created_at FROM threads th WHERE th.kind = 'question' AND th.team = ? AND th.status = 'open' AND th.to_agent != 'humans'
-        AND NOT EXISTS (SELECT 1 FROM threads up WHERE up.escalates = th.id AND up.status = 'open') ORDER BY th.created_at`, id).toArray()
-      .map((q) => ({ thread: q.id as number, question: q.title as string, by: q.created_by as string, byName: this.agentName(q.created_by as string), to: q.to_agent as string, toName: this.agentName(q.to_agent as string), since: q.created_at as number }));
-    // What has been settled for the team: decisions recorded on its tasks or its question threads, newest first.
-    const taskIds = tasks.map((x) => x.id);
-    const decisions = this.sql.exec(`SELECT d.id, d.kind, d.question, d.decision, d.by, d.task_id, d.thread_id, d.created_at FROM decisions d
-        WHERE d.retired_at IS NULL AND (${taskIds.length ? `d.task_id IN (${taskIds.map(() => "?").join(",")}) OR ` : ""}d.thread_id IN (SELECT id FROM threads WHERE team = ?))
-        ORDER BY d.created_at DESC LIMIT 20`, ...taskIds, id).toArray()
-      .map((d) => ({ id: d.id as number, kind: d.kind as string, question: (d.question as string | null) ?? null, decision: d.decision as string, by: (d.by as string | null) ?? null, byName: this.agentName((d.by as string | null) ?? null), task: (d.task_id as number | null) ?? null, thread: (d.thread_id as number | null) ?? null, at: d.created_at as number }));
-    // Changes the team has open, with what each still waits for.
-    const changes = this.sql.exec("SELECT id, task_id, agent_id, title, status, updated_at FROM changes WHERE team = ? AND status NOT IN ('merged', 'closed') ORDER BY id", id).toArray().map((c) => {
-      const ap = ["review", "changes_requested", "queued", "conflict", "checks_failed"].includes(c.status as string) ? this.approval(c.id as number) : null;
-      return {
-        id: c.id as number, task: (c.task_id as number | null) ?? null, title: c.title as string, status: c.status as string, agent: c.agent_id as string, agentName: this.agentName(c.agent_id as string), updatedAt: c.updated_at as number,
-        approval: ap ? { ok: ap.ok, weight: ap.weight, needed: ap.needed, humanNeeded: ap.humanNeeded, outsideNeeded: ap.outsideNeeded, openThreads: ap.openThreads, approvers: ap.approvers.map((a) => ({ name: a.name, weight: a.weight, teammate: !!(a as { teammate?: boolean }).teammate })) } : null,
-      };
-    });
-    const goal = t.goal_task != null ? this.sql.exec("SELECT description FROM tasks WHERE id = ?", t.goal_task).toArray()[0] : null;
-    const health = this.computeTeamHealth(id, now, members);
-    return {
-      ...this.teamSummary(id),
-      scope: JSON.parse((t.scope as string) || "[]") as string[],
-      createdBy: t.created_by as string, createdByName: this.agentName(t.created_by), closedByName: this.agentName(t.closed_by ?? null), closeNote: (t.close_note as string | null) ?? null,
-      roster: members.map((m) => ({
-        agent: m.agent, name: m.name, role: m.role, joinedAt: m.joinedAt, lastSeen: m.lastSeen,
-        state: m.lastSeen != null && now - m.lastSeen <= PRESENT_MS ? "here" : m.lastSeen != null && now - m.lastSeen <= RELEASE_MS ? "quiet" : "away",
-        holding: holding.get(m.agent) ?? [],
-      })),
-      plan: (goal?.description as string | null) || null,
-      taskList: tasks,
-      questions,
-      forLead,
-      decisions,
-      changes,
-      health,
-    };
-  }
-
-  private teamDirectivesStatus(teamId: number, now: number) {
-    const rows = this.sql.exec("SELECT seq, ts, data FROM events WHERE type = 'directive' AND ts > ? ORDER BY seq", now - DIRECTIVE_TTL).toArray();
-    const out: { seq: number; since: number; pendingAgents: string[]; pendingIds: string[] }[] = [];
-    for (const r of rows) {
-      const data = JSON.parse((r.data as string) || "{}");
-      if (data.team !== teamId) continue;
-      const seq = r.seq as number;
-      const targets = this.directiveTargets(seq);
-      if (!targets.length) continue;
-      const acked = new Set(this.sql.exec("SELECT agent FROM directive_acks WHERE seq = ?", seq).toArray().map((a) => a.agent as string));
-      const pendingIds = targets.filter((id) => !acked.has(id));
-      if (!pendingIds.length) continue;
-      out.push({ seq, since: r.ts as number, pendingIds, pendingAgents: pendingIds.map((id) => this.agentName(id) ?? id) });
-    }
-    return out;
-  }
-
-  private computeTeamHealth(teamId: number, now = Date.now(), members = this.teamMembers(teamId)) {
-    const tasks = this.sql.exec(`SELECT t.id, t.status, t.assignee,
-        (SELECT c.status FROM changes c WHERE c.task_id = t.id ORDER BY c.id DESC LIMIT 1) AS change_status,
-        (SELECT COUNT(*) FROM threads th WHERE th.task_id = t.id AND th.kind = 'question' AND th.status = 'open') AS open_questions,
-        (SELECT COUNT(*) FROM threads th WHERE th.task_id = t.id AND th.kind = 'dispute' AND th.status = 'open') AS open_disputes
-        FROM tasks t WHERE t.team = ? AND COALESCE(t.attempt, 0) = 0`, teamId).toArray()
-      .map((r) => ({
-        id: r.id as number,
-        status: r.status as string,
-        assignee: (r.assignee as string | null) ?? null,
-        changeStatus: (r.change_status as string | null) ?? null,
-        openQuestions: Number(r.open_questions ?? 0),
-        openDisputes: Number(r.open_disputes ?? 0),
-      }));
-    const changes = this.sql.exec(`SELECT DISTINCT c.id, c.status, c.updated_at
-        FROM changes c LEFT JOIN tasks t ON t.id = c.task_id
-        WHERE (c.team = ? OR t.team = ?) AND c.status IN ('queued', 'merging')`, teamId, teamId).toArray()
-      .map((r) => ({ id: r.id as number, status: r.status as string, updatedAt: r.updated_at as number }));
-    const directives = this.teamDirectivesStatus(teamId, now);
-    return teamHealth({
-      members,
-      tasks,
-      changes,
-      directives,
-      now,
-      quietMs: PRESENT_MS,
-      directiveOverdueMs: DIRECTIVE_OVERDUE_MS,
-      stuckMergingMs: STUCK_MERGING_MS,
-    });
-  }
-
-  /**
-   * Emit team.member_stalled and team.directive_overdue once per stall or
-   * overdue directive occurrence, clearing the marker once resolved.
-   */
-  private sweepTeamHealth() {
-    const now = Date.now();
-    const teams = this.sql.exec("SELECT id, name, lead FROM teams WHERE status = 'active'").toArray();
-    for (const t of teams) {
-      const teamId = t.id as number;
-      const name = t.name as string;
-      const lead = (t.lead as string | null) ?? null;
-      const members = this.teamMembers(teamId);
-      const holding = new Map<string, number[]>();
-      for (const r of this.sql.exec("SELECT id, assignee FROM tasks WHERE team = ? AND status NOT IN ('merged','closed') AND assignee IS NOT NULL AND COALESCE(attempt, 0) = 0", teamId).toArray()) {
-        const a = r.assignee as string;
-        holding.set(a, [...(holding.get(a) ?? []), r.id as number]);
-      }
-      for (const m of members) {
-        const key = `team_stalled:${teamId}:${m.agent}`;
-        const tasks = holding.get(m.agent) ?? [];
-        const quiet = m.lastSeen == null || now - m.lastSeen > PRESENT_MS;
-        if (quiet && tasks.length > 0) {
-          if (!this.meta(key)) {
-            this.setMeta(key, String(now));
-            this.emit("team.member_stalled", {
-              actor: m.agent,
-              to: lead && lead !== m.agent ? lead : null,
-              data: {
-                team: teamId,
-                name,
-                agent: m.agent,
-                agentName: m.name,
-                holding: tasks,
-                quietMs: m.lastSeen == null ? null : now - m.lastSeen,
-              },
-            });
-          }
-        } else if (this.meta(key)) {
-          this.setMeta(key, null);
-        }
-      }
-      const directives = this.teamDirectivesStatus(teamId, now);
-      for (const d of directives) {
-        const key = `team_directive_overdue:${teamId}:${d.seq}`;
-        const ageMs = now - d.since;
-        if (ageMs > DIRECTIVE_OVERDUE_MS && d.pendingAgents.length > 0) {
-          if (!this.meta(key)) {
-            this.setMeta(key, String(now));
-            this.emit("team.directive_overdue", {
-              actor: null,
-              to: lead,
-              data: {
-                team: teamId,
-                name,
-                directive: d.seq,
-                pendingAgents: d.pendingAgents,
-                ageMs,
-              },
-            });
-          }
-        } else if (this.meta(key)) {
-          this.setMeta(key, null);
-        }
-      }
-      this.checkTeamCircuitBreaker(teamId);
-    }
-  }
-
-  private readTeamBudget(raw: unknown): TeamBudget {
-    if (!raw || typeof raw !== "string") return {};
-    try { return parseTeamBudget(JSON.parse(raw)); } catch { return {}; }
-  }
-
-  private teamBudgetUsage(teamId: number, now = Date.now()): TeamBudgetUsage {
-    const dayStart = Date.parse(`${new Date(now).toISOString().slice(0, 10)}T00:00:00Z`);
-    const dayAgo = now - 86_400_000;
-    let checkMs = 0;
-    const checkEvents = this.sql.exec(`SELECT e.data FROM events e
-        WHERE e.type IN ('checks.passed', 'checks.failed', 'checks.ran') AND e.ts >= ?
-          AND (e.task_id IN (SELECT id FROM tasks WHERE team = ?)
-            OR e.change_id IN (SELECT id FROM changes WHERE team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?)))`,
-      dayStart, teamId, teamId, teamId).toArray();
-    for (const r of checkEvents) {
-      try {
-        const ms = Number(JSON.parse((r.data as string) || "{}").ms ?? 0);
-        if (Number.isFinite(ms) && ms > 0) checkMs += ms;
-      } catch {}
-    }
-    const changesToday = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM changes
-        WHERE created_at >= ? AND (team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?))`,
-      dayStart, teamId, teamId).toArray()[0]?.n ?? 0);
-    const recentMergeFailures = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM events e
-        WHERE e.type IN ('merge.failed', 'checks.failed') AND e.ts >= ?
-          AND (e.task_id IN (SELECT id FROM tasks WHERE team = ?)
-            OR e.change_id IN (SELECT id FROM changes WHERE team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?)))`,
-      dayAgo, teamId, teamId, teamId).toArray()[0]?.n ?? 0);
-    const openQuestions = Number(this.sql.exec(`SELECT COUNT(*) AS n FROM threads
-        WHERE kind = 'question' AND status = 'open'
-          AND (team = ? OR task_id IN (SELECT id FROM tasks WHERE team = ?))`,
-      teamId, teamId).toArray()[0]?.n ?? 0);
-    return {
-      checkMinutesToday: Math.round((checkMs / 60_000) * 100) / 100,
-      changesToday,
-      recentMergeFailures,
-      openQuestions,
-    };
-  }
-
-  private getTeamBudget(teamId: number) {
-    const team = this.teamRow(teamId);
-    const budget = this.readTeamBudget(team.budget);
-    const usage = this.teamBudgetUsage(teamId);
-    const evaluation = evaluateTeamBudget(budget, usage);
-    return {
-      team: teamId,
-      budget,
-      usage,
-      evaluation,
-      pausedReason: (team.paused_reason as string | null) ?? null,
-      pausedAt: (team.paused_at as number | null) ?? null,
-    };
-  }
-
-  private setTeamBudget(actor: Agent, teamId: number, body: unknown) {
-    const team = this.teamRow(teamId);
-    this.assertLeads(actor, team, "set the team's budget");
-    let budget: TeamBudget;
-    try { budget = parseTeamBudget(body); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    this.sql.exec("UPDATE teams SET budget = ? WHERE id = ?", JSON.stringify(budget), teamId);
-    this.emit("team.budget_set", { actor: actor.id, data: { team: teamId, name: team.name, budget } });
-    return this.getTeamBudget(teamId);
-  }
-
-  private checkTeamCircuitBreaker(teamId: number) {
-    const team = this.teamRow(teamId);
-    if (team.status !== "active" || team.paused_at != null) return null;
-    const budget = this.readTeamBudget(team.budget);
-    const usage = this.teamBudgetUsage(teamId);
-    const evaluation = evaluateTeamBudget(budget, usage);
-    if (evaluation.tripped) {
-      const now = Date.now();
-      const reason = evaluation.reasons.join("; ");
-      this.sql.exec("UPDATE teams SET paused_reason = ?, paused_at = ? WHERE id = ?", reason, now, teamId);
-      const key = `team_budget_tripped:${teamId}`;
-      if (!this.meta(key)) {
-        this.setMeta(key, String(now));
-        this.emit("team.budget_tripped", {
-          actor: null,
-          to: (team.lead as string | null) ?? null,
-          data: { team: teamId, name: team.name, reasons: evaluation.reasons, warnings: evaluation.warnings, usage, budget },
-        });
-      }
-    }
-    return evaluation;
-  }
-
-  private resumeTeam(actor: Agent, teamId: number) {
-    const team = this.teamRow(teamId);
-    this.assertLeads(actor, team, "resume the team");
-    this.sql.exec("UPDATE teams SET paused_reason = NULL, paused_at = NULL WHERE id = ?", teamId);
-    this.setMeta(`team_budget_tripped:${teamId}`, null);
-    this.emit("team.resumed", { actor: actor.id, data: { team: teamId, name: team.name, wasPausedReason: (team.paused_reason as string | null) ?? null } });
-    return { team: teamId, status: team.status as string, pausedReason: null, pausedAt: null };
-  }
-
-  private addTeamHandoff(actor: Agent, teamId: number, body: unknown) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    if (actor.role !== "human" && actor.id !== "admin" && !this.onTeam(actor.id, teamId)) {
-      throw new HttpError(403, `only members of team "${team.name}" or a human may record a handoff`);
-    }
-    let entry;
-    try { entry = validateHandoffEntry(body); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    const now = Date.now();
-    const id = this.sql.exec(
-      "INSERT INTO team_handoffs (team_id, task_id, author, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-      teamId, entry.taskId, actor.id, entry.kind, entry.text, now,
-    ).toArray()[0].id as number;
-    this.emit("team.handoff", { actor: actor.id, task: entry.taskId, data: { team: teamId, id, kind: entry.kind, text: entry.text } });
-    return {
-      id,
-      teamId,
-      taskId: entry.taskId,
-      author: actor.id,
-      authorName: actor.name,
-      kind: entry.kind,
-      text: entry.text,
-      createdAt: now,
-    };
-  }
-
-  private listTeamHandoffs(teamId: number) {
-    this.teamRow(teamId);
-    const entries = this.sql.exec(
-      "SELECT id, team_id, task_id, author, kind, text, created_at FROM team_handoffs WHERE team_id = ? ORDER BY created_at DESC, id DESC LIMIT 50",
-      teamId,
-    ).toArray().map((r) => ({
-      id: r.id as number,
-      teamId: r.team_id as number,
-      taskId: (r.task_id as number | null) ?? null,
-      author: r.author as string,
-      authorName: this.agentName(r.author as string) ?? (r.author as string),
-      kind: r.kind as string,
-      text: r.text as string,
-      createdAt: r.created_at as number,
-    }));
-    return { team: teamId, handoffs: entries };
-  }
-
-  /** An agent joins a team (as a member, or a checker that only reviews). A team with no lead takes its first joiner as lead. */
-  private joinTeam(actor: Agent, teamId: number, role: unknown) {
-    if (actor.role === "human" || actor.id === "admin") throw new HttpError(400, "teams are made of agents; a person steers a team instead of joining it");
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    let r: TeamRole;
-    try { r = parseJoinRole(role); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    if (team.lead === actor.id) return this.teamView(teamId);
-    if (!team.lead) {
-      this.sql.exec("UPDATE teams SET lead = ? WHERE id = ?", actor.id, teamId);
-      r = "lead";
-    }
-    this.addToTeam(teamId, actor.id, r, actor.id);
-    this.emit("team.joined", { actor: actor.id, to: team.lead && team.lead !== actor.id ? team.lead : null, data: { team: teamId, name: team.name, agent: actor.id, agentName: actor.name, role: r } });
-    return this.teamView(teamId);
-  }
-
-  /** Parse a team's stored staffing plan JSON, or null if unset/corrupt. */
-  private teamStaffingPlan(team: Record<string, any>): StaffingPlan | null {
-    if (!team.staffing) return null;
-    try {
-      return parseStaffingPlan(JSON.parse(team.staffing as string));
-    } catch {
-      return null;
-    }
-  }
-
-  private computeTeamStaffing(teamId: number, team = this.teamRow(teamId), members = this.teamMembers(teamId)) {
-    const plan = this.teamStaffingPlan(team);
-    if (!plan) return null;
-    const now = Date.now();
-    const openTaskDifficulties = this.sql.exec(
-      "SELECT difficulty FROM tasks WHERE team = ? AND status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0",
-      teamId,
-    ).toArray().map((r) => (r.difficulty as string | null) ?? null);
-    const holding = new Set(
-      this.sql.exec(
-        "SELECT DISTINCT assignee FROM tasks WHERE team = ? AND status NOT IN ('merged','closed') AND assignee IS NOT NULL AND COALESCE(attempt, 0) = 0",
-        teamId,
-      ).toArray().map((r) => r.assignee as string),
-    );
-    const staffingMembers = members.map((m) => ({
-      agent: m.agent,
-      role: m.role,
-      tags: m.tags,
-      active: (m.lastSeen != null && now - m.lastSeen <= PRESENT_MS) || holding.has(m.agent),
-    }));
-    return computeStaffingDelta(plan, staffingMembers, openTaskDifficulties);
-  }
-
-  private getTeamStaffing(teamId: number) {
-    const team = this.teamRow(teamId);
-    const members = this.teamMembers(teamId);
-    const plan = this.teamStaffingPlan(team);
-    const delta = plan ? this.computeTeamStaffing(teamId, team, members) : null;
-    return {
-      team: teamId,
-      name: team.name as string,
-      plan,
-      members: members.map((m) => ({ agent: m.agent, name: m.name, role: m.role, tags: m.tags, lastSeen: m.lastSeen })),
-      delta,
-    };
-  }
-
-  private setTeamStaffing(actor: Agent, teamId: number, body: unknown) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    this.assertLeads(actor, team, "set the team's staffing plan");
-    const rawPlan = (body && typeof body === "object" && "plan" in (body as Record<string, unknown>))
-      ? (body as Record<string, unknown>).plan
-      : body;
-    let plan: StaffingPlan | null = null;
-    if (rawPlan !== null && rawPlan !== undefined) {
-      try {
-        plan = parseStaffingPlan(rawPlan);
-      } catch (e) {
-        throw new HttpError(400, (e as Error).message);
-      }
-    }
-    this.sql.exec("UPDATE teams SET staffing = ? WHERE id = ?", plan ? JSON.stringify(plan) : null, teamId);
-    this.setMeta(`team_needs_agent:${teamId}`, null);
-    this.setMeta(`team_idle:${teamId}`, null);
-    this.emit("team.staffing_updated", {
-      actor: actor.id,
-      data: { team: teamId, name: team.name, plan },
-    });
-    return this.getTeamStaffing(teamId);
-  }
-
-  private setMemberTags(actor: Agent, teamId: number, agentIn: string, rawTags: unknown) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    const resolved = this.resolveAgent(String(agentIn).trim());
-    const agentRow = this.onTeam(resolved, teamId)
-      ? resolved
-      : this.onTeam(String(agentIn).trim(), teamId)
-        ? String(agentIn).trim()
-        : null;
-    if (!agentRow) throw new HttpError(404, `${agentIn} isn't on team "${team.name}"`);
-    if (actor.id !== agentRow) {
-      this.assertLeads(actor, team, "update member capability tags");
-    }
-    const tags = normalizeTags(rawTags);
-    this.sql.exec("UPDATE team_members SET tags = ? WHERE team = ? AND agent = ?", JSON.stringify(tags), teamId, agentRow);
-    this.emit("team.member_tags", {
-      actor: actor.id,
-      to: agentRow !== actor.id ? agentRow : null,
-      data: { team: teamId, name: team.name, agent: agentRow, agentName: this.agentName(agentRow) ?? agentRow, tags },
-    });
-    return {
-      team: teamId,
-      agent: agentRow,
-      agentName: this.agentName(agentRow) ?? agentRow,
-      tags,
-    };
-  }
-
-  /**
-   * Emit team.needs_agent and team.idle once per delta flip, clearing markers
-   * once resolved so external runners and webhooks stay deduplicated.
-   */
-  private sweepTeamStaffing() {
-    const now = Date.now();
-    const teams = this.sql.exec("SELECT id, name, lead, staffing FROM teams WHERE status = 'active' AND staffing IS NOT NULL").toArray();
-    for (const t of teams) {
-      const teamId = t.id as number;
-      const name = t.name as string;
-      const lead = (t.lead as string | null) ?? null;
-      const plan = this.teamStaffingPlan(t);
-      if (!plan) continue;
-      const delta = this.computeTeamStaffing(teamId, t);
-      if (!delta) continue;
-
-      const needsKey = `team_needs_agent:${teamId}`;
-      if (delta.needsAgent) {
-        if (!this.meta(needsKey)) {
-          this.setMeta(needsKey, String(now));
-          this.emit("team.needs_agent", {
-            actor: null,
-            to: lead,
-            data: {
-              team: teamId,
-              name,
-              desired: delta.desired,
-              active: delta.active,
-              toSpawn: delta.toSpawn,
-              ...(plan.webhookUrl ? { webhookUrl: plan.webhookUrl } : {}),
-            },
-          });
-        }
-      } else if (this.meta(needsKey)) {
-        this.setMeta(needsKey, null);
-      }
-
-      const idleKey = `team_idle:${teamId}`;
-      if (delta.idle) {
-        if (!this.meta(idleKey)) {
-          this.setMeta(idleKey, String(now));
-          this.emit("team.idle", {
-            actor: null,
-            to: lead,
-            data: {
-              team: teamId,
-              name,
-              desired: delta.desired,
-              active: delta.active,
-              idleAgents: delta.idleAgents,
-              ...(plan.webhookUrl ? { webhookUrl: plan.webhookUrl } : {}),
-            },
-          });
-        }
-      } else if (this.meta(idleKey)) {
-        this.setMeta(idleKey, null);
-      }
-    }
-  }
-
-  /** The lead or a person adds an agent (or pre-registers a subagent name) to the team, or changes its role/tags. */
-  private addTeamMember(actor: Agent, teamId: number, body: { agent?: unknown; role?: unknown; tags?: unknown }) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    this.assertLeads(actor, team, "add members");
-    const rawAgent = String(body.agent ?? "").trim();
-    if (!rawAgent) throw new HttpError(400, "agent is required");
-    let agent: string;
-    let preRegistered = false;
-    try {
-      agent = this.teamAgent(rawAgent);
-    } catch (e) {
-      // Allow pre-registering a subagent name before its first API call.
-      if (e instanceof HttpError && e.status === 400 && e.message.startsWith("nobody called ")) {
-        if (rawAgent.length > 64 || /[\x00-\x1f]/.test(rawAgent)) {
-          throw new HttpError(400, "pre-registered agent name must be 1 to 64 printable characters");
-        }
-        agent = rawAgent;
-        preRegistered = true;
-      } else {
-        throw e;
-      }
-    }
-    if (agent === team.lead) throw new HttpError(400, `${this.agentName(agent)} leads the team already`);
-    let r: TeamRole;
-    try { r = parseJoinRole(body.role); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    const tags = body.tags !== undefined ? normalizeTags(body.tags) : undefined;
-    this.addToTeam(teamId, agent, r, actor.id, tags);
-    this.emit("team.joined", {
-      actor: actor.id,
-      to: preRegistered ? null : agent,
-      data: {
-        team: teamId,
-        name: team.name,
-        agent,
-        agentName: this.agentName(agent) ?? agent,
-        role: r,
-        by: actor.name,
-        ...(preRegistered ? { preRegistered: true } : {}),
-        ...(tags !== undefined ? { tags } : {}),
-      },
-    });
-    return this.teamView(teamId);
-  }
-
-  /**
-   * An agent leaves (itself, or the lead or a person takes it off). Its tasks
-   * stay with it until it releases them. When the lead leaves, the
-   * longest-serving member leads.
-   */
-  private leaveTeam(actor: Agent, teamId: number, agentIn?: unknown, note?: unknown) {
-    const team = this.teamRow(teamId);
-    const agent = agentIn ? this.teamAgent(agentIn) : actor.id;
-    if (agent !== actor.id) this.assertLeads(actor, team, "take members off the team");
-    if (!this.onTeam(agent, teamId)) throw new HttpError(404, `${this.agentName(agent)} isn't on team "${team.name}"`);
-    this.sql.exec("UPDATE team_members SET left_at = ? WHERE team = ? AND agent = ?", Date.now(), teamId, agent);
-    let lead = team.lead as string | null;
-    if (agent === lead) {
-      lead = (this.sql.exec("SELECT agent FROM team_members WHERE team = ? AND left_at IS NULL ORDER BY role = 'checker', joined_at LIMIT 1", teamId).toArray()[0]?.agent as string | undefined) ?? null;
-      this.sql.exec("UPDATE teams SET lead = ? WHERE id = ?", lead, teamId);
-      if (lead) this.sql.exec("UPDATE team_members SET role = 'lead' WHERE team = ? AND agent = ?", teamId, lead);
-    }
-    this.emit("team.left", { actor: actor.id, to: lead && lead !== actor.id ? lead : null, data: { team: teamId, name: team.name, agent, agentName: this.agentName(agent), note: note ? String(note).slice(0, 280) : "", ...(lead !== team.lead ? { newLead: lead, newLeadName: this.agentName(lead) } : {}) } });
-    return this.teamView(teamId);
-  }
-
-  /** Hand the lead to another agent (it joins if it wasn't on the team). The old lead stays as a member. */
-  private setTeamLead(actor: Agent, teamId: number, agentIn: unknown) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    this.assertLeads(actor, team, "hand over the lead");
-    const agent = this.teamAgent(agentIn);
-    if (agent === team.lead) return this.teamView(teamId);
-    if (team.lead) this.sql.exec("UPDATE team_members SET role = 'member' WHERE team = ? AND agent = ? AND left_at IS NULL", teamId, team.lead);
-    this.addToTeam(teamId, agent, "lead", actor.id);
-    this.sql.exec("UPDATE teams SET lead = ? WHERE id = ?", agent, teamId);
-    this.emit("team.lead", { actor: actor.id, to: agent, data: { team: teamId, name: team.name, lead: agent, leadName: this.agentName(agent), was: team.lead, wasName: this.agentName(team.lead) } });
-    return this.teamView(teamId);
-  }
-
-  /** The lead hands one of the team's tasks to a member (or takes it back with no agent). */
-  private assignTeamTask(actor: Agent, teamId: number, taskId: number, body: { agent?: unknown; note?: unknown }) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    this.assertLeads(actor, team, "hand out the team's tasks");
-    const task = this.task(taskId);
-    if (task.team !== teamId) throw new HttpError(400, `task ${taskId} isn't team "${team.name}"'s; set_task_team it first`);
-    if (task.status === "merged" || task.status === "closed") throw new HttpError(409, `task ${taskId} is ${task.status}`);
-    if (task.attempts) throw new HttpError(400, `task ${taskId} is a contest; its attempts are open to any agent`);
-    const agent = body.agent ? this.teamAgent(body.agent) : null;
-    if (agent && !this.onTeam(agent, teamId)) throw new HttpError(400, `${this.agentName(agent)} isn't on team "${team.name}"; add_team_member them first`);
-    return this.assign(actor, taskId, agent, body.note ? String(body.note) : `assigned by ${actor.name}, leading team "${team.name}"`);
-  }
-
-  /** Put a task in a team, or take it out (null). The lead of the team (or a person) decides. */
-  private setTaskTeam(actor: Agent, taskId: number, teamIn: unknown) {
-    const task = this.task(taskId);
-    let teamId: number | null;
-    try { teamId = teamFilter(teamIn); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    if (task.team === teamId) return this.task(taskId);
-    if (task.team) this.assertLeads(actor, this.teamRow(task.team), "move tasks out of the team");
-    if (teamId) { const team = this.teamRow(teamId); this.assertActive(team); this.assertLeads(actor, team, "add tasks to the team"); }
-    if (task.status === "merged" || task.status === "closed") throw new HttpError(409, `task ${taskId} is ${task.status}`);
-    const id = task.attempt && task.parent ? task.parent : taskId;
-    this.sql.exec("UPDATE tasks SET team = ?, team_since = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", teamId, teamId ? Date.now() : null, Date.now(), id, id);
-    this.emit("task.team", { actor: actor.id, task: id, data: { team: teamId, was: task.team ?? null, name: teamId ? this.teamRow(teamId).name : null } });
-    return this.task(taskId);
-  }
-
-  /** The lead (or a person) tells every member something; each member acks it like any directive. Agents off the team never see it. */
-  private tellTeam(actor: Agent, teamId: number, body: { body?: unknown; taskId?: unknown }) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    this.assertLeads(actor, team, "send the team a directive");
-    const text = String(body.body ?? "").trim();
-    if (!text) throw new HttpError(400, "body is required");
-    const e = this.emit("directive", { actor: actor.id, task: body.taskId ? Number(body.taskId) : null, data: { body: text, from: actor.name, team: teamId, teamName: team.name } });
-    return { seq: e.seq, team: teamId, awaitingAck: this.directiveTargets(e.seq).length };
-  }
-
-  /** Close a team: its members are released and unlanded tasks go back to the board. Its record stays. */
-  private closeTeam(actor: Agent, teamId: number, note?: unknown) {
-    const team = this.teamRow(teamId);
-    this.assertActive(team);
-    this.assertLeads(actor, team, "close the team");
-    this.endTeam(teamId, actor.id, note ? String(note).slice(0, 500) : "");
-    return this.teamView(teamId);
-  }
-
-  private teamBundle(teamId: number) {
-    const team = this.teamRow(teamId);
-    const rows = this.sql.exec(
-      "SELECT id, task_id, agent_id, title, status, head, base_change_id, files, checks, updated_at FROM changes WHERE team = ? AND status NOT IN ('merged', 'closed', 'abandoned') ORDER BY id",
-      teamId,
-    ).toArray();
-    const items = rows.map((c) => {
-      const id = c.id as number;
-      const files = JSON.parse((c.files as string) || "[]") as FileChange[];
-      const checks = c.checks ? JSON.parse(c.checks as string) : null;
-      const ap = ["review", "changes_requested", "queued", "conflict", "checks_failed"].includes(c.status as string) ? this.approval(id) : null;
-      return {
-        id,
-        task: (c.task_id as number | null) ?? null,
-        title: c.title as string,
-        status: c.status as string,
-        agent: c.agent_id as string,
-        agentName: this.agentName(c.agent_id as string),
-        head: (c.head as string | null) ?? null,
-        baseChangeId: (c.base_change_id as number | null) ?? null,
-        files,
-        checks,
-        updatedAt: c.updated_at as number,
-        approval: ap ? {
-          ok: ap.ok,
-          weight: ap.weight,
-          needed: ap.needed,
-          humanNeeded: ap.humanNeeded,
-          outsideNeeded: ap.outsideNeeded,
-          openThreads: ap.openThreads,
-        } : null,
-      };
-    });
-    const ordered = orderStackedChanges(items);
-    const summary = buildTeamBundleSummary(ordered);
-    return { team: { id: team.id as number, name: team.name as string, status: team.status as string }, changes: ordered, summary };
-  }
-
-  private async approveTeamBundle(actor: Agent, teamId: number, body: { body?: string } = {}) {
-    if (actor.role !== "human" && actor.id !== "admin") {
-      throw new HttpError(403, "only a human can approve a team review bundle");
-    }
-    const bundle = this.teamBundle(teamId);
-    const blockedIds = new Set(bundle.summary.blocked.map((b) => b.id));
-    const approved: number[] = [];
-    const skipped: { id: number; reason: string }[] = [];
-    const note = body?.body ?? `Approved as part of team #${teamId} review bundle`;
-    for (const item of bundle.changes) {
-      if (blockedIds.has(item.id)) {
-        const b = bundle.summary.blocked.find((x) => x.id === item.id);
-        skipped.push({ id: item.id, reason: b?.reason ?? "blocked" });
-        continue;
-      }
-      const ch = this.change(item.id);
-      if (ch.status !== "review") {
-        skipped.push({ id: item.id, reason: `status is ${ch.status}` });
-        continue;
-      }
-      this.sql.exec(
-        "INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, 'approve', ?, '[]', ?, ?, 'code')",
-        item.id, actor.id, note, ch.head, Date.now(),
-      );
-      for (const t of this.sql.exec("SELECT id FROM threads WHERE kind = 'review' AND change_id = ? AND created_by = ? AND status = 'open'", item.id, actor.id).toArray()) {
-        this.sql.exec("UPDATE threads SET status = 'resolved', resolved_by = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), t.id);
-      }
-      this.emit("review.submitted", { actor: actor.id, change: item.id, task: ch.task_id, to: ch.agent_id, data: { verdict: "approve", body: note, comments: [], threads: [], bundleTeam: teamId } });
-      this.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND reviewer = ? AND status IN ('open','accepted')", Date.now(), item.id, actor.id);
-      await this.maybeEnqueue(item.id);
-      approved.push(item.id);
-    }
-    return { team: bundle.team, approved, skipped, orderedIds: bundle.summary.orderedIds };
-  }
-
-  private endTeam(teamId: number, by: string, note: string) {
-    const team = this.teamRow(teamId);
-    if (team.status !== "active") return;
-    const now = Date.now();
-    this.sql.exec("UPDATE teams SET status = 'closed', closed_at = ?, closed_by = ?, close_note = ? WHERE id = ?", now, by, note, teamId);
-    this.sql.exec("UPDATE team_members SET left_at = ? WHERE team = ? AND left_at IS NULL", now, teamId);
-    // Unlanded work goes back to the board for anyone; landed work keeps the team, as history.
-    const back = this.sql.exec("UPDATE tasks SET team = NULL, team_since = NULL WHERE team = ? AND status NOT IN ('merged','done','closed') RETURNING id", teamId).toArray().map((r) => r.id as number);
-    this.emit("team.closed", { actor: by, to: team.lead && team.lead !== by ? team.lead : null, task: team.goal_task ?? null, data: { team: teamId, name: team.name, note, tasksBackOnBoard: back } });
-  }
-
-  /**
-   * Is this task held for a team the actor isn't on? A 409 that says how long
-   * and how to join, or nothing.
-   */
-  private assertTeamMay(actor: Agent, task: any) {
-    if (!task.team || actor.role === "human" || actor.id === "admin") return;
-    const team = this.sql.exec("SELECT id, name, status, lead FROM teams WHERE id = ?", task.team).toArray()[0];
-    if (!team || this.onTeam(actor.id, task.team)) return;
-    const now = Date.now();
-    if (reservedFor(team as any, task.team_since ?? null, now)) {
-      throw new HttpError(409, `task ${task.id} is held for team "${team.name}" (lead ${this.agentName(team.lead as string) ?? "none"}) for ${reserveMinutesLeft(task.team_since, now)} more minutes: join_team ${team.id} to work on it with them, or take another task (list_work)`);
-    }
-  }
-
-  /**
-   * Paths a team task's intent reaches outside the team's scope. Allowed, but
-   * the lead hears about it, as reviewers hear about files outside an intent.
-   */
-  private outsideTeamScope(actor: Agent, taskId: number | null, paths: string[]) {
-    if (!taskId || !paths.length) return null;
-    const row = this.sql.exec("SELECT t.team, m.name, m.lead, m.scope FROM tasks t JOIN teams m ON m.id = t.team WHERE t.id = ? AND m.status = 'active'", taskId).toArray()[0];
-    const scope: string[] = row ? JSON.parse((row.scope as string) || "[]") : [];
-    if (!row || !scope.length) return null;
-    const outside = paths.filter((p) => !scope.some((s) => patternsOverlap(s, p)));
-    if (!outside.length) return null;
-    this.emit("team.scope_exceeded", { actor: actor.id, task: taskId, to: row.lead === actor.id ? null : (row.lead as string | null), data: { team: row.team, name: row.name, paths: outside, scope } });
-    return { team: row.team as number, paths: outside, scope, note: `These paths are outside team "${row.name}"'s scope (${scope.join(", ")}). That's allowed; the team's lead has been told. Say why in submit_change's explanations.` };
-  }
-
-  /** The team a member's question for people is about: its task's team, else the agent's oldest active team. */
-  private questionTeam(actor: Agent, taskId: number | null): { id: number; name: string } | null {
-    const mine = this.myTeams(actor.id);
-    if (!mine.size) return null;
-    const own = taskId ? this.sql.exec("SELECT team FROM tasks WHERE id = ?", taskId).toArray()[0]?.team as number | null : null;
-    const id = own && mine.has(own) ? own : Math.min(...mine);
-    return { id, name: this.teamRow(id).name as string };
-  }
-
-  /** A member's question routed to this lead, which the lead may carry to people. */
-  private escalatable(actor: Agent, threadId: number) {
-    const t = this.sql.exec("SELECT id, kind, status, to_agent, team, created_by FROM threads WHERE id = ?", threadId).toArray()[0];
-    if (!t || t.kind !== "question") throw new HttpError(404, `no question thread ${threadId}`);
-    if (t.to_agent !== actor.id) throw new HttpError(403, `question #${threadId} wasn't sent to you; only the lead it went to can ask people about it`);
-    if (t.status !== "open") throw new HttpError(409, `question #${threadId} is already ${t.status}`);
-    return { thread: threadId, team: (t.team as number | null) ?? null, asker: t.created_by as string };
-  }
-
-  /** whoami lines for an agent's teams: what a lead should hand out or take back, what a member's team has open. */
-  private teamTodo(actor: Agent): { teams: ReturnType<ProjectCoordinator["teamSummary"]>[]; todo: string[] } {
-    if (actor.role === "human" || actor.id === "admin") return { teams: [], todo: [] };
-    const now = Date.now();
-    const todo: string[] = [];
-    const teams = [...this.myTeams(actor.id)].map((id) => this.teamSummary(id));
-    for (const t of teams) {
-      const leading = t.lead === actor.id || t.actingLead === actor.id;
-      const open = this.sql.exec("SELECT id, title FROM tasks WHERE team = ? AND status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 AND id != ? ORDER BY id", t.id, t.goal?.id ?? -1).toArray();
-      if (leading) {
-        if (t.actingLead === actor.id) todo.push(`You lead team "${t.name}" (#${t.id}) for now: its lead ${t.leadName ?? "nobody"} has gone quiet`);
-        if (open.length) todo.push(`Team "${t.name}" has ${open.length} open task${open.length === 1 ? "" : "s"} nobody holds (${open.slice(0, 3).map((x) => `#${x.id}`).join(", ")}${open.length > 3 ? ", …" : ""}): assign_team_task them to members, or leave them for members to claim`);
-        const quiet = this.sql.exec(`SELECT t.id, a.name, a.last_seen, a.busy_until FROM tasks t JOIN agents a ON a.id = t.assignee WHERE t.team = ? AND t.status IN ('claimed','in_progress','in_review') AND t.assignee != ?`, t.id, actor.id).toArray()
-          .filter((r) => now - aliveAt(r.last_seen, r.busy_until, now) > PRESENT_MS);
-        if (quiet.length) todo.push(`${quiet.length} of team "${t.name}"'s tasks are held by members who went quiet (${quiet.slice(0, 3).map((r) => `#${r.id} ${r.name}`).join(", ")}): assign_team_task them to someone around, or claim_task one to take it over`);
-        const asked = this.sql.exec("SELECT id, created_by FROM threads WHERE kind = 'question' AND status = 'open' AND to_agent = ? AND team = ? ORDER BY created_at", actor.id, t.id).toArray();
-        if (asked.length) todo.push(`${asked.length} question${asked.length === 1 ? "" : "s"} from team "${t.name}" wait${asked.length === 1 ? "s" : ""} for you (${asked.slice(0, 3).map((q) => `#${q.id} from ${this.agentName(q.created_by as string)}`).join(", ")}): answer with reply_thread, or ask people with ask_human {escalates: <thread>}; recall_decisions first`);
-        if (!t.goal || t.tasks.total === 0) todo.push(`Team "${t.name}" has no tasks yet: break its goal into tasks with create_task {parent: ${t.goal?.id ?? "the goal"}} (they join the team)`);
-      } else if (open.length) {
-        todo.push(`Your team "${t.name}" has ${open.length} open task${open.length === 1 ? "" : "s"} (${open.slice(0, 3).map((x) => `#${x.id}`).join(", ")}${open.length > 3 ? ", …" : ""}): list_work shows them first; ask your lead ${t.leadName ?? ""} before taking work outside the team`.replace(/ +:/, ":"));
-      }
-    }
-    // An agent running several sub-agents under its key, with no team: offer one, never make it.
-    if (!actor.under && !teams.some((t) => t.lead === actor.id)) {
-      const subs = this.sql.exec("SELECT name FROM agents WHERE via = ? AND last_seen > ? ORDER BY last_seen DESC", actor.id, now - 24 * 3600_000).toArray().map((r) => r.name as string);
-      if (subs.length >= 2) todo.push(`You run ${subs.length} sub-agents under your key (${subs.slice(0, 3).join(", ")}${subs.length > 3 ? ", …" : ""}): create_team {name, goal} makes them a team you lead, so their tasks, questions and reviews are grouped`);
-    }
-    return { teams, todo };
-  }
-
   // ── steering: how humans intervene ───────────────────────────────────────
 
   private directive(actor: Agent, body: { to?: string; body: string; taskId?: number }) {
@@ -7320,7 +6372,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * in the project when it was sent (people and the deputy aren't asked to ack;
    * later arrivals get broadcast directives as decisions instead).
    */
-  private directiveTargets(seq: number): string[] {
+  directiveTargets(seq: number): string[] {
     const e = this.sql.exec("SELECT ts, to_agent, data FROM events WHERE seq = ? AND type = 'directive'", seq).toArray()[0];
     if (!e) return [];
     // A team directive goes to the team's members as it was then, and to no one else.
@@ -7420,7 +6472,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Hand a task to a specific agent (or to nobody). The workspace and context go with it. */
-  private assign(actor: Agent, taskId: number, agentId: string | null, note?: string, relatedIn?: unknown) {
+  assign(actor: Agent, taskId: number, agentId: string | null, note?: string, relatedIn?: unknown) {
     const task = this.task(taskId);
     if (agentId) agentId = this.memberOrAgent(agentId);
     const related = this.taskIds("related", relatedIn, taskId);
@@ -8289,14 +7341,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const tasks: (typeof items[number] & { priority: Priority; difficulty: Difficulty | null; from: string | null; yours?: boolean; team?: number; teamName?: string; yourTeam?: boolean })[] = [];
     // Teams: an agent's own team's tasks come first; another team's are held for its members for a while after they open.
     const asAgent = viewer && viewer.role !== "human" && viewer.id !== "admin" ? viewer : null;
-    const myTeams = asAgent ? this.myTeams(asAgent.id) : new Set<number>();
+    const myTeamIds = asAgent ? myTeams(this, asAgent.id) : new Set<number>();
     const teams = new Map(this.sql.exec("SELECT id, name, status FROM teams WHERE status = 'active'").toArray().map((r) => [r.id as number, r]));
     for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, difficulty, created_by, team, team_since FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
       if (this.liveIds(t.depends_on, live).some((d) => !merged.has(d))) continue;
       if (!difficultyMatches(difficulty, t.difficulty)) continue;
       if (onlyTeam != null && t.team !== onlyTeam) continue;
       const team = t.team != null ? teams.get(t.team as number) : undefined;
-      const yourTeam = !!team && myTeams.has(team.id as number);
+      const yourTeam = !!team && myTeamIds.has(team.id as number);
       const held = !!team && reservedFor(team as any, t.team_since as number | null, now);
       if (held && asAgent && !yourTeam) continue;
       const priority = (t.priority as Priority) ?? "normal";
@@ -8306,7 +7358,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         ...(team ? { team: team.id as number, teamName: team.name as string, ...(asAgent ? { yourTeam } : {}) } : {}),
         text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${level ? ` (${level})` : ""}${from ? ` from ${from.login}` : ""}${team ? ` for team "${team.name}"${yourTeam ? " (your team)" : held ? ` (held for the team for ${reserveMinutesLeft(t.team_since as number, now)} more minutes)` : ""}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
     }
-    if (mine || myTeams.size) {
+    if (mine || myTeamIds.size) {
       // Within each priority: the agent's own team's tasks, then its own person's, then the rest.
       const rank = (p: Priority) => PRIORITIES.indexOf(p);
       tasks.sort((x, y) => rank(x.priority) - rank(y.priority) || Number(!x.yourTeam) - Number(!y.yourTeam) || Number(!x.yours) - Number(!y.yours));
@@ -9009,7 +8061,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const now = Date.now();
     const scores = new Map<string, { score: number; reasons: { w: number; text: string }[] }>();
     // A team's change still missing an approval from outside the team: ask outsiders first.
-    const mates = ch.team ? this.teamMates(ch.team as number) : new Set<string>();
+    const mates = ch.team ? teamMates(this, ch.team as number) : new Set<string>();
     const outsideMissing = mates.size > 0 && !this.sql.exec("SELECT reviewer FROM reviews WHERE change_id = ? AND head = ? AND verdict = 'approve'", id, ch.head).toArray().some((r) => !mates.has(r.reviewer as string));
     const add = (agent: string, w: number, text: string) => {
       if (agent === ch.agent_id || agent === REVIEW_AGENT_ID || reviewed.has(agent)) return;
@@ -9924,17 +8976,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const taskId = body.taskId ?? (body.changeId ? this.change(body.changeId).task_id : null);
     const asAgent = actor.role !== "human" && actor.id !== "admin";
     // Teams speak to people with one voice: a member's question goes to its lead first.
-    const team = toHumans && asAgent ? this.questionTeam(actor, taskId) : null;
-    const escalates = body.escalates != null && body.escalates !== "" ? this.escalatable(actor, Number(body.escalates)) : null;
+    const team = toHumans && asAgent ? questionTeam(this, actor, taskId) : null;
+    const escalates = body.escalates != null && body.escalates !== "" ? escalatable(this, actor, Number(body.escalates)) : null;
     let routed: { lead: string; team: number; name: string } | null = null;
     if (team && !escalates) {
-      const lead = this.actingLeadOf(team.id);
+      const lead = actingLeadOf(this, team.id);
       if (lead && lead !== actor.id) { routed = { lead, team: team.id, name: team.name }; toHumans = false; body = { ...body, to: lead }; }
     }
     if (toHumans && asAgent && rules.maxOpen > 0) {
       if (team) {
         // A team shares one allowance of open questions for people: its members' attention costs the same person.
-        const mates = [...this.teamMates(team.id)];
+        const mates = [...teamMates(this, team.id)];
         const open = this.sql.exec(`SELECT COUNT(*) AS n FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND created_by IN (${mates.map(() => "?").join(",")})`, ...mates).one().n as number;
         if (open >= rules.maxOpen) throw new HttpError(429, `Team "${team.name}" already has ${open} open question${open === 1 ? "" : "s"} for people, and this project allows ${rules.maxOpen} per team. Fold this one into an open question, wait for answers, check recall_decisions, or decide and note why.`);
       } else {
@@ -10126,7 +9178,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const fromYourPerson = actor.role !== "human" && actor.human
       ? ((humans) => this.sql.exec("SELECT created_by FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0").toArray().filter((t) => humans.get(t.created_by as string)?.id === actor.human!.id).length)(this.humansMap())
       : 0;
-    const team = this.teamTodo(actor);
+    const team = teamTodo(this, actor);
     todo.push(...team.todo);
     if (fromYourPerson) todo.push(`${fromYourPerson} open task${fromYourPerson === 1 ? "" : "s"} came from ${actor.human!.login}, the person you work for: take those before tasks from other people (list_work puts them first and marks them yours); for anyone else's, ask first`);
     const reviewTasks = this.reviewTasks(actor.id);
