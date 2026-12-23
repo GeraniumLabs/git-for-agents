@@ -2443,7 +2443,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const files = this.fileWrites(body.files);
     this.assertInScope(actor, Object.keys(files), "write");
     const remote = this.remote(name, await this.token(name, "write"));
-    const w = await Workspace.open(remote, "main", this.seed());
+    const w = await Workspace.open(remote, "main", this.seed(), MERGE_HISTORY);
     const parent = await w.head();
     const task = ws.task_id ? this.sql.exec("SELECT title FROM tasks WHERE id = ?", ws.task_id).toArray()[0] : null;
     const message = body.message?.trim() || (task ? `${task.title} (task #${ws.task_id})` : `Update ${Object.keys(files).slice(0, 3).join(", ")}${Object.keys(files).length > 3 ? ` and ${Object.keys(files).length - 3} more` : ""}`);
@@ -2548,15 +2548,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const landedChange = q.get("change") ? this.change(Number(q.get("change"))) : null;
     const merged = landedChange?.status === "merged" && landedChange.merged_commit ? landedChange : null;
     if (merged) repo = this.mainRepo;
-    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed());
+    // A change's own commits are a few; 20 deep keeps a cold checkout small (at HISTORY it ran the object out of memory).
+    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), Math.min(limit, 20) + 1);
     let head = await w.head();
     if (!head) return { repo, commits: [] };
     let mainHead: string | null = null;
     if (merged) {
       head = merged.merged_commit as string;
+      await w.ensure(head);
       const top = (await w.log(head, 1))[0];
       mainHead = top.parents.length > 1 ? top.parents[0] : (merged.base as string);
-    } else if (repo !== this.mainRepo) mainHead = await w.fetchFrom("loom-main", await this.mainRemote("read"));
+    } else if (repo !== this.mainRepo) mainHead = await w.fetchFrom("loom-main", await this.mainRemote("read"), "main", MERGE_HISTORY);
     const byCommit = new Map(this.sql.exec("SELECT id, title, merged_commit FROM changes WHERE merged_commit IS NOT NULL").toArray().map((c) => [c.merged_commit as string, c]));
     const agentByEmail = (email: string) => {
       const m = /^(.+)@agents\.(?:mergery|loom)\.dev$/.exec(email);
@@ -2614,7 +2616,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** The files of main, a workspace or a change as a zip. */
   private async archive(q: URLSearchParams) {
     const { repo, label, at } = this.repoFor({ workspace: q.get("workspace"), change: q.get("change") });
-    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed());
+    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
     const flat = await w.flatten(at ?? (await w.head()));
     const files: { path: string; data: Uint8Array }[] = [];
     let size = 0;
@@ -2637,7 +2639,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const path = q.get("path");
     if (path && at) {
       // A landed change: read the file as main had it at that commit.
-      const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed());
+      const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
       const e = (await w.flatten(at)).get(path);
       if (!e) throw new HttpError(404, `${path} not found in ${where}`);
       return { ...read, path, content: await w.readText(e.oid) };
@@ -2647,7 +2649,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (content === null) throw new HttpError(404, change ? `${path} not found in ${where}; the change may delete it (get_change lists its files)` : `${path} not found in ${where}`);
       return { ...read, path, content };
     }
-    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed());
+    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
     const flat = await w.flatten(at ?? (await w.head()));
     return { ...read, files: [...flat.keys()].sort() };
   }
@@ -2704,7 +2706,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!owner) return { change: null };
     let message = "";
     try {
-      const w = await Workspace.open(this.remote(ws.name, await this.token(ws.name, "read")), "main", this.seed());
+      const w = await Workspace.open(this.remote(ws.name, await this.token(ws.name, "read")), "main", this.seed(), MERGE_HISTORY);
       message = (await w.log(p.after, 1))[0]?.message ?? "";
     } catch (e) {
       console.error("reading the pushed commit", ws.name, e);
@@ -3884,7 +3886,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const base = { url, branch, commit, by, at: Date.now() };
     if (!commit) return this.recordMirror({ ...base, before: null, ok: false, error: "main has no commits yet" });
     try {
-      const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed());
+      const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed(), MERGE_HISTORY);
       const r = await w.pushOut(url, token, commit, branch, force);
       return this.recordMirror({ ...base, before: r.before, ok: true, upToDate: !r.pushed, forced: r.forced || undefined, at: Date.now() });
     } catch (e: any) {
@@ -5439,7 +5441,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * operation), but it starts from the objects the last one fetched, so only
    * what changed since comes over the network.
    */
-  private async openMain(mode: "read" | "write", remote?: Remote, depth = HISTORY): Promise<Workspace> {
+  /**
+   * Main, MERGE_HISTORY deep unless the caller needs history (blame, the
+   * commit list, bisect). A cold checkout at HISTORY ran the object out of
+   * memory, and after every merge pass there is no seed, so the next page
+   * read was cold too (Dec 23: resets kept coming after merges went shallow).
+   * Reads of an older commit deepen as needed (Workspace.ensure).
+   */
+  private async openMain(mode: "read" | "write", remote?: Remote, depth = MERGE_HISTORY): Promise<Workspace> {
     const w = await Workspace.open(remote ?? (await this.mainRemote(mode)), "main", this.seed(), depth);
     this.mainSeed = w;
     return w;
@@ -5546,7 +5555,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private async runBisect(id: number, actor: Agent, command: string | null, goodChange: number | null) {
     const history = this.landedHistory();
-    const w = await this.openMain("read");
+    const w = await this.openMain("read", undefined, HISTORY);
     const main = (await w.head())!;
     // The point before the first landed change, so a project broken by its first change still finds it.
     const first = history[0] ? this.change(history[0].change) : null;
@@ -7936,7 +7945,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.countingTests = true;
       this.mainTestsStale = false;
       this.ctx.waitUntil((async () => {
-        const w = await Workspace.open(this.remote(this.mainRepo, await this.token(this.mainRepo, "read")), "main", this.seed());
+        const w = await Workspace.open(this.remote(this.mainRepo, await this.token(this.mainRepo, "read")), "main", this.seed(), MERGE_HISTORY);
         this.setMeta("main_tests", String(countTests(await w.flatten(this.meta("main_head")))));
       })().catch((e) => console.error("count tests", e)).finally(() => { this.countingTests = false; }));
     }

@@ -239,6 +239,8 @@ export class Workspace {
 
   async flatten(commit: string | null): Promise<FlatTree> {
     if (!commit) return new Map();
+    // An older commit than a shallow checkout fetched (a landed change's files, say): deepen until it's here.
+    await this.ensure(commit);
     const { commit: c } = await git.readCommit({ fs: this.fs, cache: this.cache, dir: DIR, oid: commit });
     return this.flattenTree(c.tree);
   }
