@@ -52,6 +52,7 @@ import { buildTeamBundleSummary, filterStackUndeclared, orderStackedChanges, val
 import { type StaffingPlan, computeStaffingDelta, normalizeTags, parseStaffingPlan } from "./staffing";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
+import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
 
 const TOKEN_TTL = 6 * 3600;
@@ -320,6 +321,7 @@ const LIVE_TRACE = "superseded_by IS NULL AND removed_at IS NULL";
 export class ProjectCoordinator extends DurableObject<Env> {
   private sql: SqlStorage;
   private repos?: RepoStore;
+  private reads?: ReadCache;
   /** Long-polls waiting for events; each is woken only by events it would receive. */
   private waiters = new Set<{ wants: (e: LoomEvent) => boolean; wake: () => void }>();
   /** Newest event seq this instance emitted; keys the shared overview copy. */
@@ -515,6 +517,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS account_usage (account TEXT NOT NULL, month TEXT NOT NULL, meter TEXT NOT NULL, used REAL NOT NULL DEFAULT 0, warned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, month, meter));
       ${ORG_TABLES}
       ${PERSONAL_TABLES}
+      ${READ_CACHE_TABLE}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
         task_id INTEGER, change_id INTEGER, path TEXT, line INTEGER, title TEXT,
@@ -688,6 +691,21 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
   private get store(): RepoStore {
     return (this.repos ??= makeStore(this.env, this.jurisdiction));
+  }
+  private get readCache(): ReadCache {
+    return (this.reads ??= new ReadCache(this.sql));
+  }
+  /**
+   * A repo's head commit without git in this object: one Artifacts call. The key for cached reads.
+   * Null when it can't be read, and then the read just isn't cached.
+   */
+  private async headOf(repo: string): Promise<string | null> {
+    try {
+      return (await this.store.log(repo, "main", 1))[0]?.hash ?? null;
+    } catch (e) {
+      console.error("reading head", repo, e instanceof Error ? e.message : e);
+      return null;
+    }
   }
   /** Change context and patches, in the project's own jurisdiction. */
   private get context(): R2Bucket {
@@ -2598,6 +2616,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const landedChange = q.get("change") ? this.change(Number(q.get("change"))) : null;
     const merged = landedChange?.status === "merged" && landedChange.merged_commit ? landedChange : null;
     if (merged) repo = this.mainRepo;
+    // Keyed by the commits the answer depends on, so a repeat view skips git entirely (see readcache.ts).
+    // A landed change's commits never move; a workspace's list also stops at main, so main's head is in its key.
+    const key = merged
+      ? readKey(`landed:${merged.merged_commit}`, merged.base as string, limit)
+      : repo === this.mainRepo
+        ? readKey(await this.headOf(repo), limit)
+        : readKey(await this.headOf(repo), this.meta("main_head") ?? "", limit);
+    return this.readCache.through(repo, "commits", key, () => this.readCommits(repo, limit, merged));
+  }
+
+  private async readCommits(repo: string, limit: number, merged: Record<string, SqlStorageValue> | null) {
     // A change's own commits are a few; 20 deep keeps a cold checkout small (at HISTORY it ran the object out of memory).
     const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), Math.min(limit, 20) + 1);
     let head = await w.head();
@@ -2699,9 +2728,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (content === null) throw new HttpError(404, change ? `${path} not found in ${where}; the change may delete it (get_change lists its files)` : `${path} not found in ${where}`);
       return { ...read, path, content };
     }
-    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
-    const flat = await w.flatten(at ?? (await w.head()));
-    return { ...read, files: [...flat.keys()].sort() };
+    const key = at ? readKey(`landed:${at}`) : readKey(await this.headOf(repo));
+    const files = await this.readCache.through(repo, "files", key, async () => {
+      const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
+      const flat = await w.flatten(at ?? (await w.head()));
+      return [...flat.keys()].sort();
+    });
+    return { ...read, files };
   }
 
   // ── push events: a git push to a workspace refreshes its change ──────────
@@ -2726,6 +2759,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!ws || ws.status === "deleted") return { ignored: "not a workspace of this project" };
     if (p.ref && p.ref !== "refs/heads/main") return { ignored: `only pushes to main count (got ${p.ref})` };
     if (p.after && this.meta(`pushed:${p.repo}`) === p.after) return { ignored: "Mergery's own push" };
+    this.readCache.drop(p.repo);
     this.emit("workspace.pushed", { actor: ws.agent_id, task: ws.task_id, data: { workspace: p.repo, head: p.after, before: p.before, commits: p.commits } });
     const ch = this.sql.exec("SELECT id, agent_id, head FROM changes WHERE task_id = ? AND workspace = ? AND status NOT IN ('merged','merging','abandoned','closed')", ws.task_id, p.repo).toArray()[0];
     if (!ch) return await this.submitOnPush(ws, p);
@@ -4236,7 +4270,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (advanceMain && version >= this.mainVersion) {
       this.setMeta("main_version", String(version));
       this.setMeta("main_head", commit);
+      this.readCache.mainMoved(this.mainRepo);
     }
+    this.readCache.drop(ch.workspace);
   }
 
   /** What follows a landing: the event, memory, stale-workspace advice, unblocked tasks. */
@@ -6159,6 +6195,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         continue;
       }
       this.sql.exec("UPDATE workspaces SET status = 'deleted' WHERE name = ?", name);
+      this.readCache.drop(name);
       this.tokens.delete(`${name}:read`);
       this.tokens.delete(`${name}:write`);
     }
