@@ -608,7 +608,8 @@ function renderHealth() {
   const warnings = [
     state.project.archived ? `<span class="warning bad" title="Archived projects are kept and readable, but nothing changes until an owner unarchives it in Settings">archived: read-only</span>` : "",
     state.project.frozen ? `<span class="warning bad" title="Nothing lands on main until someone unfreezes it">main is frozen</span>` : "",
-    h.conflictRate > 0.2 ? `<span class="warning bad" title="Share of merge attempts in the last hour that hit a conflict. Look at Where the work is, under Work">${Math.round(h.conflictRate * 100)}% of merges conflicted this hour</span>` : "",
+    // Members only, like No checks below: a visitor can't act on it.
+    h.conflictRate > 0.2 && me ? `<span class="warning bad" title="Share of merge attempts in the last hour that hit a conflict. Look at Where the work is, under Work">${Math.round(h.conflictRate * 100)}% of merges conflicted this hour</span>` : "",
     // Only members can act on it; to a visitor it reads as a flaw rather than a setting.
     state.project.checks || !me ? "" : `<span class="warning" title="Set a check command and the merge queue runs it on main with each change before main moves, so a change that breaks the build goes back to its author instead of landing">No checks: main isn't tested before it moves${state.project.mainTests === 0 ? ", and has no tests" : ""}${state.project.suggestedCheck && isOwner() ? ` <button class="ghost mini" data-use-check title="${esc(state.project.suggestedCheck)}">Use <span class="mono">${esc(state.project.suggestedCheck)}</span></button>` : isOwner() ? " · set one in Settings" : ""}</span>`,
   ].filter(Boolean).join("");
