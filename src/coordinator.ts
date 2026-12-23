@@ -8866,8 +8866,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (mirror?.auto && mirrored && !mirrored.ok && mirrored.url === mirror.url && mirrored.commit && mirrored.commit === this.meta("main_head")) {
       items.push({ kind: "stuck", reason: `main isn't reaching ${mirrorName(mirror.url)}`, detail: mirrored.error ?? "the last push failed", since: mirrored.at, action: "settings", settings: "general" });
     }
-    // The queue normally finishes these itself (reconcileMerging); listed so an owner can see and nudge it.
-    for (const r of this.sql.exec("SELECT id, updated_at FROM changes WHERE status = 'merging' AND updated_at < ?", now - MERGE_STALL_MS).toArray()) {
+    // The queue finishes these itself: a pass may run up to MERGE_LOCK_MS (checks included), and reconcileMerging
+    // settles a cut-off one MERGE_STALL_MS after that. Listed (and emailed) only once both have had their chance;
+    // at MERGE_STALL_MS a change still in its checks, or one about to be reconciled, went out as "stuck" (Dec 23:
+    // #87's email went out a second after the queue had already recorded it as merged).
+    for (const r of this.sql.exec("SELECT id, updated_at FROM changes WHERE status = 'merging' AND updated_at < ?", now - MERGE_LOCK_MS - MERGE_STALL_MS).toArray()) {
       items.push({ kind: "stuck", reason: "merge cut off partway", detail: `#${r.id}`, change: r.id, since: r.updated_at, action: "merge" });
     }
     const rank: Record<string, number> = { dispute: 0, question: 1, approval: 2, brief: 2, review: 2, task: 2, stuck: 3 };

@@ -2702,7 +2702,7 @@ test("a merge cut off after main moved finishes from main; a change whose worksp
   const landed = await until(chA.id, (c) => c.status === "merged");
   assert.equal(landed.status, "merged");
   const b = await ada.createTask("After A", "", [a.t.id]);
-  await sql("UPDATE changes SET status = 'merging', merged_commit = NULL, merged_version = NULL, updated_at = ? WHERE id = ?", Date.now() - 10 * 60_000, chA.id);
+  await sql("UPDATE changes SET status = 'merging', merged_commit = NULL, merged_version = NULL, updated_at = ? WHERE id = ?", Date.now() - 25 * 60_000, chA.id);
   await sql("UPDATE tasks SET status = 'in_review' WHERE id = ?", a.t.id);
   await assert.rejects(bex.claim(b.id), /waits on task \d+ \(in_review, change #\d+ merging\)/);
   const stuck = (await admin.req("GET", "/overview")).attention.find((i: any) => i.kind === "stuck" && i.change === chA.id);
