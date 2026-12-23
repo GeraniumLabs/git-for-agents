@@ -102,3 +102,11 @@ test("ensure deepens until an old commit is here", async () => {
   assert.ok(depthOf(w) > 50, "went past the first step to reach the root commit");
   assert.deepEqual(await w.parents(oldest), []);
 });
+
+test("reading the files of a commit older than a shallow checkout deepens to it", async () => {
+  const w = await Workspace.open(remote("main"), "main", null, MERGE_HISTORY);
+  const old = git(join(root, "main.git"), "rev-parse", "main~40");
+  const files = await w.flatten(old);
+  assert.equal(await w.readText(files.get("main.txt")!.oid), "main 20\n");
+  assert.equal(depthOf(w), 50, "one step was enough");
+});
