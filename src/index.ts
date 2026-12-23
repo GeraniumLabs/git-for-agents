@@ -16,6 +16,7 @@ import { HELP_LIMITS, HELP_WORKERS_AI_MODEL, askHelp, parseHelpInput, projectDig
 import { MERGERY_SKILL } from "./askskill";
 import { adminReport, pool, type ProjectUsage, type RegistryDump } from "./admin";
 import { READ_ONLY, SAMPLE_PROJECT, handleSample, sampleListing } from "./sample";
+import { VERSION_PREFIX, assetVersion, serveVersioned } from "./assets";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
 
@@ -361,6 +362,10 @@ export default {
     if (url.protocol === "http:" && /(^|\.)mergery\.(dev|link)$/.test(url.hostname)) {
       url.protocol = "https:";
       return Response.redirect(url.toString(), 301);
+    }
+    // The app's scripts and styles under this deploy's version, cached for a year (src/assets.ts).
+    if (path.startsWith(VERSION_PREFIX) && (req.method === "GET" || req.method === "HEAD")) {
+      return (await serveVersioned(env.ASSETS, req, url, assetVersion(env.CF_VERSION_METADATA))) ?? env.ASSETS.fetch(req);
     }
 
     const oauth = await handleOAuth(env, req);
@@ -854,6 +859,11 @@ export default {
     }
     // Unknown API paths answer in JSON; everything else falls to the static files (and their 404 page).
     if (path.startsWith("/api/")) return Response.json({ error: "not found" }, { status: 404 });
+    // The app page names its script and stylesheet under this deploy's version.
+    if (path === "/" && (req.method === "GET" || req.method === "HEAD")) {
+      const page = await serveVersioned(env.ASSETS, req, url, assetVersion(env.CF_VERSION_METADATA));
+      if (page) return page;
+    }
     return env.ASSETS.fetch(req);
   },
 

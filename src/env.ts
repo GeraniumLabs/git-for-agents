@@ -94,4 +94,6 @@ export interface Env {
   CF_EVENTS_TOKEN?: string;
   ARTIFACTS_EVENTS_QUEUE_ID?: string;
   ASSETS: Fetcher;
+  /** This deploy's version: the app's scripts are served under /v/<id>/ and cached for a year (src/assets.ts). */
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
 }

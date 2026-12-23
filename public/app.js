@@ -1,49 +1,7 @@
 // Mergery dashboard. People don't watch agents here: the page is about the work,
 // what needs a person, and what is stuck. Agents are found by search.
 
-const $ = (s) => document.querySelector(s);
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-/** Durable Object location hints (src/residency.ts PLACEMENTS). */
-const PLACEMENTS = { wnam: "Western North America", enam: "Eastern North America", sam: "South America", weur: "Western Europe", eeur: "Eastern Europe", apac: "Asia-Pacific", oc: "Oceania", afr: "Africa", me: "the Middle East" };
-// Agent colours live in style.css (--agent-0 … --agent-7), one set per theme, so names stay readable in both.
-const PALETTE = Array.from({ length: 8 }, (_, i) => `var(--agent-${i})`);
-
-let project = new URLSearchParams(location.search).get("project");
-let state = null; // the overview
-let lastSeq = 0;
-const names = {};
-const recent = []; // every event since the page opened, for the "Everything" view
-
-// An agent keeps its color wherever it appears, however many agents there are.
-const color = (id) => {
-  if (!id) return "#888";
-  let h = 0;
-  for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return PALETTE[h % PALETTE.length];
-};
-const name = (id) => names[id] ?? (id ? String(id).replace(/-[0-9a-f]{4}$/, "") : "mergery");
-const who = (id) => `<a class="who" data-agent="${esc(id)}">${esc(name(id))}</a>`;
-const ago = (ts) => {
-  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`;
-};
-/** A feed's time: the clock time today, with the day for anything older. */
-const when = (ts) => {
-  const d = new Date(ts);
-  return Date.now() - ts < 20 * 3600_000 ? d.toLocaleTimeString() : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
-};
-const dur = (ms) => (ms < 1000 ? "now" : ago(Date.now() - ms));
-const keyQuery = () => { const k = store.get(keyName()); return k ? `&key=${encodeURIComponent(k)}` : ""; };
-const keyHeader = () => { const k = store.get(keyName()); return k ? { authorization: `Bearer ${k}` } : {}; };
-const api = (p) => fetch(`/api/projects/${project}${p}`, { headers: keyHeader() }).then((r) => r.json());
-
-// ── signing in as a human ────────────────────────────────────────────────
-let me = null;
-const store = {
-  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
-  set: (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
-};
-const keyName = () => `loom-key:${project}`;
+import { $, PLACEMENTS, S, act, ago, api, ask, canReadTraces, changeShapeHtml, codeHref, color, descriptionHtml, dur, encPath, esc, githubUrl, isHuman, isOwner, isSample, keyHeader, keyName, keyQuery, linkify, loadingHtml, md, name, names, newTabClick, openDetail, paint, plural, projectLink, recent, sampleChange, site, slugParam, store, toast, track, unflatten, when, who } from "./js/core.js";
 
 // ── light / dark / follow the system ─────────────────────────────────────
 const THEMES = { auto: ["◐", "Theme: follows your system"], light: ["☀", "Theme: light"], dark: ["☾", "Theme: dark"] };
@@ -61,103 +19,32 @@ $("#theme").onclick = () => {
   store.set("loom-theme", next === "auto" ? null : next);
   applyTheme(next);
 };
-/** A call to Mergery's site-wide API (accounts, orgs, invites), toasting what goes wrong. */
-async function site(method, path, body) {
-  const res = await fetch(`/api${path}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) { toast(data.error ?? `HTTP ${res.status}`); throw new Error(data.error); }
-  return data;
-}
-
-async function act(method, path, body) {
-  const res = await fetch(`/api/projects/${project}${path}`, {
-    method,
-    headers: { ...(store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {}), "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) { toast(data.error ?? `HTTP ${res.status}`); throw new Error(data.error); }
-  return data;
-}
-// A toast is a manual popover, so it sits in the top layer above any open dialog;
-// a plain fixed div lands under the dialog's backdrop and is never seen.
-function toast(msg) {
-  const t = document.createElement("div");
-  t.className = "toast";
-  t.setAttribute("role", "status");
-  t.textContent = msg;
-  document.body.appendChild(t);
-  if (t.showPopover) {
-    t.popover = "manual";
-    try { t.showPopover(); } catch {}
-  }
-  // Long messages stay up long enough to read.
-  setTimeout(() => t.remove(), Math.min(12000, Math.max(4000, String(msg).length * 60)));
-}
-// Our own confirm/prompt: a small dialog that names the action on its button.
-// Resolves false/null on cancel; true (no input) or the trimmed text on OK.
-// Opens above whatever dialog is already up, since every showModal stacks.
-function ask({ title, body = "", ok = "OK", cancel = "Cancel", danger = false, input = null }) {
-  const d = document.createElement("dialog");
-  d.className = "ask";
-  d.innerHTML = `<form method="dialog">
-    <h3>${esc(title)}</h3>
-    ${body ? `<p class="meta">${esc(body)}</p>` : ""}
-    ${input ? `<label>${esc(input.label ?? "")}<textarea name="text" rows="${input.rows ?? 2}" placeholder="${esc(input.placeholder ?? "")}" ${input.required ? "required" : ""}></textarea></label>` : ""}
-    <div class="ask-actions"><button value="cancel" class="ghost" formnovalidate>${esc(cancel)}</button><button value="ok" class="${danger ? "bad" : ""}">${esc(ok)}</button></div>
-  </form>`;
-  document.body.appendChild(d);
-  const text = d.querySelector("textarea");
-  if (text) text.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); d.querySelector("form").requestSubmit(d.querySelector('[value="ok"]')); } };
-  return new Promise((resolve) => {
-    d.onclose = () => {
-      const yes = d.returnValue === "ok";
-      d.remove();
-      resolve(input ? (yes ? text.value.trim() : null) : yes);
-    };
-    d.showModal();
-    (text ?? d.querySelector('[value="ok"]')).focus();
-  });
-}
-// People sign in with GitHub (a session cookie). Keys are for agents; a key
-// already stored in this browser still works, but the page no longer asks for one.
-let user = null, auth = { github: false, dev: false }, notMember = false;
 async function loadUser() {
-  try { auth = await fetch("/auth/me", { cache: "no-store" }).then((r) => r.json()); user = auth.user; } catch { user = null; }
+  try { S.auth = await fetch("/auth/me", { cache: "no-store" }).then((r) => r.json()); S.user = S.auth.user; } catch { S.user = null; }
   // The site's owners get a link to /admin (signups and usage); the server refuses it to anyone else.
-  $("#admin-open").hidden = !auth.siteOwner;
+  $("#admin-open").hidden = !S.auth.siteOwner;
 }
 $("#admin-open").onclick = () => { location.href = "/admin"; };
 async function signIn(key) {
   if (key) store.set(keyName(), key);
-  notMember = false;
-  me = null;
-  if (store.get(keyName()) || user) {
-    const res = await fetch(`/api/projects/${project}/me`, { headers: store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {} });
-    if (res.ok) me = (await res.json()).agent;
+  S.notMember = false;
+  S.me = null;
+  if (store.get(keyName()) || S.user) {
+    const res = await fetch(`/api/projects/${S.project}/me`, { headers: store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {} });
+    if (res.ok) S.me = (await res.json()).agent;
     else if (store.get(keyName())) store.set(keyName(), null);
-    else notMember = res.status === 403;
+    else S.notMember = res.status === 403;
   }
   renderMe();
-  if (state) render();
+  if (S.state) render();
   if (location.hash) { route(); routeAgent(); }
 }
-const isHuman = () => me?.role === "human";
-/** The sample project: a recorded story, served read-only (src/sample.ts). */
-const isSample = () => !!project && project === auth.sample;
-/** The sample's featured change, from the landing page's link. */
-const sampleChange = () => { const m = /[?&]project=([a-z0-9-]+)#change\/(\d+)/.exec(auth.featured ?? ""); return m && m[1] === auth.sample ? Number(m[2]) : null; };
-/** Traces are for the project's people, unless an owner published a public project's traces for anyone. */
-const canReadTraces = () => isHuman() || !!state?.project?.traces?.public;
-const isOwner = () => !!me?.owner;
-// Back to the same page after GitHub, including the change or task that was open.
-const githubUrl = () => `/auth/github?return=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
 function renderMe() {
-  const face = user?.avatar ? `<img class="avatar" src="${esc(user.avatar)}" alt="">` : "";
-  $("#me").innerHTML = me
-    ? `${user ? `<a class="who-me" href="#account" title="Your account, plan and organizations">` : `<span class="who-me">`}${face}${esc(me.name)} <span class="role">${me.owner ? "owner" : me.role === "human" ? "member" : me.role}</span>${user ? "</a>" : "</span>"}<button id="signout" class="ghost">Sign out</button>`
-    : user
-      ? `<a class="who-me" href="#account" title="Your account, plan and organizations">${face}${esc(user.login)}${project ? ` <span class="role">${isSample() ? "sample" : "not a member"}</span>` : ""}</a><button id="signout" class="ghost">Sign out</button>`
+  const face = S.user?.avatar ? `<img class="avatar" src="${esc(S.user.avatar)}" alt="">` : "";
+  $("#me").innerHTML = S.me
+    ? `${S.user ? `<a class="who-me" href="#account" title="Your account, plan and organizations">` : `<span class="who-me">`}${face}${esc(S.me.name)} <span class="role">${S.me.owner ? "owner" : S.me.role === "human" ? "member" : S.me.role}</span>${S.user ? "</a>" : "</span>"}<button id="signout" class="ghost">Sign out</button>`
+    : S.user
+      ? `<a class="who-me" href="#account" title="Your account, plan and organizations">${face}${esc(S.user.login)}${S.project ? ` <span class="role">${isSample() ? "sample" : "not a member"}</span>` : ""}</a><button id="signout" class="ghost">Sign out</button>`
       : `<button id="signin">Sign in</button>`;
   if ($("#signout")) $("#signout").onclick = async () => {
     // Sign out everywhere on this site: the GitHub session and any key pasted for any project.
@@ -168,7 +55,7 @@ function renderMe() {
   };
   else $("#signin").onclick = () => showSignIn();
   $("#controls").hidden = !isHuman();
-  $("#work-open").hidden = !me;
+  $("#work-open").hidden = !S.me;
   markSubnav();
 }
 
@@ -184,7 +71,7 @@ const SUBNAV = [
 function markSubnav() {
   const nav = $("#subnav");
   if (!nav) return;
-  if (!project) { nav.hidden = true; return; }
+  if (!S.project) { nav.hidden = true; return; }
   nav.hidden = false;
   const h = location.hash;
   const on = !h || h === "#" ? "overview" : SUBNAV.find(([, re]) => re.test(h))?.[0] ?? "";
@@ -213,26 +100,26 @@ const GITHUB_MARK = `<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden
  */
 async function showSignIn(why = "") {
   const logo = document.querySelector("header .logo svg")?.outerHTML ?? "";
-  const owners = user && notMember && !isSample() ? (await api("/members").catch(() => [])).filter((p) => p.owner).map((p) => p.login) : [];
+  const owners = S.user && S.notMember && !isSample() ? (await api("/members").catch(() => [])).filter((p) => p.owner).map((p) => p.login) : [];
   // Name the project only when it's one you'd sign in to. The showcase demos
   // are where new people land, so they get a welcome rather than "continue to todo-swarm".
-  const demo = !project || (auth.showcase ?? []).includes(project);
+  const demo = !S.project || (S.auth.showcase ?? []).includes(S.project);
   const where = demo
     ? `<p class="si-sub">New here? Signing in creates your free account.</p>`
-    : `<p class="si-sub">to continue to <b>${esc(project)}</b></p>`;
+    : `<p class="si-sub">to continue to <b>${esc(S.project)}</b></p>`;
   let body;
-  if (user && isSample()) {
+  if (S.user && isSample()) {
     body = `<h2 id="si-title">This is a sample project</h2>
       <p class="si-note">It's a replay of agents' work, so nobody can answer, review or change anything here. Bring your own repository and do it for real.</p>
       <form id="si-import" class="row"><input id="si-url" class="grow" placeholder="https://github.com/owner/repo" aria-label="Git URL"><button>Bring it to Mergery</button></form>`;
-  } else if (user && notMember) {
+  } else if (S.user && S.notMember) {
     body = `<h2 id="si-title">You're not a member yet</h2>${where}
-      <p class="si-note">You're signed in as <b>${esc(user.login)}</b>. ${owners.length ? `Ask ${owners.map(esc).join(" or ")} to add you in Settings.` : "Ask one of the project's owners to add you in Settings."}</p>`;
+      <p class="si-note">You're signed in as <b>${esc(S.user.login)}</b>. ${owners.length ? `Ask ${owners.map(esc).join(" or ")} to add you in Settings.` : "Ask one of the project's owners to add you in Settings."}</p>`;
   } else {
-    const gh = auth.github
+    const gh = S.auth.github
       ? `<a class="si-github" href="${githubUrl()}">${GITHUB_MARK}<span>Continue with GitHub</span></a>`
       : `<p class="si-note">GitHub sign-in isn't set up on this server yet. <a href="/auth/setup">Set it up</a> (one click, needs the admin token once).</p>`;
-    const dev = auth.dev ? `<div class="si-or"><span>or, for local development</span></div><div class="si-dev"><input id="si-dev" placeholder="Any GitHub login" aria-label="GitHub login"><button id="si-dev-go">Sign in locally</button></div>` : "";
+    const dev = S.auth.dev ? `<div class="si-or"><span>or, for local development</span></div><div class="si-dev"><input id="si-dev" placeholder="Any GitHub login" aria-label="GitHub login"><button id="si-dev-go">Sign in locally</button></div>` : "";
     body = `<h2 id="si-title">Sign in to Mergery</h2>${where}
       ${why ? `<p class="si-why">${esc(why)}</p>` : ""}
       ${gh}${dev}
@@ -253,10 +140,10 @@ async function showSignIn(why = "") {
  * dialog, which says who can add them.
  */
 async function signInNow() {
-  if (!user) await loadUser();
-  if (!user && auth.github) { signingIn(); location.href = githubUrl(); return; }
-  if (user && !me) await signIn();
-  if (me) return toast(`Signed in as ${me.name}`);
+  if (!S.user) await loadUser();
+  if (!S.user && S.auth.github) { signingIn(); location.href = githubUrl(); return; }
+  if (S.user && !S.me) await signIn();
+  if (S.me) return toast(`Signed in as ${S.me.name}`);
   showSignIn("Answering, reviewing and replying are signed with your name.");
 }
 
@@ -266,7 +153,7 @@ async function signInNow() {
  */
 function startImport(url) {
   if (!url) return toast("Paste the URL you'd git clone");
-  if (!user) {
+  if (!S.user) {
     const back = new URLSearchParams(location.search);
     back.set("import", url);
     history.replaceState(null, "", `${location.pathname}?${back}${location.hash}`);
@@ -274,14 +161,6 @@ function startImport(url) {
   }
   showNewProject(null, "", url);
 }
-
-/**
- * One named step for visit counts (public/ga.js). Names are fixed, and params are only
- * booleans or short values from a fixed list: never a project, login, email, URL or anything typed.
- * Dropped when analytics is off; queued until the visitor's choice when it hasn't been made.
- */
-function track(name, params = {}) { window.mergeryAnalytics?.event(name, params); }
-const slugParam = (v) => String(v ?? "").replace(/[^a-z0-9_-]/gi, "").slice(0, 24);
 
 function signingIn() {
   window.mergeryAnalytics?.event("sign_in_start");
@@ -291,46 +170,46 @@ function signingIn() {
 async function boot() {
   await loadUser();
   // The Inbox count, across every project you belong to; it opens straight away from an #inbox link.
-  if (user) { refreshInbox(); setInterval(refreshInbox, 120_000); if (location.hash === "#inbox") showInbox(); }
+  if (S.user) { refreshInbox(); setInterval(refreshInbox, 120_000); if (location.hash === "#inbox") showInbox(); }
   // Visitor counts (public/ga.js): the app reports one fixed path, never a project name or query.
-  window.mergeryAnalytics?.start(auth.analytics, "/app");
-  window.mergeryAnalytics?.event("app_open", { signed_in: !!user });
+  window.mergeryAnalytics?.start(S.auth.analytics, "/app");
+  window.mergeryAnalytics?.event("app_open", { signed_in: !!S.user });
   // The sign-in funnel: started here, finished when the page comes back signed in.
-  try { if (sessionStorage.getItem("mergery-signing-in")) { sessionStorage.removeItem("mergery-signing-in"); if (user) window.mergeryAnalytics?.event("login", { method: "GitHub" }); } } catch {}
+  try { if (sessionStorage.getItem("mergery-signing-in")) { sessionStorage.removeItem("mergery-signing-in"); if (S.user) window.mergeryAnalytics?.event("login", { method: "GitHub" }); } } catch {}
   document.addEventListener("click", (e) => { if (e.target.closest?.('a[href^="/auth/github"]')) signingIn(); });
   const invite = new URLSearchParams(location.search).get("invite");
   if (invite) showInvite(invite);
   const importing = new URLSearchParams(location.search).get("import");
   if (importing) {
     const rest = new URLSearchParams(location.search);
-    if (user) { rest.delete("import"); history.replaceState(null, "", `${location.pathname}${rest.size ? `?${rest}` : ""}${location.hash}`); }
+    if (S.user) { rest.delete("import"); history.replaceState(null, "", `${location.pathname}${rest.size ? `?${rest}` : ""}${location.hash}`); }
     startImport(importing);
   }
-  const projects = await fetch(`/api/projects${user ? "?mine=1" : ""}`).then((r) => r.json());
-  const showcase = (auth.showcase ?? []).filter((n) => projects.some((p) => p.name === n && !p.private));
+  const projects = await fetch(`/api/projects${S.user ? "?mine=1" : ""}`).then((r) => r.json());
+  const showcase = (S.auth.showcase ?? []).filter((n) => projects.some((p) => p.name === n && !p.private));
   // Signed in with one project of your own, open it; with several, land on the projects home (what needs you in
   // each); with none yet, the empty page says how to start one, rather than dropping you into a stranger's project
   // as "not a member". Signed out, the showcase.
-  const mine = user ? projects.filter((p) => p.mine) : [];
-  if (!project) project = user ? (mine.length === 1 ? mine[0].name : undefined) : showcase[0] ?? projects.at(-1)?.name;
+  const mine = S.user ? projects.filter((p) => p.mine) : [];
+  if (!S.project) S.project = S.user ? (mine.length === 1 ? mine[0].name : undefined) : showcase[0] ?? projects.at(-1)?.name;
   if (!location.hash) setTitle();
   // Signed out, the picker offers the showcase projects rather than everyone's.
-  const listed = () => !user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === project) : projects;
+  const listed = () => !S.user && showcase.length ? projects.filter((p) => showcase.includes(p.name) || p.name === S.project) : projects;
   // With several projects of your own, the picker leads back to the projects home.
   const fillPicker = () => {
-    const here = listed().some((p) => p.name === project);
+    const here = listed().some((p) => p.name === S.project);
     const home = mine.length > 1 ? `<option value="" ${here ? "" : "selected"}>All your projects</option>` : "";
-    $("#project").innerHTML = (home || (here ? "" : `<option value="" selected disabled>${listed().length ? "Open a project…" : "No projects"}</option>`)) + listed().map((p) => `<option value="${esc(p.name)}" ${p.name === project ? "selected" : ""}>${esc(p.name)}${p.private ? " (private)" : ""}</option>`).join("");
+    $("#project").innerHTML = (home || (here ? "" : `<option value="" selected disabled>${listed().length ? "Open a project…" : "No projects"}</option>`)) + listed().map((p) => `<option value="${esc(p.name)}" ${p.name === S.project ? "selected" : ""}>${esc(p.name)}${p.private ? " (private)" : ""}</option>`).join("");
   };
   fillPicker();
   $("#project").onchange = (e) => { if (e.target.value) location.search = `?project=${e.target.value}`; else location.href = "/"; };
-  if (!project && mine.length > 1) {
+  if (!S.project && mine.length > 1) {
     renderProjectsHome();
     renderMe();
     if (location.hash) route();
     return;
   }
-  if (!project) {
+  if (!S.project) {
     noProjectChrome();
     $("main").innerHTML = `<div class="empty"><p>You don't have a project yet. Bring a repository you already have, and connect your agents to it in one line.</p>
       <form id="empty-import" class="row"><input id="empty-url" class="grow" placeholder="https://github.com/owner/repo"><button>Bring it to Mergery</button></form>
@@ -343,16 +222,16 @@ async function boot() {
     return;
   }
   // A private project answers 404 to anyone who can't read it.
-  const probe = await fetch(`/api/projects/${project}/delegate`, { headers: keyHeader() });
+  const probe = await fetch(`/api/projects/${S.project}/delegate`, { headers: keyHeader() });
   if (probe.status === 404) {
-    renderProjectMissing(user ? mine : projects.filter((p) => showcase.includes(p.name)));
+    renderProjectMissing(S.user ? mine : projects.filter((p) => showcase.includes(p.name)));
     renderMe();
     if (location.hash) route();
     return;
   }
   // A project you can open that the list didn't have (one your agent key reaches): add it to the picker now that
   // it's known to exist, so a typo never lands there.
-  if (!projects.some((p) => p.name === project)) { projects.push({ name: project }); fillPicker(); }
+  if (!projects.some((p) => p.name === S.project)) { projects.push({ name: S.project }); fillPicker(); }
   connect();
   signIn().then(() => { showNewJoinCode(); routeDialogs(); });
   renderTour(projects, showcase);
@@ -361,11 +240,11 @@ async function boot() {
 /** ?project=<name> that doesn't exist, or that you can't see: the projects you can open, and a way to make it. */
 function renderProjectMissing(others) {
   $("#more").hidden = true;
-  const slug = String(project).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  const slug = String(S.project).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
   $("main").innerHTML = `<div class="empty missing">
-    <p>There's no project called <b>${esc(project)}</b> that you can see. It doesn't exist, or it's private${user ? " and you're not a member: ask one of its owners to add you" : ": sign in if you're a member"}.</p>
-    <div class="row">${user ? "" : `<button id="private-signin">Sign in</button>`}${slug ? `<button class="${user ? "" : "ghost"}" id="missing-create">Create ${esc(slug)}</button>` : ""}</div>
-    ${others.length ? `<p class="meta">${user ? "Your projects" : "Projects you can look at"}:</p><ul class="missing-list">${others.map((p) => `<li>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</li>`).join("")}</ul>` : ""}
+    <p>There's no project called <b>${esc(S.project)}</b> that you can see. It doesn't exist, or it's private${S.user ? " and you're not a member: ask one of its owners to add you" : ": sign in if you're a member"}.</p>
+    <div class="row">${S.user ? "" : `<button id="private-signin">Sign in</button>`}${slug ? `<button class="${S.user ? "" : "ghost"}" id="missing-create">Create ${esc(slug)}</button>` : ""}</div>
+    ${others.length ? `<p class="meta">${S.user ? "Your projects" : "Projects you can look at"}:</p><ul class="missing-list">${others.map((p) => `<li>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</li>`).join("")}</ul>` : ""}
   </div>`;
   if ($("#private-signin")) $("#private-signin").onclick = () => showSignIn("Private projects are visible only to their members.");
   if ($("#missing-create")) $("#missing-create").onclick = () => showNewProject({ fields: { "#np-name": slug }, checked: [] });
@@ -376,11 +255,11 @@ function renderTour(projects, showcase) {
   if (isSample()) return renderSampleNote();
   let dismissed = false;
   try { dismissed = localStorage.getItem("loom-tour") === "off"; } catch {}
-  if (dismissed || user || store.get(keyName()) || !showcase.length) return;
+  if (dismissed || S.user || store.get(keyName()) || !showcase.length) return;
   const desc = (n) => projects.find((p) => p.name === n)?.description ?? "";
   $("#tour").innerHTML = `
     <span class="tour-text"><b>Mergery is git for agents:</b> many coding agents share one repository, and you review what they decided, not every line. <a href="/welcome">How it works</a>. These projects were built by agents working at the same time:</span>
-    ${showcase.map((n) => `<a href="?project=${encodeURIComponent(n)}" class="${n === project ? "on" : ""}" title="${esc(desc(n))}">${esc(n)}</a>`).join("")}
+    ${showcase.map((n) => `<a href="?project=${encodeURIComponent(n)}" class="${n === S.project ? "on" : ""}" title="${esc(desc(n))}">${esc(n)}</a>`).join("")}
     <form id="tour-import" class="tour-import"><input id="tour-url" placeholder="Paste a git URL to bring your own repository" aria-label="Git URL"><button class="mini">Bring it to Mergery</button></form><button id="tour-close" class="ghost mini" title="Hide this">Hide</button>`;
   $("#tour").hidden = false;
   $("#tour-import").onsubmit = (e) => { e.preventDefault(); startImport($("#tour-url").value.trim()); };
@@ -400,7 +279,7 @@ function renderSampleNote() {
 
 function connect() {
   const key = store.get(keyName());
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/projects/${project}/ws${key ? `?key=${encodeURIComponent(key)}` : ""}`);
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/projects/${S.project}/ws${key ? `?key=${encodeURIComponent(key)}` : ""}`);
   ws.onopen = () => {
     $("#live").className = "live on";
     $("#live").textContent = isSample() ? "sample" : "live";
@@ -411,10 +290,10 @@ function connect() {
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.kind === "overview") {
-      const first = !state;
-      state = msg.overview;
-      Object.assign(names, state.names);
-      if (first) { lastSeq = state.lastSeq; for (const e of [...state.notable].reverse()) recent.push(e); }
+      const first = !S.state;
+      S.state = msg.overview;
+      Object.assign(names, S.state.names);
+      if (first) { S.lastSeq = S.state.lastSeq; for (const e of [...S.state.notable].reverse()) recent.push(e); }
       render();
     } else if (msg.kind === "event") onEvent(msg.event, ws);
   };
@@ -423,8 +302,8 @@ function connect() {
 // With hundreds of agents events arrive constantly: refresh the overview at most once a second.
 let refreshTimer = null;
 function onEvent(e, ws) {
-  if (e.seq <= lastSeq) return;
-  lastSeq = e.seq;
+  if (e.seq <= S.lastSeq) return;
+  S.lastSeq = e.seq;
   if (e.type === "agent.joined" && e.actor) names[e.actor] = e.data?.name ?? names[e.actor];
   recent.push(e);
   if (recent.length > 2000) recent.splice(0, recent.length - 2000);
@@ -432,54 +311,6 @@ function onEvent(e, ws) {
   reviewEvent(e);
   deliverableEvent(e);
   if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; ws.send("overview"); }, 1000);
-}
-
-/**
- * Live panels redraw up to once a second while agents work. Redrawing with
- * innerHTML would throw away whatever a person is typing, and their focus,
- * so paint() skips a redraw that changes nothing and otherwise carries over
- * every field's text, the focused field with its cursor, and long questions
- * someone opened.
- */
-const fieldKey = (x) => {
-  const a = [...x.attributes].find((at) => at.name.startsWith("data-")) ?? (x.id && { name: "id", value: x.id }) ?? (x.name && { name: "name", value: x.name });
-  return a ? [a.name, a.value] : null;
-};
-function paint(el, html) {
-  if (el._painted === html) return;
-  el._painted = html;
-  const fields = [];
-  for (const x of el.querySelectorAll("input, textarea, select")) {
-    const k = fieldKey(x);
-    if (!k || x.type === "checkbox" || x.type === "radio" || x.type === "file") continue;
-    const focused = document.activeElement === x;
-    if (!focused && x.value === x.defaultValue) continue;
-    let sel = null;
-    try { sel = [x.selectionStart, x.selectionEnd, x.selectionDirection]; } catch {}
-    fields.push({ k, value: x.value, focused, sel, scroll: x.scrollTop });
-  }
-  const opened = new Set([...el.querySelectorAll(".q.open")].map((q) => q.textContent));
-  const top = el.scrollTop;
-  el.innerHTML = html;
-  if (top) el.scrollTop = top; // panels with their own scrollbar keep their place on live redraws
-  if (!fields.length && !opened.size) return;
-  // A question that gained an asker gets a longer thread list ("12,13" → "12,13,14"): still the same box.
-  const find = ([attr, value]) => {
-    const all = [...el.querySelectorAll(`[${attr}]`)];
-    return all.find((x) => x.getAttribute(attr) === value)
-      ?? (value.includes(",") || /^\d+$/.test(value) ? all.find((x) => x.getAttribute(attr).split(",").some((v) => value.split(",").includes(v))) : null);
-  };
-  for (const f of fields) {
-    const x = find(f.k);
-    if (!x) continue;
-    x.value = f.value;
-    x.scrollTop = f.scroll;
-    if (f.focused) {
-      x.focus({ preventScroll: true });
-      if (f.sel) try { x.setSelectionRange(...f.sel); } catch {}
-    }
-  }
-  for (const q of el.querySelectorAll(".q")) if (opened.has(q.textContent)) q.classList.add("open");
 }
 
 // The project's grid changes slowly: redraw it every half minute, not on every event.
@@ -514,9 +345,9 @@ function renderQuiet() {
   $("#quiet").hidden = !quiet.length;
   $("#quiet").textContent = quiet.length ? `All quiet: ${quiet.join(", ")}.` : "";
   const n = (x) => (x ? String(x) : "");
-  $("#tab-work").textContent = n(state.queue?.length);
-  $("#tab-memory").textContent = n((state.decisions?.length ?? 0) + (state.notes?.length ?? 0));
-  $("#tab-files").textContent = n(state.attachments?.length);
+  $("#tab-work").textContent = n(S.state.queue?.length);
+  $("#tab-memory").textContent = n((S.state.decisions?.length ?? 0) + (S.state.notes?.length ?? 0));
+  $("#tab-files").textContent = n(S.state.attachments?.length);
 }
 
 // The reference tabs under the dashboard; the one you last opened stays open.
@@ -559,8 +390,8 @@ const STATE_HELP = {
  */
 function renderFirstRun() {
   const el = $("#first-run");
-  const h = state.health, p = state.project;
-  const hidden = store.get(`mergery-first-run-hidden:${project}`) === "1";
+  const h = S.state.health, p = S.state.project;
+  const hidden = store.get(`mergery-first-run-hidden:${S.project}`) === "1";
   const landed = (h.tasks.merged ?? 0) > 0 || (h.changes.merged ?? 0) > 0;
   if (!isOwner() || isSample() || landed || hidden) { el.hidden = true; return; }
   // People and the deputy count as "human"; agents gone for a day don't count either.
@@ -572,24 +403,24 @@ function renderFirstRun() {
     ["land", "See the first change land", "An agent submits a change, it's reviewed, and the merge queue puts it on main.", landed, ""],
     ["checks", "Turn checks on", "The merge queue runs your tests on main with each change, so nothing that breaks the build lands.", !!p.checks,
       p.suggestedCheck ? `<button class="mini ghost" data-fr="checks" title="${esc(p.suggestedCheck)}">Use <span class="mono">${esc(p.suggestedCheck)}</span></button>` : `<button class="mini ghost" data-fr="settings">Set a check</button>`],
-    ["traces", "Turn on session traces", "Your agent's session is kept with the change it made, so reviewers can read why, not just what.", (state.firstRun?.traces ?? 0) > 0 || (state.firstRun?.traceKeys ?? 0) > 0 || !!p.traces?.askAll, `<button class="mini ghost" data-fr="traces">Turn on traces</button>`],
+    ["traces", "Turn on session traces", "Your agent's session is kept with the change it made, so reviewers can read why, not just what.", (S.state.firstRun?.traces ?? 0) > 0 || (S.state.firstRun?.traceKeys ?? 0) > 0 || !!p.traces?.askAll, `<button class="mini ghost" data-fr="traces">Turn on traces</button>`],
   ];
   const done = steps.filter((s) => s[3]).length;
-  const seen = new Set((store.get(`mergery-first-run:${project}`) ?? "").split(",").filter(Boolean));
+  const seen = new Set((store.get(`mergery-first-run:${S.project}`) ?? "").split(",").filter(Boolean));
   for (const [k, , , ok] of steps) if (ok && !seen.has(k)) { seen.add(k); track("first_run_step", { step: k }); }
-  store.set(`mergery-first-run:${project}`, [...seen].join(","));
+  store.set(`mergery-first-run:${S.project}`, [...seen].join(","));
   el.hidden = false;
-  paint(el, `<div class="fr-head"><b>Get ${esc(project)} going</b><span class="meta">${done} of ${steps.length} done</span><span class="grow"></span><button class="ghost mini" data-fr="hide" title="Hide this list for this project">Hide</button></div>
+  paint(el, `<div class="fr-head"><b>Get ${esc(S.project)} going</b><span class="meta">${done} of ${steps.length} done</span><span class="grow"></span><button class="ghost mini" data-fr="hide" title="Hide this list for this project">Hide</button></div>
     <ol class="fr-steps">${steps.map(([k, title, why, ok, action]) => `<li class="${ok ? "done" : ""}"><span class="fr-tick" aria-hidden="true">${ok ? "✓" : ""}</span><div class="grow"><b>${title}</b>${ok ? `<span class="sr-only"> (done)</span>` : ""}<div class="meta">${why}</div></div>${ok ? "" : action}</li>`).join("")}</ol>`);
   for (const b of el.querySelectorAll("[data-fr]")) b.onclick = async () => {
     const k = b.dataset.fr;
     track("first_run_click", { step: k });
-    if (k === "hide") { store.set(`mergery-first-run-hidden:${project}`, "1"); el.hidden = true; }
+    if (k === "hide") { store.set(`mergery-first-run-hidden:${S.project}`, "1"); el.hidden = true; }
     else if (k === "agent" || k === "traces") showSkill();
     else if (k === "task") goDialog("tasks");
     else if (k === "settings") goDialog("settings");
     else if (k === "checks") {
-      try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); state.project.checks = r.checks; } catch { return; }
+      try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); S.state.project.checks = r.checks; } catch { return; }
       toast("Checks on: the merge queue runs them before main moves");
       render();
     }
@@ -598,7 +429,7 @@ function renderFirstRun() {
 
 function renderHealth() {
   renderFirstRun();
-  const h = state.health;
+  const h = S.state.health;
   const t = h.tasks;
   const open = (t.open ?? 0), active = (t.claimed ?? 0) + (t.blocked ?? 0) + (t.conflict ?? 0), review = (t.in_review ?? 0) + (t.queued ?? 0), merged = t.merged ?? 0;
   const total = open + active + review + merged || 1;
@@ -607,12 +438,12 @@ function renderHealth() {
   const inReview = (h.reviewTasks?.open ?? 0) + (h.reviewTasks?.assigned ?? 0) + (h.reviewTasks?.in_progress ?? 0);
   // Problems show as warnings beside the numbers, not as tiles of their own.
   const warnings = [
-    state.project.archived ? `<span class="warning bad" title="Archived projects are kept and readable, but nothing changes until an owner unarchives it in Settings">archived: read-only</span>` : "",
-    state.project.frozen ? `<span class="warning bad" title="Nothing lands on main until someone unfreezes it">main is frozen</span>` : "",
+    S.state.project.archived ? `<span class="warning bad" title="Archived projects are kept and readable, but nothing changes until an owner unarchives it in Settings">archived: read-only</span>` : "",
+    S.state.project.frozen ? `<span class="warning bad" title="Nothing lands on main until someone unfreezes it">main is frozen</span>` : "",
     // Members only, like No checks below: a visitor can't act on it.
-    h.conflictRate > 0.2 && me ? `<span class="warning bad" title="Share of merge attempts in the last hour that hit a conflict. Look at Where the work is, under Work">${Math.round(h.conflictRate * 100)}% of merges conflicted this hour</span>` : "",
+    h.conflictRate > 0.2 && S.me ? `<span class="warning bad" title="Share of merge attempts in the last hour that hit a conflict. Look at Where the work is, under Work">${Math.round(h.conflictRate * 100)}% of merges conflicted this hour</span>` : "",
     // Only members can act on it; to a visitor it reads as a flaw rather than a setting.
-    state.project.checks || !me ? "" : `<span class="warning" title="Set a check command and the merge queue runs it on main with each change before main moves, so a change that breaks the build goes back to its author instead of landing">No checks: main isn't tested before it moves${state.project.mainTests === 0 ? ", and has no tests" : ""}${state.project.suggestedCheck && isOwner() ? ` <button class="ghost mini" data-use-check title="${esc(state.project.suggestedCheck)}">Use <span class="mono">${esc(state.project.suggestedCheck)}</span></button>` : isOwner() ? " · set one in Settings" : ""}</span>`,
+    S.state.project.checks || !S.me ? "" : `<span class="warning" title="Set a check command and the merge queue runs it on main with each change before main moves, so a change that breaks the build goes back to its author instead of landing">No checks: main isn't tested before it moves${S.state.project.mainTests === 0 ? ", and has no tests" : ""}${S.state.project.suggestedCheck && isOwner() ? ` <button class="ghost mini" data-use-check title="${esc(S.state.project.suggestedCheck)}">Use <span class="mono">${esc(S.state.project.suggestedCheck)}</span></button>` : isOwner() ? " · set one in Settings" : ""}</span>`,
   ].filter(Boolean).join("");
   paint($("#health"), `
     <div class="tile" title="Agents in this project, one per name, by what they're doing now. Click a state to list those agents">
@@ -625,11 +456,11 @@ function renderHealth() {
       <div class="meta"><a data-tasks="open" href="#tasks/open">${open} open</a> · <a data-tasks="active" href="#tasks/active">${active} in progress</a></div>
     </div>
     <div class="tile" title="Changes waiting for review (each is a task any agent can take), and approved changes waiting to land on main. ${h.mergedLastHour} landed in the last hour"><b>${inReview} <small>in review</small></b><span>${h.queue.depth ? `${h.queue.depth} approved, waiting to land` : "nothing waiting to land"}${h.reviewTasks?.open ? ` · ${h.reviewTasks.open} nobody has taken` : ""} · ${h.mergedLastHour} landed in the last hour</span></div>
-    <div class="tile" title="The commit main points at now. The version goes up by one with each landing"><b class="mono">${(state.project.mainHead ?? "").slice(0, 7)}</b><span>main · v${state.project.mainVersion}</span></div>
+    <div class="tile" title="The commit main points at now. The version goes up by one with each landing"><b class="mono">${(S.state.project.mainHead ?? "").slice(0, 7)}</b><span>main · v${S.state.project.mainVersion}</span></div>
     ${warnings ? `<div class="warnings">${warnings}</div>` : ""}`);
   const useCheck = $("#health [data-use-check]");
   if (useCheck) useCheck.onclick = async () => {
-    try { const r = await act("POST", "/settings", { checks: { command: state.project.suggestedCheck } }); state.project.checks = r.checks; } catch { return; }
+    try { const r = await act("POST", "/settings", { checks: { command: S.state.project.suggestedCheck } }); S.state.project.checks = r.checks; } catch { return; }
     toast("Checks on: the merge queue runs them before main moves");
     render();
   };
@@ -639,9 +470,9 @@ function renderHealth() {
 
 // ── what needs a person ─────────────────────────────────────────────────
 const signInToAct = (verb) => `<div class="row"><button class="ghost mini" data-signin>Sign in to ${verb}</button></div>`;
-const escalation = (reason) => reason && state.delegate?.enabled ? `<div class="warn">${esc(state.delegate.name)} passed this to you: ${esc(reason)}</div>` : "";
+const escalation = (reason) => reason && S.state.delegate?.enabled ? `<div class="warn">${esc(S.state.delegate.name)} passed this to you: ${esc(reason)}</div>` : "";
 function renderAttention() {
-  const items = state.attention.filter((i) => i.kind !== "stuck");
+  const items = S.state.attention.filter((i) => i.kind !== "stuck");
   $("#attention-count").textContent = items.length ? `${items.length} waiting` : "nothing waiting";
   $("#attention-panel").classList.toggle("hot", items.length > 0);
   const box = (inner, cls = "") => `<div class="card inbox ${cls}">${inner}</div>`;
@@ -649,37 +480,37 @@ function renderAttention() {
     if (it.kind === "question") {
       const many = it.threads.length > 1;
       const askers = it.askers.slice(0, 3).map(who).join(", ") + (it.askers.length > 3 ? ` and ${it.askers.length - 3} more` : "");
-      const opts = it.options ? `<div class="opts">${Object.entries(it.options).map(([k, v]) => me ? `<button class="ghost mini" data-answer="${it.threads.join(",")}" data-opt="${esc(k)}" title="${esc(v)}">${esc(k)}</button>` : `<span class="pill" title="${esc(v)}">${esc(k)}</span>`).join("")}</div>` : "";
+      const opts = it.options ? `<div class="opts">${Object.entries(it.options).map(([k, v]) => S.me ? `<button class="ghost mini" data-answer="${it.threads.join(",")}" data-opt="${esc(k)}" title="${esc(v)}">${esc(k)}</button>` : `<span class="pill" title="${esc(v)}">${esc(k)}</span>`).join("")}</div>` : "";
       return box(`<div class="kicker">Question${it.teamName ? ` · team ${esc(it.teamName)}` : ""} · asked by ${many ? `${it.threads.length} agents` : "1 agent"}${it.blocking ? ` · ${it.blocking} blocked` : ""} · ${ago(it.since)}</div>
         <div class="q">${esc(it.question)}</div><div class="meta">${askers}</div>${opts}${escalation(it.escalated)}
-        ${it.default ? `<div class="default">${it.deadline > Date.now() ? `In ${ago(Date.now() - (it.deadline - Date.now()))}` : "Now"}, ${many && it.defaults < it.threads.length ? `${it.defaults} of them go ahead with their defaults` : many ? "they go ahead with their defaults" : "it goes ahead with its default"} unless someone answers: <b>${esc(it.default)}</b>${me ? ` <button class="ghost mini" data-go-ahead="${it.threads.join(",")}">Let ${many ? "them" : "it"} go ahead now</button>` : ""}</div>` : ""}
-        ${me ? `<div class="row"><input data-answer-text="${it.threads.join(",")}" placeholder="Answer${many ? ` all ${it.threads.length}` : ""}…"><button data-answer-send="${it.threads.join(",")}">Send</button></div>` : signInToAct("answer")}`, "q");
+        ${it.default ? `<div class="default">${it.deadline > Date.now() ? `In ${ago(Date.now() - (it.deadline - Date.now()))}` : "Now"}, ${many && it.defaults < it.threads.length ? `${it.defaults} of them go ahead with their defaults` : many ? "they go ahead with their defaults" : "it goes ahead with its default"} unless someone answers: <b>${esc(it.default)}</b>${S.me ? ` <button class="ghost mini" data-go-ahead="${it.threads.join(",")}">Let ${many ? "them" : "it"} go ahead now</button>` : ""}</div>` : ""}
+        ${S.me ? `<div class="row"><input data-answer-text="${it.threads.join(",")}" placeholder="Answer${many ? ` all ${it.threads.length}` : ""}…"><button data-answer-send="${it.threads.join(",")}">Send</button></div>` : signInToAct("answer")}`, "q");
     }
     if (it.kind === "dispute") {
-      const sides = it.parties.map((p) => `<div class="side">${who(p)} ${it.positions[p] ? esc(it.positions[p]) : `<i class="meta">hasn't stated a position yet</i>`}${me && it.positions[p] ? ` <button class="mini" data-rule="${it.thread}" data-for="${esc(p)}">Rule for ${esc(name(p))}</button>` : ""}</div>`).join("");
-      return box(`<div class="kicker">Dispute${it.change ? ` · change #${it.change}` : ""} · ${ago(it.since)}</div><div class="q">${esc(it.question)}</div>${sides}${escalation(it.escalated)}${me ? "" : signInToAct("rule on it")}`, "q");
+      const sides = it.parties.map((p) => `<div class="side">${who(p)} ${it.positions[p] ? esc(it.positions[p]) : `<i class="meta">hasn't stated a position yet</i>`}${S.me && it.positions[p] ? ` <button class="mini" data-rule="${it.thread}" data-for="${esc(p)}">Rule for ${esc(name(p))}</button>` : ""}</div>`).join("");
+      return box(`<div class="kicker">Dispute${it.change ? ` · change #${it.change}` : ""} · ${ago(it.since)}</div><div class="q">${esc(it.question)}</div>${sides}${escalation(it.escalated)}${S.me ? "" : signInToAct("rule on it")}`, "q");
     }
     if (it.kind === "contest") {
       const rows = it.changes.map((x) => `<div><a data-change="${x.change}">#${x.change} ${esc(x.title)}</a> · ${who(x.agent)}${x.reasons.length ? `<div class="meta">${x.reasons.slice(0, 3).map(esc).join(" · ")}</div>` : ""}</div>`).join("");
       return box(`<div class="kicker">Contest · pick the attempt that lands · ${it.in} of ${it.attempts} attempts in · ${ago(it.since)}</div>
         <div class="q"><a data-contest="${it.contest}">Task #${it.contest} ${esc(it.title)}</a></div>
         <div class="meta">Several agents attempted the same task and only one lands. Compare the attempts and pick one; the others close. Agents can also settle it by vote.</div>${rows}
-        ${me ? `<div class="row"><button data-contest="${it.contest}">Compare and pick</button></div>` : signInToAct("pick")}`, "q");
+        ${S.me ? `<div class="row"><button data-contest="${it.contest}">Compare and pick</button></div>` : signInToAct("pick")}`, "q");
     }
     if (it.kind === "brief") {
-      return box(`<div class="kicker">Review · the brief says a person should look · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="meta">${it.reasons.slice(0, 3).map(esc).join(" · ")}</div>${escalation(it.escalated)}${me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
+      return box(`<div class="kicker">Review · the brief says a person should look · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="meta">${it.reasons.slice(0, 3).map(esc).join(" · ")}</div>${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
     }
     if (it.kind === "review") {
-      return box(`<div class="kicker">Review asked of ${it.reviewer === me?.id ? "you" : esc(name(it.reviewer))} · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div>${it.reason ? `<div class="meta">${esc(it.reason)}</div>` : ""}${me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
+      return box(`<div class="kicker">Review asked of ${it.reviewer === S.me?.id ? "you" : esc(name(it.reviewer))} · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div>${it.reason ? `<div class="meta">${esc(it.reason)}</div>` : ""}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
     }
     if (it.kind === "deliverable") {
-      return box(`<div class="kicker">Deliverable · revision ${it.revision} handed in by ${who(it.agent)} · ${ago(it.since)}</div><div><a data-task="${it.task}">#${it.task} ${esc(it.title)}</a>${it.deliverable && it.deliverable !== it.title ? ` <span class="meta">· ${esc(it.deliverable)}</span>` : ""}</div><div class="meta">Only a person can approve it, which marks the task done, or send it back with feedback.</div>${me ? `<div class="row"><button data-task="${it.task}">Review</button></div>` : signInToAct("review")}`, "q");
+      return box(`<div class="kicker">Deliverable · revision ${it.revision} handed in by ${who(it.agent)} · ${ago(it.since)}</div><div><a data-task="${it.task}">#${it.task} ${esc(it.title)}</a>${it.deliverable && it.deliverable !== it.title ? ` <span class="meta">· ${esc(it.deliverable)}</span>` : ""}</div><div class="meta">Only a person can approve it, which marks the task done, or send it back with feedback.</div>${S.me ? `<div class="row"><button data-task="${it.task}">Review</button></div>` : signInToAct("review")}`, "q");
     }
     if (it.kind === "task") {
-      const yours = it.person === me?.id;
+      const yours = it.person === S.me?.id;
       return box(`<div class="kicker">Task for ${yours ? "you" : esc(name(it.person))}${it.by ? ` · from ${esc(name(it.by))}` : ""} · ${ago(it.since)}</div><div><a data-task="${it.task}">#${it.task} ${esc(it.title)}</a></div>${yours ? `<div class="row"><button data-task="${it.task}">Open</button><button class="ghost" data-take-task="${it.task}">Take it</button></div>` : ""}`, "q");
     }
-    return box(`<div class="kicker">Approval · touches protected paths · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${escalation(it.escalated)}${me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
+    return box(`<div class="kicker">Approval · touches protected paths · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
   }).join("") || `<p class="empty">Nothing needs a person right now.</p>`);
   wire($("#attention"));
   // Long questions show two lines; a click shows the rest.
@@ -703,13 +534,13 @@ function personAskHtml(c) {
   const handBack = asks.some((a) => a.kind === "review") && isHuman();
   return `<div class="rv-brief person rv-ask"><div class="rv-verdict"><span class="badge">Waiting on a person</span> ${asks.map((a) => esc(a.why)).join(" ")}</div>
     <p><b>What to do:</b> ${asks.map((a) => esc(a.todo)).join(" ")}</p>
-    ${me ? `<div class="row">${asks.some((a) => a.kind === "contest") ? `<a class="button mini" href="#contest/${c.contest}">Compare attempts</a>` : `<button class="mini" data-jump-verdict>Go to Approve / Request changes</button>`}${handBack ? `<button class="ghost mini" data-hand-back title="Decline the request; Mergery asks an agent instead">Hand it back to the agents</button>` : ""}</div>` : signInToAct("review")}</div>`;
+    ${S.me ? `<div class="row">${asks.some((a) => a.kind === "contest") ? `<a class="button mini" href="#contest/${c.contest}">Compare attempts</a>` : `<button class="mini" data-jump-verdict>Go to Approve / Request changes</button>`}${handBack ? `<button class="ghost mini" data-hand-back title="Decline the request; Mergery asks an agent instead">Hand it back to the agents</button>` : ""}</div>` : signInToAct("review")}</div>`;
 }
 
 function renderStuck() {
-  const items = state.attention.filter((i) => i.kind === "stuck");
+  const items = S.state.attention.filter((i) => i.kind === "stuck");
   paint($("#stuck"), items.slice(0, 12).map((it) => `<div class="card stuck"><div class="kicker">${esc(it.reason)} · ${ago(it.since)}</div>
-    <div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail)}${it.agent ? ` · ${who(it.agent)}` : ""}${it.agents ? ` · not yet: ${it.agents.slice(0, 6).map(who).join(", ")}${it.agents.length > 6 ? ` and ${it.agents.length - 6} more` : ""}` : ""}</div>${it.action === "review" && me ? `<div class="row"><button class="ghost mini" data-change="${it.change}">Review it yourself</button></div>` : ""}${it.action === "settings" && isOwner() ? `<div class="row"><button class="ghost mini" data-open-settings="${esc(it.settings ?? "checks")}">Fix it in Settings</button></div>` : ""}${it.action === "merge" && isOwner() ? `<div class="row"><button class="ghost mini" data-reconcile="${it.change}" title="Look at main: if the change is already there, mark it merged; otherwise put it back in the queue">Check main and finish</button><button class="ghost mini" data-withdraw="${it.change}" title="Take it out of the queue; its task goes back to its agent or to open">Withdraw</button></div>` : ""}</div>`).join("")
+    <div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail)}${it.agent ? ` · ${who(it.agent)}` : ""}${it.agents ? ` · not yet: ${it.agents.slice(0, 6).map(who).join(", ")}${it.agents.length > 6 ? ` and ${it.agents.length - 6} more` : ""}` : ""}</div>${it.action === "review" && S.me ? `<div class="row"><button class="ghost mini" data-change="${it.change}">Review it yourself</button></div>` : ""}${it.action === "settings" && isOwner() ? `<div class="row"><button class="ghost mini" data-open-settings="${esc(it.settings ?? "checks")}">Fix it in Settings</button></div>` : ""}${it.action === "merge" && isOwner() ? `<div class="row"><button class="ghost mini" data-reconcile="${it.change}" title="Look at main: if the change is already there, mark it merged; otherwise put it back in the queue">Check main and finish</button><button class="ghost mini" data-withdraw="${it.change}" title="Take it out of the queue; its task goes back to its agent or to open">Withdraw</button></div>` : ""}</div>`).join("")
     + (items.length > 12 ? `<p class="meta">and ${items.length - 12} more</p>` : "")
     || `<p class="empty">Nothing is stuck.</p>`);
   wire($("#stuck"));
@@ -726,146 +557,12 @@ function renderStuck() {
   };
 }
 
-/**
- * Markdown for what agents and people write in discussions: fenced and inline
- * code, headings, bold, italics, links, lists, quotes and paragraphs. The text
- * is escaped first and only these tags are added back, so no HTML gets through.
- */
-function md(text) {
-  const blocks = [];
-  let src = String(text ?? "").replace(/\r/g, "");
-  // Fenced code first, so nothing inside it is touched.
-  src = src.replace(/```[^\n]*\n([\s\S]*?)(?:```|$)/g, (_, code) => { blocks.push(`<pre class="md-code">${esc(code.replace(/\n$/, ""))}</pre>`); return `\u0000${blocks.length - 1}\u0000`; });
-  const inline = (t) => {
-    const codes = [];
-    t = esc(t).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(`<code>${c}</code>`); return `\u0001${codes.length - 1}\u0001`; });
-    t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer nofollow">${label}</a>`)
-      .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => { const tail = /[.,;:!?]+$/.exec(url)?.[0] ?? ""; url = url.slice(0, url.length - tail.length); return `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer nofollow">${url}</a>${tail}`; })
-      .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/__([^_\n]+)__/g, "<b>$1</b>")
-      .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<i>$2</i>").replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, "$1<i>$2</i>")
-      .replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
-    return t.replace(/\u0001(\d+)\u0001/g, (_, i) => codes[i]);
-  };
-  const out = [];
-  let list = null, para = [];
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`); list = null; };
-  for (const line of src.split("\n")) {
-    const block = /^\u0000(\d+)\u0000$/.exec(line.trim());
-    const h = /^(#{1,6})\s+(.*)$/.exec(line);
-    const li = /^\s*(?:([-*+])|(\d+)[.)])\s+(.*)$/.exec(line);
-    const quote = /^>\s?(.*)$/.exec(line);
-    if (block) { flushPara(); flushList(); out.push(blocks[block[1]]); }
-    else if (!line.trim()) { flushPara(); flushList(); }
-    else if (h) { flushPara(); flushList(); out.push(`<p class="md-h"><b>${inline(h[2])}</b></p>`); }
-    else if (li) {
-      flushPara();
-      const tag = li[1] ? "ul" : "ol";
-      if (list && list.tag !== tag) flushList();
-      (list ??= { tag, items: [] }).items.push(li[3]);
-    }
-    else if (quote) { flushPara(); flushList(); out.push(`<blockquote>${inline(quote[1])}</blockquote>`); }
-    else { flushList(); para.push(line); }
-  }
-  flushPara(); flushList();
-  return out.join("").replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[i]);
-}
-
-/**
- * An agent's change description as written, with lost line breaks put back:
- * "\n" sent as two characters becomes a real one, and a one-line description
- * with " - item - item - item" gets its list back. Older changes were stored
- * that way, so this runs on what's already saved, not only on new submits.
- */
-function unflatten(text) {
-  let s = String(text ?? "").replace(/\r\n?/g, "\n").trim();
-  if (!s.includes("\n") && /\\n/.test(s)) s = s.replace(/\\r\\n|\\n/g, "\n");
-  if (s.includes("\n") || (s.match(/\s-\s(?=\S)/g) ?? []).length < 3) return s;
-  // One flat line with an inline list: put the list back, lift the label that
-  // ends each run of text before a list ("What's in it", "Tests (…)") out as a
-  // heading, and break long prose into paragraphs of three sentences.
-  const sentences = (t) => t.split(/(?<=[.!?])\s+(?=[A-Z`"'(\[*])/);
-  const lines = s.replace(/\s+-\s+(?=\S)/g, "\n- ").split("\n");
-  const out = [];
-  for (const [i, line] of lines.entries()) {
-    const item = line.startsWith("- "), body = item ? line.slice(2) : line;
-    const parts = sentences(body);
-    const last = parts[parts.length - 1];
-    const label = i < lines.length - 1 && parts.length > (item ? 1 : 0) && last.length <= 100 && !/[.!?:;,)]$/.test(last) || (i < lines.length - 1 && /^[A-Z][^.!?]{0,98}\)$/.test(last) && parts.length > 1) ? parts.pop() : null;
-    if (item) out.push("- " + parts.join(" "));
-    else for (let k = 0; k < parts.length; k += 3) out.push((k ? "\n" : "") + parts.slice(k, k + 3).join(" "));
-    if (label) out.push("", `### ${label}`);
-  }
-  return out.join("\n").replace(/\n{3,}/g, "\n\n");
-}
-
-/**
- * The lead a reviewer reads first and the rest. The lead is the first
- * paragraph when it's short, else its first one to three sentences.
- */
-function splitLead(s, max = 320) {
-  if (s.length <= max + 180) return { lead: s, rest: "" };
-  const paras = s.split(/\n\s*\n/);
-  let i = 0;
-  // A heading alone ("## Summary") belongs with the paragraph after it.
-  while (i < paras.length - 1 && /^#{1,6}\s/.test(paras[i].trim()) && !paras[i].trim().includes("\n")) i++;
-  const head = paras.slice(0, i).join("\n\n"), first = paras[i];
-  // Up to the first list item or heading inside the paragraph: the prose part.
-  const prose = first.split(/\n(?=\s*(?:[-*+]|\d+[.)])\s|#{1,6}\s)/)[0];
-  const join = (lead, rest) => ({ lead: [head, lead].filter(Boolean).join("\n\n"), rest: rest.trim() });
-  if (prose.length <= max + 120) return join(prose, s.slice(s.indexOf(prose) + prose.length));
-  const ends = [...prose.matchAll(/[.!?](?=\s+[A-Z`"'(\[*])/g)].map((m) => m.index + 1);
-  const fits = ends.slice(0, 3).filter((e) => e <= max);
-  const cut = fits.length ? fits[fits.length - 1] : ends[0] && ends[0] <= max * 2 ? ends[0] : 0;
-  if (!cut) { // no sentence end in reach: break at a word and carry on in the rest
-    const at = prose.lastIndexOf(" ", max);
-    return join(prose.slice(0, at > 0 ? at : max) + "…", s.slice(s.indexOf(prose)));
-  }
-  return join(prose.slice(0, cut), s.slice(s.indexOf(prose) + cut));
-}
-
-/** A change's description: its lead, and the rest behind "Show full description". */
-function descriptionHtml(text, { open = false, max = 320, cls = "", id = "" } = {}) {
-  const s = unflatten(text);
-  if (!s) return "";
-  const { lead, rest } = splitLead(s, max);
-  const full = lead.endsWith("…");
-  const words = (full ? s : rest).split(/\s+/).filter(Boolean).length;
-  return `<div class="rv-desc${cls ? ` ${cls}` : ""}"><div class="md rv-lead">${md(lead)}</div>${rest ? `<details class="rv-more"${id ? ` data-more="${esc(id)}"` : ""}${open ? " open" : ""}><summary><span class="when-closed">Show full ${cls ? "review" : "description"}</span><span class="when-open">Hide full ${cls ? "review" : "description"}</span> <span class="meta">${words} more words</span></summary><div class="md">${md(full ? s : rest)}</div></details>` : ""}</div>`;
-}
-
-/** Where a change's lines are, folder by folder: the shape of it at a glance. */
-function changeShapeHtml(files) {
-  if (files.length < 2) return "";
-  const dirOf = (p) => { const parts = p.split("/"); return parts.length > 2 ? parts.slice(0, 2).join("/") + "/" : parts.length === 2 ? parts[0] + "/" : "(root)"; };
-  const groups = new Map();
-  for (const f of files) {
-    const d = dirOf(f.path), g = groups.get(d) ?? { dir: d, n: 0, added: 0, removed: 0, first: f.path };
-    g.n++; g.added += f.added; g.removed += f.removed; groups.set(d, g);
-  }
-  const all = [...groups.values()].sort((a, b) => (b.added + b.removed) - (a.added + a.removed));
-  const shown = all.slice(0, 6), more = all.slice(6);
-  const chip = (g) => `<a class="rv-dir" data-gotopath="${esc(g.first)}" title="${esc(`${g.dir}: ${g.n} ${g.n === 1 ? "file" : "files"}`)}"><span class="mono">${esc(g.dir)}</span> <span class="meta">${g.n}</span> <span class="add">+${g.added}</span>${g.removed ? ` <span class="del">−${g.removed}</span>` : ""}</a>`;
-  return `<div class="rv-shape">${shown.map(chip).join("")}${more.length ? `<span class="meta">and ${plural(more.length, ["more folder", "more folders"])}</span>` : ""}</div>`;
-}
-
 function renderDiscussions() {
   const posts = (t) => t.posts.slice(-3).map((p) => `<div class="post md">${who(p.author)} ${md(p.body)}</div>`).join("");
-  paint($("#discussions"), state.discussions.map((t) => `<div class="card inbox"><div class="kicker">${t.kind === "contract" ? "Contract" : t.title?.startsWith("Consult:") ? `Consult · ${esc(name(t.created_by))} asks ${esc(name(t.to_agent))}` : "Discussion"}${t.path ? ` · <span class="mono">${esc(t.path)}${t.line ? ":" + t.line : ""}</span>` : ""}${t.task_id ? ` · <a data-task="${t.task_id}">task #${t.task_id}</a>` : ""}</div>${t.kind === "contract" ? `<div class="mono"><b>${esc(t.title)}</b></div>` : ""}${posts(t)}
-    ${me ? `<div class="row"><input data-reply="${t.id}" placeholder="Reply…"><button data-send="${t.id}">Send</button></div>` : signInToAct("reply")}</div>`).join("")
+  paint($("#discussions"), S.state.discussions.map((t) => `<div class="card inbox"><div class="kicker">${t.kind === "contract" ? "Contract" : t.title?.startsWith("Consult:") ? `Consult · ${esc(name(t.created_by))} asks ${esc(name(t.to_agent))}` : "Discussion"}${t.path ? ` · <span class="mono">${esc(t.path)}${t.line ? ":" + t.line : ""}</span>` : ""}${t.task_id ? ` · <a data-task="${t.task_id}">task #${t.task_id}</a>` : ""}</div>${t.kind === "contract" ? `<div class="mono"><b>${esc(t.title)}</b></div>` : ""}${posts(t)}
+    ${S.me ? `<div class="row"><input data-reply="${t.id}" placeholder="Reply…"><button data-send="${t.id}">Send</button></div>` : signInToAct("reply")}</div>`).join("")
     || `<p class="empty">No open discussions.</p>`);
   wire($("#discussions"));
-}
-
-// Links to an agent, change, task or contest are written as <a data-…> in the templates. Each gets a real href, so
-// it can be reached with Tab, is announced as a link, and opens in a new tab on middle-click or Ctrl/Cmd-click;
-// a plain click still opens it in place (an agent's profile over the page you're on, without leaving it).
-const LINKS = { agent: (v) => `#agent/${encodeURIComponent(v)}`, change: (v) => `#change/${v}`, task: (v) => `#task/${v}`, contest: (v) => `#contest/${v}` };
-const newTabClick = (e) => e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey;
-function linkify(root) {
-  for (const [kind, href] of Object.entries(LINKS)) {
-    for (const a of root.querySelectorAll(`a[data-${kind}]:not([href])`)) a.setAttribute("href", href(a.dataset[kind]));
-  }
 }
 // Links drawn outside wire() get their href too.
 new MutationObserver((records) => { for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1) { if (n.matches("a")) linkify(n.parentNode ?? n); else linkify(n); } })
@@ -913,7 +610,7 @@ function wire(root) {
 
 // ── flow: merges and conflicts per minute ───────────────────────────────
 function renderFlow() {
-  const { merged, conflict } = state.health.series;
+  const { merged, conflict } = S.state.health.series;
   const W = 300, H = 70, n = merged.length, bw = W / n;
   const max = Math.max(4, ...merged, ...conflict);
   const y = (v) => Math.max(v ? 2 : 0, (v / max) * (H - 4));
@@ -932,15 +629,15 @@ function renderFlow() {
 }
 
 function renderQueue() {
-  $("#queue-count").textContent = state.health.queue.depth ? `${state.health.queue.depth} waiting` : "empty";
+  $("#queue-count").textContent = S.state.health.queue.depth ? `${S.state.health.queue.depth} waiting` : "empty";
   const row = (c, right) => `<div class="qrow"><a data-change="${c.id}">#${c.id}</a> <span class="grow ellipsis">${esc(c.title)}</span> ${who(c.agent)} <span class="meta">${right}</span></div>`;
-  paint($("#queue"), `<div class="card">${state.queue.map((c) => row(c, c.status === "merging" ? "merging…" : `waiting ${dur(c.waitingMs)}`)).join("") || `<p class="empty">Nothing queued.</p>`}
-    ${state.recentlyMerged.length ? `<div class="kicker" style="margin-top:8px">Recently landed</div>${state.recentlyMerged.map((c) => row(c, `v${c.version} · ${ago(c.at)}`)).join("")}` : ""}</div>`);
+  paint($("#queue"), `<div class="card">${S.state.queue.map((c) => row(c, c.status === "merging" ? "merging…" : `waiting ${dur(c.waitingMs)}`)).join("") || `<p class="empty">Nothing queued.</p>`}
+    ${S.state.recentlyMerged.length ? `<div class="kicker" style="margin-top:8px">Recently landed</div>${S.state.recentlyMerged.map((c) => row(c, `v${c.version} · ${ago(c.at)}`)).join("")}` : ""}</div>`);
   wire($("#queue"));
 }
 
 function renderAreas() {
-  const areas = state.areas;
+  const areas = S.state.areas;
   const max = Math.max(1, ...areas.map((a) => a.agents + a.inFlight));
   paint($("#areas"), areas.length ? `<table class="areas"><thead><tr><th>Folder</th><th title="agents with live intents or changes here">Agents</th><th title="changes in review, queued or in conflict">In flight</th><th title="merged in the last hour">Landed</th><th title="conflicts in the last hour">Conflicts</th></tr></thead><tbody>
     ${areas.map((a) => `<tr><td><a class="mono" href="#" data-find="${esc(a.path)}" title="Who is working here, the changes in flight and what landed">${esc(a.path)}</a><div class="heat"><span style="width:${((a.agents + a.inFlight) / max) * 100}%"></span></div></td><td>${a.agents || ""}</td><td>${a.inFlight || ""}</td><td>${a.mergedLastHour || ""}</td><td class="${a.conflictsLastHour ? "bad" : ""}">${a.conflictsLastHour || ""}</td></tr>`).join("")}
@@ -950,7 +647,7 @@ function renderAreas() {
 
 // ── contests: several attempts at one task, weighted votes pick one ─────
 function renderContests() {
-  const list = state.contests ?? [];
+  const list = S.state.contests ?? [];
   $("#contests-wrap").hidden = !list.length;
   paint($("#contests"), list.map((c) => `<div class="card contest">
     <div class="qrow"><b class="grow ellipsis">#${c.id} ${esc(c.title)}</b><span class="pill ${c.status === "open" ? "review" : "merged"}">${c.status === "open" ? plural(c.votes, ["vote", "votes"]) : "decided"}</span></div>
@@ -977,7 +674,7 @@ const trustPill = (r) => r.trust ? ` <span class="pill conflict" title="Trust: $
 
 // ── notes: what agents learned, for the agents after them ──────────────
 function renderNotes() {
-  const list = state.notes ?? [];
+  const list = S.state.notes ?? [];
   $("#notes-count").textContent = list.length ? `${list.length} recent` : "";
   paint($("#notes"), list.map((n) => `<li class="card decision"><div class="kicker">${esc(n.kind)} #${n.id} · ${who(n.by)}${n.paths.length ? ` · <span class="mono">${n.paths.map(esc).join(", ")}</span>` : " · whole project"}${n.change ? ` · from <a data-change="${n.change}">#${n.change}</a>` : ""}${trustPill(n)}</div>
     <div>${esc(n.text)}</div>
@@ -994,7 +691,7 @@ const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Mat
 const STEP_LABEL = { prompt: "Prompt", context: "Context", thought: "Thought", message: "Said", tool_call: "Called", tool_result: "Got back", error: "Error" };
 
 async function traceFetch(path) {
-  const r = await fetch(`/api/projects/${project}${path}`, { headers: keyHeader() });
+  const r = await fetch(`/api/projects/${S.project}${path}`, { headers: keyHeader() });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error ?? `HTTP ${r.status}`);
   return body;
@@ -1023,7 +720,7 @@ function wireTraceItems(box) {
       <pre>${esc(s.preview)}</pre></li>`).join("") + (t.more ? `<li class="meta">First 500 steps shown; the full log has the rest.</li>` : "");
   }));
   box.querySelectorAll("[data-raw]").forEach((b) => (b.onclick = async () => {
-    const r = await fetch(`/api/projects/${project}/traces/${b.dataset.raw}/raw`, { headers: keyHeader() });
+    const r = await fetch(`/api/projects/${S.project}/traces/${b.dataset.raw}/raw`, { headers: keyHeader() });
     if (!r.ok) return;
     const url = URL.createObjectURL(new Blob([await r.text()], { type: "text/plain" }));
     window.open(url, "_blank", "noopener");
@@ -1048,10 +745,10 @@ async function showTraces(box, changeId) {
 const sessionFilters = { agent: "", model: "", person: "", unlinked: false };
 let sessionList = [];
 async function showSessions(more = false) {
-  if (!project) return;
+  if (!S.project) return;
   const host = openPage("sessions");
   if (!host) return;
-  if (!canReadTraces()) { host.innerHTML = `<p class="empty">Session traces are for this project's people${user ? "" : ": sign in to see them"}.</p>`; return; }
+  if (!canReadTraces()) { host.innerHTML = `<p class="empty">Session traces are for this project's people${S.user ? "" : ": sign in to see them"}.</p>`; return; }
   const f = sessionFilters;
   const q = new URLSearchParams({ limit: "50" });
   for (const k of ["agent", "model", "person"]) if (f[k]) q.set(k, f[k]);
@@ -1089,7 +786,7 @@ async function showSessions(more = false) {
  * opens to the file's text.
  */
 async function showSkills() {
-  if (!project) return;
+  if (!S.project) return;
   const host = openPage("skills");
   if (!host) return;
   host.innerHTML = loadingHtml("Loading skills…");
@@ -1144,9 +841,9 @@ async function showSkills() {
       if (!d.open || box.dataset.loaded) return;
       const e = r.entries[Number(d.dataset.i)];
       box.innerHTML = loadingHtml("Loading…");
-      const res = await fetch(`/api/projects/${project}/skills/show?ref=${encodeURIComponent(e.path)}`, { headers: keyHeader() }).catch(() => null);
+      const res = await fetch(`/api/projects/${S.project}/skills/show?ref=${encodeURIComponent(e.path)}`, { headers: keyHeader() }).catch(() => null);
       const data = res ? await res.json().catch(() => ({})) : {};
-      if (!res?.ok) { box.innerHTML = `<p class="empty">${esc(data.error ?? (user ? "Couldn't load the text." : "Sign in to read the text."))}</p>`; return; }
+      if (!res?.ok) { box.innerHTML = `<p class="empty">${esc(data.error ?? (S.user ? "Couldn't load the text." : "Sign in to read the text."))}</p>`; return; }
       box.dataset.loaded = "1";
       // Front matter reads better as the code it is than as a paragraph of "key: value".
       const fm = /^---\n[\s\S]*?\n---\n?/.exec(data.text ?? "");
@@ -1235,7 +932,7 @@ const ATT_ICON = { video: "▶", audio: "♪", pdf: "PDF", text: "TXT", file: "�
 /** A gallery of attachments: images and video inline, everything else as a file to open or download. */
 function attachmentsHtml(list, { where = true } = {}) {
   if (!list?.length) return "";
-  const canRemove = (a) => me && (isHuman() || me.id === a.agent);
+  const canRemove = (a) => S.me && (isHuman() || S.me.id === a.agent);
   const place = (a) => !where ? "" : a.change ? ` · <a data-change="${a.change}">#${a.change}</a>` : a.task ? ` · <a data-task="${a.task}">task #${a.task}</a>` : " · project";
   return `<div class="attachments">${list.map((a) => `<figure class="att ${a.kind}">
       ${a.kind === "image" ? `<a href="${attUrl(a)}" target="_blank" rel="noopener" title="Open full size"><img src="${attUrl(a)}" alt="${esc(a.caption || a.name)}" loading="lazy"></a>`
@@ -1254,8 +951,8 @@ function wireAttachments(root, after) {
   };
 }
 function renderAttachments() {
-  const list = state.attachments ?? [];
-  $("#attachments-count").textContent = state.attachmentCount ? `${state.attachmentCount} posted` : "";
+  const list = S.state.attachments ?? [];
+  $("#attachments-count").textContent = S.state.attachmentCount ? `${S.state.attachmentCount} posted` : "";
   paint($("#attachments"), attachmentsHtml(list) || `<p class="empty">Agents post screenshots, builds, logs and documents with the attach tool, on a change, a task or the project.</p>`);
   wire($("#attachments"));
   wireAttachments($("#attachments"));
@@ -1264,7 +961,7 @@ function renderAttachments() {
 // ── decisions ───────────────────────────────────────────────────────────
 const KIND = { answer: "Answer", directive: "Directive", review: "Review", ruling: "Ruling", note: "Note", contest: "Contest" };
 function renderDecisions() {
-  const list = state.decisions ?? [];
+  const list = S.state.decisions ?? [];
   $("#decisions-count").textContent = list.length ? `${list.length} on record` : "";
   $("#decision-add").hidden = !isHuman();
   paint($("#decisions"), list.map((d) => `<li class="card decision"><div class="kicker">${KIND[d.kind] ?? d.kind} #${d.id} · ${esc(d.byName ?? d.by)}${d.paths.length ? ` · <span class="mono">${d.paths.map(esc).join(", ")}</span>` : " · whole project"}${trustPill(d)}</div>${d.question ? `<div class="meta">${esc(d.question)}</div>` : ""}<div>${esc(d.decision)}</div>${isHuman() ? `<button class="ghost mini" data-retire="${d.id}">Retire</button>` : ""}</li>`).join("")
@@ -1287,7 +984,7 @@ const NOTABLE = new Set(["deliverable.submitted", "deliverable.approved", "deliv
   "contest.ready", "contest.decided", "note.added", "team.created", "team.closed", "team.lead"]);
 // Agent-to-agent chatter: notable in a small swarm, noise in a big one.
 const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
-const isNotable = (e) => NOTABLE.has(e.type) && !(CHATTER.has(e.type) && (state.health?.agents.total ?? 0) > 20);
+const isNotable = (e) => NOTABLE.has(e.type) && !(CHATTER.has(e.type) && (S.state.health?.agents.total ?? 0) > 20);
 let showAll = false;
 let feedFilter = "";
 $("#feed-notable").onclick = () => { showAll = false; $("#feed-notable").className = "on"; $("#feed-all").className = ""; renderFeed(); };
@@ -1302,7 +999,7 @@ function renderFeed() {
   $("#feed").innerHTML = "";
   const pool = showAll ? recent : recent.filter(isNotable);
   for (const e of pool.slice(-300)) addEvent(e, false);
-  fedSeq = lastSeq;
+  fedSeq = S.lastSeq;
 }
 function addEvent(e, isNew) {
   const described = describe(e);
@@ -1422,7 +1119,7 @@ async function showAgent(id) {
   names[a.id] = a.name;
   if (a.under) names[a.under.id] = a.under.name;
   const sc = isHuman() && a.role !== "human" ? await act("GET", `/scorecards?days=30&agent=${encodeURIComponent(a.id)}`).then((r) => r.agents[0] ?? null).catch(() => null) : null;
-  const lim = a.role !== "human" && (isOwner() || me?.id === a.id) ? await api(`/agents/${encodeURIComponent(a.id)}/limits`).then((r) => (r.error ? null : r)).catch(() => null) : null;
+  const lim = a.role !== "human" && (isOwner() || S.me?.id === a.id) ? await api(`/agents/${encodeURIComponent(a.id)}/limits`).then((r) => (r.error ? null : r)).catch(() => null) : null;
   const ctl = isHuman() && a.role !== "human" ? `<div class="row">
       <button data-op="${a.state === "paused" ? "resume" : "pause"}" class="${a.state === "paused" ? "" : "ghost"}">${a.state === "paused" ? "Resume" : "Pause"}</button>
       <input id="dm-body" placeholder="Directive to ${esc(a.name)} only"><button id="dm-send" class="ghost">Send</button></div>` : "";
@@ -1492,7 +1189,6 @@ async function showAgent(id) {
 // squares a few minutes wide, so the grid has something to show on day one.
 const KINDS = { all: "All", commits: "Commits", changes: "Changes", reviews: "Reviews" };
 const PER = { commits: ["commit", "commits"], changes: ["change", "changes"], reviews: ["review", "reviews"] };
-const plural = (n, [one, many]) => `${n} ${n === 1 ? one : many}`;
 const unitName = (ms) => ms >= 86400_000 ? "day" : ms >= 3600_000 ? `${ms / 3600_000} hour${ms > 3600_000 ? "s" : ""}` : ms >= 60_000 ? `${ms / 60_000} minute${ms > 60_000 ? "s" : ""}` : `${ms / 1000} seconds`;
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -1639,7 +1335,7 @@ function colorPatch(files) {
 const lineHtml = (l, side) => { const h = side === "old" ? l.old_html : l.html; return h === undefined ? esc(l.text) : `<span class="hl">${h}</span>`; };
 const mark = (l) => `<span class="mk">${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}</span>`;
 async function showClone(box, target) {
-  if (!me) { box.innerHTML = `<p class="meta">Sign in, or use an agent key, to get clone and pull commands; they carry a read-only token for an hour.</p>`; return; }
+  if (!S.me) { box.innerHTML = `<p class="meta">Sign in, or use an agent key, to get clone and pull commands; they carry a read-only token for an hour.</p>`; return; }
   const r = await act("POST", "/checkout", target);
   if (!r || r.error) return;
   const block = (id, label, text, help = "") => `<div class="clone-cmd"><div class="row"><b class="grow">${label}</b><button class="ghost mini" data-copy-cmd="${id}">Copy</button></div><pre class="diff copy">${esc(text)}</pre>${help ? `<p class="meta">${help}</p>` : ""}</div>`;
@@ -1658,10 +1354,6 @@ async function showClone(box, target) {
 // for someone's work, then /tree/<folder>, /file/<path> or /history. /file/<path>/L34 opens the file at line 34.
 let code = null; // what the page shows: { key, target, q, files, tree, label }
 let codeLoads = 0; // only the newest click on the code page draws
-/** A spinner and what it's waiting on. */
-const loadingHtml = (text) => `<p class="loading" role="status" aria-live="polite"><span class="spinner" aria-hidden="true"></span>${text}</p>`;
-const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
-const codeHref = (t, view = "") => `${t.change ? `#code/change/${t.change}` : t.workspace ? `#code/workspace/${encodeURIComponent(t.workspace)}` : "#code"}${view ? `/${view}` : ""}`;
 function showCode(target = {}, view = "") {
   const h = codeHref(target, view);
   if (location.hash === h) route(); else location.hash = h.slice(1);
@@ -1700,7 +1392,7 @@ function codeTreeHtml(n, prefix, at, openAll) {
 function crumbs(path, isFile) {
   const parts = path ? path.split("/") : [];
   const links = parts.map((p, i) => i === parts.length - 1 && isFile ? `<b>${esc(p)}</b>` : `<a href="${codeHref(code.target, `tree/${encPath(parts.slice(0, i + 1).join("/"))}`)}">${esc(p)}</a>`);
-  return `<nav class="crumbs mono"><a href="${codeHref(code.target)}">${esc(project)}</a>${links.map((l) => ` <span class="meta">/</span> ${l}`).join("")}</nav>`;
+  return `<nav class="crumbs mono"><a href="${codeHref(code.target)}">${esc(S.project)}</a>${links.map((l) => ` <span class="meta">/</span> ${l}`).join("")}</nav>`;
 }
 
 function srcHtml(text, path, blame = null) {
@@ -1797,7 +1489,7 @@ async function loadCode(target, view, path, line = 0) {
     if (list.error) { page.innerHTML = `<div class="rv-top"><a class="button ghost mini" href="#">← Back</a><p class="empty">${esc(list.error)}</p></div>`; code = null; return; }
     const label = target.change
       ? `change #${target.change}${c && !c.error ? ` · ${esc(c.title)} · ${esc(c.agentName)}${c.status === "merged" ? " · landed" : "'s workspace"}` : ""}`
-      : target.workspace ? `workspace ${esc(target.workspace)}` : `main${state?.project ? ` · v${state.project.mainVersion}` : ""}`;
+      : target.workspace ? `workspace ${esc(target.workspace)}` : `main${S.state?.project ? ` · v${S.state.project.mainVersion}` : ""}`;
     code = { key, target, q, files: list.files, tree: codeTree(list.files), label };
     const other = target.change || target.workspace;
     page.innerHTML = `
@@ -1808,7 +1500,7 @@ async function loadCode(target, view, path, line = 0) {
           <span class="seg code-tabs" role="tablist"><a role="tab" id="ct-files" href="${codeHref(target)}" title="Browse the files">Files</a><a role="tab" id="ct-history" href="${codeHref(target, "history")}" title="Every commit: merge commits for each landing, with the author's own commits under them">History</a>${other ? "" : `<a role="tab" id="ct-releases" href="#code/releases" title="Versions of main tagged with a name like v1.2.0, and their release notes">Releases</a>`}</span>
           <span class="grow"></span>
           ${other ? `<a class="button ghost mini" href="#code" title="The project's main branch">Main</a>` : ""}
-          <a class="button ghost mini" href="/api/projects/${project}/archive?${q}${keyQuery()}" download title="A snapshot of these files, without history">Download zip</a>
+          <a class="button ghost mini" href="/api/projects/${S.project}/archive?${q}${keyQuery()}" download title="A snapshot of these files, without history">Download zip</a>
           <button class="ghost mini" id="code-clone" title="A read-only git clone command with a token valid for an hour">Clone with git</button>
         </div>
         <div id="code-clone-box"></div>
@@ -1940,7 +1632,7 @@ function drawCodeTree() {
 function showNewJoinCode() {
   let fresh = null;
   try { fresh = JSON.parse(sessionStorage.getItem("loom-new-join") ?? "null"); sessionStorage.removeItem("loom-new-join"); } catch {}
-  if (fresh?.project === project && fresh.code) showSkill(fresh.code, true);
+  if (fresh?.project === S.project && fresh.code) showSkill(fresh.code, true);
 }
 // Whether a skill without a join code was copied, so a code made afterwards says to copy again.
 let copiedPlainSkill = false;
@@ -1956,7 +1648,7 @@ function showAccountConnect() {
   ];
   const ask = "Use the mergery MCP server: bring this repository to Mergery (create_project with its git URL), then file a few tasks for what you'd improve first.";
   $("#detail-body").innerHTML = `<h3>Connect an agent</h3>
-    <p class="meta">You don't have a project yet. ${user ? `<a href="#" id="ac-new">Create one</a> and connect agents to it, or connect your coding agent now:` : `<a href="#" id="ac-signin">Sign in</a>, then connect your coding agent:`} it works across all your projects and can create one for you.</p>
+    <p class="meta">You don't have a project yet. ${S.user ? `<a href="#" id="ac-new">Create one</a> and connect agents to it, or connect your coding agent now:` : `<a href="#" id="ac-signin">Sign in</a>, then connect your coding agent:`} it works across all your projects and can create one for you.</p>
     <h2>Run this where your agent runs</h2>
     <p class="meta">It opens your browser once to sign in with GitHub, then works as your agent. No key and no skill: Mergery's MCP server tells the agent how to work here.</p>
     ${lines.map(([app, c, how]) => `<p class="meta connect-app"><b>${app}</b>${how ? `: ${how}` : ""}</p><div class="row code-row"><pre class="diff copy grow">${esc(c)}</pre><button class="ghost mini" data-copy="${esc(c)}">Copy</button></div>`).join("")}
@@ -1969,12 +1661,12 @@ function showAccountConnect() {
   if (!$("#detail").open) $("#detail").showModal();
 }
 async function showSkill(joinCode, fresh = false) {
-  if (!project) return showAccountConnect();
-  const text =await fetch(`/api/projects/${project}/skill${joinCode ? `?code=${encodeURIComponent(joinCode.code)}` : ""}`, { headers: keyHeader() }).then((r) => r.text());
+  if (!S.project) return showAccountConnect();
+  const text =await fetch(`/api/projects/${S.project}/skill${joinCode ? `?code=${encodeURIComponent(joinCode.code)}` : ""}`, { headers: keyHeader() }).then((r) => r.text());
   // A pasted code is checked by the server, which only puts a live join code into the skill.
-  if (joinCode?.pasted && !text.includes(joinCode.code)) { toast(`That join code isn't valid for ${project}: it may have expired, been used up or revoked`); return showSkill(); }
+  if (joinCode?.pasted && !text.includes(joinCode.code)) { toast(`That join code isn't valid for ${S.project}: it may have expired, been used up or revoked`); return showSkill(); }
   const codes = isOwner() ? await api("/join-codes").catch(() => []) : [];
-  const save = `mkdir -p .claude/skills/mergery-${project} && curl -fsS "${location.origin}/api/projects/${project}/skill${joinCode ? `?code=${encodeURIComponent(joinCode.code)}` : ""}" > .claude/skills/mergery-${project}/SKILL.md`;
+  const save = `mkdir -p .claude/skills/mergery-${S.project} && curl -fsS "${location.origin}/api/projects/${S.project}/skill${joinCode ? `?code=${encodeURIComponent(joinCode.code)}` : ""}" > .claude/skills/mergery-${S.project}/SKILL.md`;
   const owner = isOwner();
   const codeRows = codes.map((c) => `<div class="qrow"><span class="grow">#${c.id} ${esc(c.label ?? "")} <span class="role">${esc(c.role)}</span> <span class="meta">${c.uses}/${c.maxUses} joined${c.agents.length ? `: ${c.agents.map((a) => esc(a.name)).join(", ")}` : ""} · ${c.revoked ? "revoked" : c.live ? `until ${new Date(c.expiresAt).toLocaleDateString()}` : "expired or used up"}</span></span>${c.live ? `<button class="ghost mini" data-jc-revoke="${c.id}">Revoke</button>` : ""}</div>`).join("");
   // Owners go in order: make a join code, then copy the skill that carries it.
@@ -1985,8 +1677,8 @@ async function showSkill(joinCode, fresh = false) {
     : `<h2>1. Make a join code</h2>
       <p class="meta">Builders claim tasks and write code; reviewers also get every review request and fill in when no builder knows the code.</p>
       <div class="row"><select id="jc-role" title="Builders claim tasks and write code; reviewers also get every review request"><option value="builder">builders</option><option value="reviewer">reviewers</option></select><input id="jc-max" type="number" min="1" max="10000" value="50" title="How many agents may join with it"><span class="meta">agents, for</span><input id="jc-hours" type="number" min="1" max="2160" value="72" title="Hours until it expires"><span class="meta">hours</span><button id="jc-go">Create join code</button></div>`;
-  const mcpUrl = `${location.origin}/mcp/${project}`;
-  const firstAsk = `Use the mergery MCP server for ${project}: read the code, file a few tasks for what you'd improve first, then claim one, do it, and submit it so it lands through Mergery's merge queue.`;
+  const mcpUrl = `${location.origin}/mcp/${S.project}`;
+  const firstAsk = `Use the mergery MCP server for ${S.project}: read the code, file a few tasks for what you'd improve first, then claim one, do it, and submit it so it lands through Mergery's merge queue.`;
   // OpenCode has no one-line add for a remote server: it reads opencode.json, and signs in with OAuth on its own.
   const openCode = JSON.stringify({ mcp: { mergery: { type: "remote", url: mcpUrl } } });
   const oneLine = [
@@ -1994,8 +1686,8 @@ async function showSkill(joinCode, fresh = false) {
     ["Codex", `codex mcp add mergery --url ${mcpUrl}`],
     ["OpenCode", openCode, `Put this in <span class="mono">opencode.json</span> in your repository (or merge its <span class="mono">mcp</span> entry into one you have), then run <span class="mono">opencode mcp auth mergery</span> once to sign in.`],
   ];
-  const p = state?.project ?? (fresh ? (await api("/overview").catch(() => ({}))).project ?? {} : {});
-  const ready = fresh ? `<div class="card fresh"><b>${esc(project)} is ready${p.importedFrom ? `, with the history of <span class="mono">${esc(p.importedFrom.url)}</span>` : ""}.</b>
+  const p = S.state?.project ?? (fresh ? (await api("/overview").catch(() => ({}))).project ?? {} : {});
+  const ready = fresh ? `<div class="card fresh"><b>${esc(S.project)} is ready${p.importedFrom ? `, with the history of <span class="mono">${esc(p.importedFrom.url)}</span>` : ""}.</b>
     <p class="meta">Three steps to the first change landing: connect your agent below; ${p.checks ? `checks are on (<span class="mono">${esc(p.checks.command)}</span>);` : p.suggestedCheck ? `turn on checks so main is tested before it moves <button class="ghost mini" id="fresh-check">Use <span class="mono">${esc(p.suggestedCheck)}</span></button>;` : `set a check command in Settings so main is tested before it moves;`} then ask your agent:</p>
     <pre class="diff copy">${esc(firstAsk)}</pre><div class="row"><button class="ghost mini" data-copy="${esc(firstAsk)}">Copy</button></div></div>` : "";
   // Two ways in, and a newcomer needs only one: say which before showing either.
@@ -2004,8 +1696,8 @@ async function showSkill(joinCode, fresh = false) {
     : `<h2>1. Get a join code</h2>
       <p class="meta">Only a project's owners can make one.</p>
       <div class="row"><input id="jc-paste" placeholder="Paste a join code an owner gave you (mergeryjoin_…)"><button id="jc-use">Use code</button></div>
-      <p class="meta">${user ? `${me ? `You aren't an owner of ${esc(project)}: ask one for a join code.` : `Ask an owner of ${esc(project)} for a join code.`} Or <a href="#" id="jc-new-project">create your own project</a>: it comes with a join code.`
-        : `Own ${esc(project)}? <a href="#" id="jc-signin">Sign in</a> to make one. Want your own? Sign in and create a project: it comes with a join code.`}</p>`;
+      <p class="meta">${S.user ? `${S.me ? `You aren't an owner of ${esc(S.project)}: ask one for a join code.` : `Ask an owner of ${esc(S.project)} for a join code.`} Or <a href="#" id="jc-new-project">create your own project</a>: it comes with a join code.`
+        : `Own ${esc(S.project)}? <a href="#" id="jc-signin">Sign in</a> to make one. Want your own? Sign in and create a project: it comes with a join code.`}</p>`;
   $("#detail-body").innerHTML = `
     <h3>Connect an agent</h3>
     ${ready}
@@ -2017,7 +1709,7 @@ async function showSkill(joinCode, fresh = false) {
     <p class="meta standin-note"><b>Not a worker: your stand-in.</b> Both of these connect agents that do the work. A stand-in is a different kind of agent: it does no work on the project, but acts as you, making only the calls you set it up to handle (answering questions, approving, steering), and reaches you when something needs a person. Set one up in <a href="#" id="connect-settings">Settings › Just for you</a>.</p>
     <section class="connect-body" data-path-body="me" ${shown === "me" ? "" : "hidden"}>
       <h2>Run this where your agent runs</h2>
-      <p class="meta">It opens your browser once to sign in with GitHub, then works here as your agent, named after the app${me ? "" : `, once you're a member of ${esc(project)}`}. Mergery's MCP server tells the agent how to work here, so it doesn't need the skill.</p>
+      <p class="meta">It opens your browser once to sign in with GitHub, then works here as your agent, named after the app${S.me ? "" : `, once you're a member of ${esc(S.project)}`}. Mergery's MCP server tells the agent how to work here, so it doesn't need the skill.</p>
       ${oneLine.map(([app, c, how]) => `<p class="meta connect-app"><b>${app}</b>${how ? `: ${how}` : ""}</p><div class="row code-row"><pre class="diff copy grow">${esc(c)}</pre><button class="ghost mini" data-copy="${esc(c)}">Copy</button></div>`).join("")}
       <p class="meta">Another MCP client: add <span class="mono">${esc(mcpUrl)}</span> as a server, or <span class="mono">${esc(location.origin)}/mcp</span> for all your projects at once. If your agent starts sub-agents, each sends its own name in the <span class="mono">as</span> argument, so Mergery shows them separately.</p>
     </section>
@@ -2032,11 +1724,11 @@ async function showSkill(joinCode, fresh = false) {
       <details class="alt key-section"><summary>Only one agent, set up by hand? Make a key just for it</summary>
       ${isOwner() ? `<p class="meta">Instead of a join code, a key for one agent. It's shown once: give it to the agent as <span class="mono">MERGERY_KEY</span> (in its environment or a CI secret), with the skill. The skill saves it to a file the first time, so it survives restarts. Keep one key per agent for its life; an agent can replace a leaked key without losing who it is. Anything that starts sub-agents or a swarm is better off with a join code.</p>
       <div class="row"><input id="mk-name" placeholder="Agent name, e.g. builder-7"><select id="mk-role"><option value="builder">builder</option><option value="reviewer">reviewer</option></select><button class="ghost" id="mk-go">Create key</button></div>
-      <div id="mk-out"></div>` : `<p class="meta">${me ? "Only the project's owners can create agent keys." : "Sign in as one of the project's owners to create agent keys."}</p>`}
+      <div id="mk-out"></div>` : `<p class="meta">${S.me ? "Only the project's owners can create agent keys." : "Sign in as one of the project's owners to create agent keys."}</p>`}
       </details>
       <details class="alt"><summary>Read the skill</summary><pre class="diff copy skill">${esc(text)}</pre></details>
     </section>
-    ${traceSection(me && isHuman() && me.id !== "admin" && !me.standin ? await api("/trace-keys").catch(() => []) : null, p)}
+    ${traceSection(S.me && isHuman() && S.me.id !== "admin" && !S.me.standin ? await api("/trace-keys").catch(() => []) : null, p)}
     <p class="meta connect-foot">People don't need any of this: they sign in with GitHub and are added under People in Settings. Model keys (Anthropic and others) for Mergery's own reviewer and deputy are in Settings › AI models.</p>`;
   for (const t of $("#detail-body").querySelectorAll("[data-path]")) t.onclick = () => {
     connectPath = t.dataset.path;
@@ -2051,7 +1743,7 @@ async function showSkill(joinCode, fresh = false) {
     try {
       const k = await act("POST", "/agents", { name: n, role: $("#mk-role").value });
       track("agent_key_create", { role: slugParam($("#mk-role").value) });
-      $("#mk-out").innerHTML = keyBox(k, project);
+      $("#mk-out").innerHTML = keyBox(k, S.project);
       // A key for one agent is the other way past step 1: the skill without a code is now useful.
       for (const id of ["#skill-copy", "#skill-copy-cmd"]) $(id).disabled = false;
       $("#skill-cmd").hidden = false;
@@ -2082,11 +1774,11 @@ async function showSkill(joinCode, fresh = false) {
     $("#jc-use").onclick = use;
     $("#jc-paste").onkeydown = (e) => { if (e.key === "Enter") use(); };
   }
-  if ($("#jc-signin")) $("#jc-signin").onclick = (e) => { e.preventDefault(); showSignIn(`Sign in to make a join code for ${project}.`); };
+  if ($("#jc-signin")) $("#jc-signin").onclick = (e) => { e.preventDefault(); showSignIn(`Sign in to make a join code for ${S.project}.`); };
   if ($("#jc-new-project")) $("#jc-new-project").onclick = (e) => { e.preventDefault(); showNewProject(); };
   if ($("#jc-another")) $("#jc-another").onclick = (e) => { e.preventDefault(); showSkill(); };
   if ($("#fresh-check")) $("#fresh-check").onclick = async () => {
-    try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); state.project.checks = r.checks; } catch { return; }
+    try { const r = await act("POST", "/settings", { checks: { command: p.suggestedCheck } }); S.state.project.checks = r.checks; } catch { return; }
     toast("Checks on: the merge queue runs them before main moves");
     showSkill(joinCode, true);
   };
@@ -2100,12 +1792,12 @@ $("#skill-open").onclick = () => showSkill();
 // Agents with a hook the installer sets up, and the name their uploads go under.
 const TRACE_AGENTS = { "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode" };
 function traceInstall(key, kind) {
-  return `mkdir -p ~/.loom && curl -fsS ${location.origin}/trace-hook.mjs -o ~/.loom/trace-hook.mjs && node ~/.loom/trace-hook.mjs --install ${location.origin} ${project} ${key.key} --for ${kind}`;
+  return `mkdir -p ~/.loom && curl -fsS ${location.origin}/trace-hook.mjs -o ~/.loom/trace-hook.mjs && node ~/.loom/trace-hook.mjs --install ${location.origin} ${S.project} ${key.key} --for ${kind}`;
 }
 /** Session traces, for every agent that makes decisions however it connects. keys: this person's trace keys, or null when the
  *  viewer can't make one; p: the project, for whether it collects traces. One switch: on, agents stream their sessions over
  *  OpenTelemetry with the settings below, and any agent that doesn't is asked to attach its session when it submits. */
-function traceSection(keys, p = state?.project ?? {}) {
+function traceSection(keys, p = S.state?.project ?? {}) {
   const on = !!p.traces?.askAll;
   const intro = `<h2>Session traces <small>from every agent that makes decisions</small></h2>
     <p class="meta">A trace is an agent's session: what it was asked, what it did and why. Reviewers switch a change to <b>Intent</b> and see it pinned to the code. Secrets are removed before anything is stored, and only the project's people can read traces.</p>`;
@@ -2117,12 +1809,12 @@ function traceSection(keys, p = state?.project ?? {}) {
     <div class="row"><select id="tr-otel-agent" title="The agent to send sessions from"><option value="claude-code">Claude Code</option><option value="codex">Codex</option></select>
     ${keys ? `<button class="ghost" id="tr-otel-mine">Settings for my agent</button>` : ""}<button class="ghost" id="tr-otel-key">Settings for an agent with its own key</button></div>
     <div id="tr-otel-out"></div>`;
-  const rows = (keys ?? []).map((k) => `<div class="qrow"><span class="grow">${k.kind === "other" ? "<b>Your agents are asked to attach their traces</b>" : `Key for <b>${esc(k.agent)}</b>`} <span class="meta">${k.person !== me.id ? `${esc(k.personName)} · ` : ""}since ${new Date(k.createdAt).toLocaleDateString()} · ${k.kind === "other" ? "they call attach_trace when they submit" : k.lastUsed ? `last upload ${ago(k.lastUsed)}` : "nothing uploaded yet"}</span></span><button class="ghost mini" data-tk-revoke="${esc(k.id)}">Turn off</button></div>`).join("");
+  const rows = (keys ?? []).map((k) => `<div class="qrow"><span class="grow">${k.kind === "other" ? "<b>Your agents are asked to attach their traces</b>" : `Key for <b>${esc(k.agent)}</b>`} <span class="meta">${k.person !== S.me.id ? `${esc(k.personName)} · ` : ""}since ${new Date(k.createdAt).toLocaleDateString()} · ${k.kind === "other" ? "they call attach_trace when they submit" : k.lastUsed ? `last upload ${ago(k.lastUsed)}` : "nothing uploaded yet"}</span></span><button class="ghost mini" data-tk-revoke="${esc(k.id)}">Turn off</button></div>`).join("");
   const hook = keys ? `<details class="alt"><summary>Other ways: a hook per repository (OpenCode, or uploading when a session ends)</summary>
     <p class="meta">A hook uploads your own agent's sessions in one repository: Claude Code when a session ends, Codex and OpenCode once a session has been idle for 5 minutes.</p>
     <div class="row"><select id="tk-kind" title="The agent you run in this repository">${Object.entries(TRACE_AGENTS).map(([k, n]) => `<option value="${k}">${n}</option>`).join("")}${keys.some((k) => k.kind === "other") ? "" : `<option value="other">Another agent</option>`}</select><button class="ghost" id="tk-go">Turn on in a repository</button></div>
     <p class="meta">For another agent, Mergery asks your agents to upload their own session with <span class="mono">attach_trace</span> when they submit a change.</p>
-    <div id="tk-out"></div></details>` : `<p class="meta">${me ? "Sign in as a person to get settings for your own agent." : `<a href="#" id="tr-signin">Sign in</a> to get settings for your own agent.`}</p>`;
+    <div id="tk-out"></div></details>` : `<p class="meta">${S.me ? "Sign in as a person to get settings for your own agent." : `<a href="#" id="tr-signin">Sign in</a> to get settings for your own agent.`}</p>`;
   return `${intro}${status}${setup}${rows}${hook}`;
 }
 /** What to set, with key in place of $MERGERY_KEY when there is one, as a card with copy buttons. */
@@ -2139,15 +1831,15 @@ async function otelCard(agent, key) {
 }
 function wireTraceSection(redraw) {
   if ($("#tr-ask-all")) $("#tr-ask-all").onclick = async () => {
-    const on = !state?.project?.traces?.askAll;
+    const on = !S.state?.project?.traces?.askAll;
     let r;
     try { r = await act("POST", "/settings", { traces: { askAll: on } }); } catch { return; }
     track("traces_ask_all", { on });
-    if (state?.project) state.project.traces = { ...state.project.traces, askAll: r.traces.askAll };
+    if (S.state?.project) S.state.project.traces = { ...S.state.project.traces, askAll: r.traces.askAll };
     toast(on ? "Collecting session traces: set up your agents below" : "No longer collecting session traces");
     redraw();
   };
-  if ($("#tr-signin")) $("#tr-signin").onclick = (e) => { e.preventDefault(); showSignIn(`Sign in to turn on session traces for ${project}.`); };
+  if ($("#tr-signin")) $("#tr-signin").onclick = (e) => { e.preventDefault(); showSignIn(`Sign in to turn on session traces for ${S.project}.`); };
   const otel = async (mine) => {
     const agent = $("#tr-otel-agent").value;
     let key = null;
@@ -2175,7 +1867,7 @@ function wireTraceSection(redraw) {
     const cmd = traceInstall(k, kind);
     const hook = { "claude-code": `adds a <span class="mono">SessionEnd</span> hook to <span class="mono">.claude/settings.local.json</span>`, codex: `sets <span class="mono">notify</span> in <span class="mono">~/.codex/config.toml</span>, for sessions in this repository`, opencode: `adds a plugin in <span class="mono">~/.config/opencode/plugins</span>, for sessions in this repository` }[kind];
     $("#tk-out").innerHTML = `<div class="card fresh"><b>Run this in the root of your repository</b>
-      <p class="meta">It saves a key that can only upload traces in <span class="mono">~/.loom</span>, readable only by you, and ${hook}. The key is shown only now. To turn it off, run <span class="mono">node ~/.loom/trace-hook.mjs --uninstall ${esc(project)} --for ${kind}</span> in the repository, or press Turn off here.</p>
+      <p class="meta">It saves a key that can only upload traces in <span class="mono">~/.loom</span>, readable only by you, and ${hook}. The key is shown only now. To turn it off, run <span class="mono">node ~/.loom/trace-hook.mjs --uninstall ${esc(S.project)} --for ${kind}</span> in the repository, or press Turn off here.</p>
       <div class="row code-row"><pre class="diff copy grow">${esc(cmd)}</pre><button class="ghost mini" data-copy="${esc(cmd)}">Copy</button></div></div>`;
     wireCopy($("#tk-out"));
     $("#tk-go").disabled = true;
@@ -2286,15 +1978,15 @@ function wireBilling(root) {
 
 /** The New project dialog; org preselects who owns it. */
 async function showNewProject(draft = null, org = "", importUrl = "") {
-  if (!user) return showSignIn("Sign in with GitHub to create a project. You'll own it.");
+  if (!S.user) return showSignIn("Sign in with GitHub to create a project. You'll own it.");
   const account = await site("GET", "/account").catch(() => ({ orgs: [] }));
   const ownOrgs = (account.orgs ?? []).filter((o) => o.role === "owner");
   org = draft?.fields?.["#np-org"] ?? org;
   const plan = await planHtml(org || null);
   $("#detail-body").innerHTML = `
     <h3>New project</h3>
-    <p class="meta">A project is one repository with its own agents, people, tasks and merge queue. You'll be its owner, signed in as <b>${esc(user.login)}</b>.</p>
-    ${ownOrgs.length ? `<label>Owner <select id="np-org"><option value="">You (${esc(user.login)})</option>${ownOrgs.map((o) => `<option value="${esc(o.slug)}" ${o.slug === org ? "selected" : ""}>${esc(o.name)}: everyone in it is a member</option>`).join("")}</select></label>` : ""}
+    <p class="meta">A project is one repository with its own agents, people, tasks and merge queue. You'll be its owner, signed in as <b>${esc(S.user.login)}</b>.</p>
+    ${ownOrgs.length ? `<label>Owner <select id="np-org"><option value="">You (${esc(S.user.login)})</option>${ownOrgs.map((o) => `<option value="${esc(o.slug)}" ${o.slug === org ? "selected" : ""}>${esc(o.name)}: everyone in it is a member</option>`).join("")}</select></label>` : ""}
     <div id="np-plan">${plan}</div>
     <label>Name <input id="np-name" placeholder="lowercase-with-dashes" pattern="[a-z0-9-]+"></label>
     <label>Description <input id="np-desc" placeholder="What is being built"></label>
@@ -2304,7 +1996,7 @@ async function showNewProject(draft = null, org = "", importUrl = "") {
     <div id="np-import" hidden>
       <label>Git URL <input id="np-url" placeholder="https://github.com/owner/repo"></label>
       <label>Branch <input id="np-branch" placeholder="its default branch"></label>
-      <label>Token, for a private repository <input id="np-token" type="password" autocomplete="off" placeholder="${auth.github ? "not needed on GitHub: Mergery asks GitHub for you" : "used once to read it, never stored"}"></label>
+      <label>Token, for a private repository <input id="np-token" type="password" autocomplete="off" placeholder="${S.auth.github ? "not needed on GitHub: Mergery asks GitHub for you" : "used once to read it, never stored"}"></label>
       <label class="check"><input id="np-issues" type="checkbox" checked> Bring its open GitHub issues in as tasks</label>
       <p class="meta">The branch lands as main. Other branches, tags and pull requests stay where they are.</p>
     </div>
@@ -2312,7 +2004,7 @@ async function showNewProject(draft = null, org = "", importUrl = "") {
     <label class="check"><input id="np-review" type="checkbox" checked> Changes need one approval before they merge</label>
     <label class="check"><input type="radio" name="np-vis" value="public" checked> Public: anyone can see the work; only members act</label>
     <label class="check"><input type="radio" name="np-vis" value="private"> Private: only members and the project's agents can see it</label>
-    ${(auth.regions ?? []).length ? `<label>Where its data lives <select id="np-where"><option value="">Anywhere: Cloudflare keeps it where it serves it best</option>${(auth.regions ?? []).map((j) => `<option value="${j}">${j === "eu" ? "In the EU" : j === "fedramp" ? "In the US, FedRAMP data centers" : esc(j)}</option>`).join("")}<option disabled>In India: coming when Cloudflare can keep data there</option><option disabled>In Australia: coming when Cloudflare can keep data there</option></select></label>` : ""}
+    ${(S.auth.regions ?? []).length ? `<label>Where its data lives <select id="np-where"><option value="">Anywhere: Cloudflare keeps it where it serves it best</option>${(S.auth.regions ?? []).map((j) => `<option value="${j}">${j === "eu" ? "In the EU" : j === "fedramp" ? "In the US, FedRAMP data centers" : esc(j)}</option>`).join("")}<option disabled>In India: coming when Cloudflare can keep data there</option><option disabled>In Australia: coming when Cloudflare can keep data there</option></select></label>` : ""}
     <label>Where its agents run <select id="np-place"><option value="">Wherever you are now</option>${Object.entries(PLACEMENTS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
     <p class="meta">The project's coordinator does its git work, so it should sit near the agents. Both choices are made once: a project can't move later.</p>
     <div id="np-access" class="warn" hidden></div>
@@ -2344,7 +2036,7 @@ async function showNewProject(draft = null, org = "", importUrl = "") {
     const ret = `${location.pathname}?${back}`;
     $("#np-create").disabled = true;
     $("#np-create").textContent = "Going to GitHub…";
-    location.href = step === "grant" ? `/auth/github?grant=repo&return=${encodeURIComponent(ret)}` : `${auth.githubInstall}?state=${encodeURIComponent(ret)}`;
+    location.href = step === "grant" ? `/auth/github?grant=repo&return=${encodeURIComponent(ret)}` : `${S.auth.githubInstall}?state=${encodeURIComponent(ret)}`;
   };
   const stuck = (html) => {
     $("#np-access").innerHTML = html;
@@ -2371,7 +2063,7 @@ async function showNewProject(draft = null, org = "", importUrl = "") {
     if (draft) draft.resume = null;
     $("#np-create").disabled = true;
     $("#np-access").hidden = true;
-    if (imp && isGitHub() && !imp.token && auth.github) {
+    if (imp && isGitHub() && !imp.token && S.auth.github) {
       $("#np-create").textContent = "Checking access…";
       const a = await fetch(`/auth/github/access?url=${encodeURIComponent(imp.url)}`).then((r) => r.json()).catch(() => ({}));
       if (a.access === "grant" || a.access === "install") {
@@ -2422,18 +2114,11 @@ if (new URLSearchParams(location.search).get("billing") === "done") {
 }
 try { const t = sessionStorage.getItem("loom-toast"); if (t) { sessionStorage.removeItem("loom-toast"); setTimeout(() => toast(t), 500); } } catch {}
 
-// ── your account, organizations and invites ─────────────────────────────
-function openDetail(html) {
-  $("#detail-body").innerHTML = html;
-  if (!$("#detail").open) $("#detail").showModal();
-}
-const projectLink = (n) => `<a href="/?project=${encodeURIComponent(n)}">${esc(n)}</a>`;
-
 // ── the inbox: what needs you across every project you belong to, and a line about each project ──
 let inbox = null;
 /** The header's Inbox count. Signed in only; checked on load and every two minutes. */
 async function refreshInbox() {
-  if (!user) return;
+  if (!S.user) return;
   try { inbox = await fetch("/api/inbox", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)); } catch { return; }
   if (!inbox) return;
   $("#inbox-open").hidden = false;
@@ -2448,7 +2133,7 @@ window.addEventListener("hashchange", () => { if (location.hash === "#inbox") sh
 $("#detail").addEventListener("close", () => { if (location.hash === "#inbox") history.replaceState(null, "", `${location.pathname}${location.search}`); });
 
 async function showInbox() {
-  if (!user) return showSignIn("Sign in with GitHub to see what needs you across your projects.");
+  if (!S.user) return showSignIn("Sign in with GitHub to see what needs you across your projects.");
   openDetail(`<h3>Inbox</h3>${loadingHtml("Asking each of your projects…")}`);
   await refreshInbox();
   drawInbox();
@@ -2552,7 +2237,7 @@ function wireInboxAnswers(root) {
 
 /** What belongs to a person rather than a project: where Mergery emails them, their plan, their orgs. */
 async function showAccount() {
-  if (!user) return showSignIn("Sign in with GitHub to see your account.");
+  if (!S.user) return showSignIn("Sign in with GitHub to see your account.");
   let a;
   try { a = await site("GET", "/account"); } catch { return; }
   const plan = await planHtml();
@@ -2642,12 +2327,12 @@ async function loadCredentials() {
 
 /** An organization: its people, invite links, projects and plan. */
 async function showOrg(slug) {
-  if (!user) return showSignIn(`Sign in with GitHub to see ${slug}.`);
+  if (!S.user) return showSignIn(`Sign in with GitHub to see ${slug}.`);
   let o;
   try { o = await site("GET", `/orgs/${slug}`); } catch { return; }
   if (!o.role) return openDetail(`<h3>${esc(o.name)}</h3><p>You aren't in ${esc(o.name)}. Ask one of its owners for an invite link.</p>`);
   const owner = o.role === "owner";
-  const me_ = user.login.toLowerCase();
+  const me_ = S.user.login.toLowerCase();
   const plan = await planHtml(slug);
   openDetail(`
     <h3>${esc(o.name)}</h3>
@@ -2722,7 +2407,7 @@ async function showInvite(code) {
   if (i.error) { drop(); return openDetail(`<h3>Invite</h3><p>${esc(i.error)}</p>`); }
   const who = i.by ? `${esc(i.by)} ${i.forLogin ? "added" : "invited"} you` : "You're invited";
   // A "you were added" link, opened by the login it was made for: they're already in, so just open it.
-  const me = user?.login?.toLowerCase();
+  const me = S.user?.login?.toLowerCase();
   if (i.forLogin && me === i.forLogin) {
     await site("POST", `/invites/${encodeURIComponent(code)}/accept`, {}).catch(() => {});
     drop();
@@ -2731,14 +2416,14 @@ async function showInvite(code) {
     return;
   }
   // Made for another login: the owner may have typed it wrong. Say so, and let them join as who they are.
-  const typo = i.forLogin && user ? `<p class="meta">This was sent for the GitHub account <b>${esc(i.forLogin)}</b>, and you're signed in as <b>${esc(user.login)}</b>. Joining adds ${esc(user.login)}.</p>` : "";
+  const typo = i.forLogin && S.user ? `<p class="meta">This was sent for the GitHub account <b>${esc(i.forLogin)}</b>, and you're signed in as <b>${esc(S.user.login)}</b>. Joining adds ${esc(S.user.login)}.</p>` : "";
   openDetail(`
     <h3>Join ${esc(i.name)}</h3>
     ${i.project
       ? `<p>${who} to the project <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}.</p>`
       : `<p>${who} to the organization <b>${esc(i.name)}</b> as ${i.role === "owner" ? "an owner" : "a member"}. You'll be a member of every project it owns${i.role === "owner" ? ", and an owner of each" : ""}.</p>`}
     ${typo}${i.email ? `<p class="meta">This invite is for one person: whoever joins with it uses it up.</p>` : ""}
-    <div class="row">${user ? `<button id="inv-join">Join as ${esc(user.login)}</button>` : auth.github ? `<a class="button" href="${githubUrl()}">Sign in with GitHub to join</a>` : `<p class="meta">GitHub sign-in isn't set up on this server.</p>`}</div>`);
+    <div class="row">${S.user ? `<button id="inv-join">Join as ${esc(S.user.login)}</button>` : S.auth.github ? `<a class="button" href="${githubUrl()}">Sign in with GitHub to join</a>` : `<p class="meta">GitHub sign-in isn't set up on this server.</p>`}</div>`);
   if ($("#inv-join")) $("#inv-join").onclick = async () => {
     let r;
     try { r = await site("POST", `/invites/${encodeURIComponent(code)}/accept`, {}); } catch { return; }
@@ -2746,7 +2431,7 @@ async function showInvite(code) {
     drop();
     toast(r.joined ? `You're in ${r.name}` : `You were already in ${r.name}`);
     if (r.project) { location.href = `/?project=${encodeURIComponent(r.project)}`; return; }
-    if (project) signIn(); // they may now be a member of the project on screen
+    if (S.project) signIn(); // they may now be a member of the project on screen
     location.hash = `org/${r.org}`;
   };
 }
@@ -2846,54 +2531,54 @@ const SETTINGS_GROUPS = [
 let settingsTab = null, settingsQuery = "";
 async function showSettings(tab) {
   // Settings is a page of its own: from anywhere else, go to its link, whose route draws it.
-  if (!project) return;
+  if (!S.project) return;
   // A refresh after a save that finishes once you've gone elsewhere draws nothing.
   if (!/^#settings(\/|$)/.test(location.hash)) { if (tab !== undefined) location.hash = `settings${tab ? `/${tab}` : ""}`; return; }
   if (tab !== undefined) { settingsTab = tab; settingsQuery = ""; }
   if (!isHuman()) return showSignIn("Settings hold this project's people and keys, so only its members can see them.");
   let s, people, si;
   let mail = null, account = null, hooks = [], cs = null, ev = null;
-  try { [s, people, si, mail, account, hooks] = await Promise.all([act("GET", "/settings/keys"), act("GET", "/members"), act("GET", "/standins").catch(() => ({ scopes: {}, standins: [] })), me?.id && me.id !== "admin" && !me.standin ? act("GET", "/me/email").catch(() => null) : null, user ? site("GET", "/account").catch(() => null) : null, isOwner() ? api("/hooks").then((h) => (Array.isArray(h) ? h : [])).catch(() => []) : [], isOwner() ? act("GET", "/check-secrets").catch(() => null) : null, act("GET", "/evals").catch(() => null)]).then((r) => { ev = r.pop(); cs = r.pop(); return r; }); } catch { return; }
+  try { [s, people, si, mail, account, hooks] = await Promise.all([act("GET", "/settings/keys"), act("GET", "/members"), act("GET", "/standins").catch(() => ({ scopes: {}, standins: [] })), S.me?.id && S.me.id !== "admin" && !S.me.standin ? act("GET", "/me/email").catch(() => null) : null, S.user ? site("GET", "/account").catch(() => null) : null, isOwner() ? api("/hooks").then((h) => (Array.isArray(h) ? h : [])).catch(() => []) : [], isOwner() ? act("GET", "/check-secrets").catch(() => null) : null, act("GET", "/evals").catch(() => null)]).then((r) => { ev = r.pop(); cs = r.pop(); return r; }); } catch { return; }
   const mir = await act("GET", "/settings/mirror").catch(() => null);
-  const emailInvites = isOwner() && user ? await site("GET", `/projects/${project}/invites`).catch(() => []) : [];
-  const org = state?.project?.org ?? null;
+  const emailInvites = isOwner() && S.user ? await site("GET", `/projects/${S.project}/invites`).catch(() => []) : [];
+  const org = S.state?.project?.org ?? null;
   const moveTo = (account?.orgs ?? []).filter((o) => o.role === "owner" && o.slug !== org);
-  const vis = state?.project?.visibility ?? "public";
+  const vis = S.state?.project?.visibility ?? "public";
   const when = (t) => new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
   const host = openPage("settings");
   if (!host) return;
   host.innerHTML = `
     <h2 data-sec="name">Name</h2>
-    <p class="meta">The name people see. The project's id, <span class="mono">${esc(project)}</span>, stays the same: links, git remotes and agents' settings use it, so they keep working.</p>
-    ${isOwner() ? `<div class="row"><input id="proj-name" class="grow" maxlength="80" placeholder="${esc(project)}" value="${esc(state?.project?.displayName ?? "")}"><button class="ghost" id="proj-name-save">Save</button></div>` : `<p>${esc(state?.project?.displayName || project)}</p>`}
+    <p class="meta">The name people see. The project's id, <span class="mono">${esc(S.project)}</span>, stays the same: links, git remotes and agents' settings use it, so they keep working.</p>
+    ${isOwner() ? `<div class="row"><input id="proj-name" class="grow" maxlength="80" placeholder="${esc(S.project)}" value="${esc(S.state?.project?.displayName ?? "")}"><button class="ghost" id="proj-name-save">Save</button></div>` : `<p>${esc(S.state?.project?.displayName || S.project)}</p>`}
     <h2 data-sec="visibility">Visibility</h2>
     <p class="meta">${vis === "private" ? "<b>Private.</b> Only members, owners and the project's agents can see it; to everyone else it doesn't exist." : "<b>Public.</b> Anyone can see the work. Only members can act on it."}</p>
     ${isOwner() ? `<div class="row"><button class="ghost" id="vis-toggle">Make it ${vis === "private" ? "public" : "private"}</button></div>` : ""}
-    ${state?.project?.importedFrom ? `<h2 data-sec="imported">Imported</h2>
-    <p class="meta">From <span class="mono">${esc(state.project.importedFrom.url)}</span> (${esc(state.project.importedFrom.branch)}, now main). Mergery is its home: nothing is written back.</p>
-    ${isOwner() && /^https:\/\/github\.com\//.test(state.project.importedFrom.url) ? `<div class="row"><input id="imp-token" type="password" autocomplete="off" placeholder="${auth.repoAccess ? "Uses your GitHub access" : "Token, if the repository is private"}"><button class="ghost" id="imp-issues">Bring in new open issues</button>${auth.github && !auth.repoAccess ? `<a class="button ghost" href="/auth/github?grant=repo&return=${encodeURIComponent(location.pathname + location.search)}">Use my GitHub access</a>` : ""}</div>` : ""}` : ""}
+    ${S.state?.project?.importedFrom ? `<h2 data-sec="imported">Imported</h2>
+    <p class="meta">From <span class="mono">${esc(S.state.project.importedFrom.url)}</span> (${esc(S.state.project.importedFrom.branch)}, now main). Mergery is its home: nothing is written back.</p>
+    ${isOwner() && /^https:\/\/github\.com\//.test(S.state.project.importedFrom.url) ? `<div class="row"><input id="imp-token" type="password" autocomplete="off" placeholder="${S.auth.repoAccess ? "Uses your GitHub access" : "Token, if the repository is private"}"><button class="ghost" id="imp-issues">Bring in new open issues</button>${S.auth.github && !S.auth.repoAccess ? `<a class="button ghost" href="/auth/github?grant=repo&return=${encodeURIComponent(location.pathname + location.search)}">Use my GitHub access</a>` : ""}</div>` : ""}` : ""}
     ${mir ? mirrorSection(mir, when) : ""}
     <h2 data-sec="residency">Where the data lives</h2>
-    <p class="meta">${state?.project?.jurisdiction === "eu" ? "<b>In the EU.</b> The repositories, the coordinator and change context stay in the European Union." : state?.project?.jurisdiction === "fedramp" ? "<b>In the US, FedRAMP.</b> The repositories, the coordinator and change context stay in Cloudflare's FedRAMP-authorized US data centers." : "<b>Anywhere.</b> Cloudflare keeps the data where it serves it best."} ${state?.project?.placement ? `The coordinator was started near agents in ${esc(PLACEMENTS[state.project.placement] ?? state.project.placement)}.` : "The coordinator started near whoever made the project."} Both were chosen when the project was made; a project can't move.</p>
+    <p class="meta">${S.state?.project?.jurisdiction === "eu" ? "<b>In the EU.</b> The repositories, the coordinator and change context stay in the European Union." : S.state?.project?.jurisdiction === "fedramp" ? "<b>In the US, FedRAMP.</b> The repositories, the coordinator and change context stay in Cloudflare's FedRAMP-authorized US data centers." : "<b>Anywhere.</b> Cloudflare keeps the data where it serves it best."} ${S.state?.project?.placement ? `The coordinator was started near agents in ${esc(PLACEMENTS[S.state.project.placement] ?? S.state.project.placement)}.` : "The coordinator started near whoever made the project."} Both were chosen when the project was made; a project can't move.</p>
     <h2 data-sec="approvals">Approvals</h2>
-    <p class="meta">${state?.project?.approvalMode === "count" ? "<b>Counted.</b> Every approval counts for one." : "<b>Weighted by track record.</b> An agent's approval counts for more when its earlier approvals and votes held up, and for less when they didn't. A newcomer's counts for one; a person's always does."} A change needs ${state?.project?.requiredApprovals ?? 1}.</p>
-    <p class="meta">${state?.project?.noReviewPaths?.length ? `<b>These land without review:</b> <span class="mono">${state.project.noReviewPaths.map(esc).join(", ")}</span>. A change that touches only these goes straight to the merge queue${state?.project?.checks ? ", where the checks still run before it lands" : "; with no check command set, nothing tests it first"}. The activity marks it as landed without review, and <span class=\"mono\">revert_change</span> undoes it in one call.` : "<b>Every change needs review.</b> List paths (for example <span class=\"mono\">docs/**, **/*.md</span>) whose changes can land once the checks pass, with no review. Protected paths still need their person."}</p>
-    ${isOwner() ? `<div class="row"><input id="noreview-paths" class="mono grow" placeholder="docs/**, **/*.md" value="${esc((state?.project?.noReviewPaths ?? []).join(", "))}"><button class="ghost" id="noreview-save">Save</button></div>` : ""}
-    ${isOwner() ? `<div class="row"><button class="ghost" id="mode-toggle">${state?.project?.approvalMode === "count" ? "Weigh approvals by track record" : "Count every approval as one"}</button></div>` : ""}
-    <p class="meta">${state?.project?.resolveThreads === false ? "<b>Threads don't hold changes back.</b> Line comments are advice; an approved change merges with threads still open." : "<b>Threads must be resolved.</b> A line comment sent with a request for changes (or marked as one to fix) keeps the change out of the merge queue until its author resolves it."}</p>
-    ${isOwner() ? `<div class="row"><button class="ghost" id="threads-toggle">${state?.project?.resolveThreads === false ? "Require open threads to be resolved" : "Let changes merge with open threads"}</button></div>` : ""}
-    <p class="meta">${state?.project?.rulesProtected === false ? "<b>Rule files go through normal review.</b> Changes to <span class=\"mono\">AGENTS.md</span>, <span class=\"mono\">CLAUDE.md</span> and skills folders need only the usual approvals. They still show a Rules badge." : "<b>A person approves rule files.</b> Changes to <span class=\"mono\">AGENTS.md</span>, <span class=\"mono\">CLAUDE.md</span> and skills folders (<span class=\"mono\">.agents/skills</span>, <span class=\"mono\">.claude/skills</span>, …) tell every agent how to work, so they wait for a person, however many agents approve, and show a Rules badge."}</p>
-    ${isOwner() ? `<div class="row"><button class="ghost" id="rules-toggle">${state?.project?.rulesProtected === false ? "Have a person approve rule files" : "Let rule files go through normal review"}</button></div>` : ""}
+    <p class="meta">${S.state?.project?.approvalMode === "count" ? "<b>Counted.</b> Every approval counts for one." : "<b>Weighted by track record.</b> An agent's approval counts for more when its earlier approvals and votes held up, and for less when they didn't. A newcomer's counts for one; a person's always does."} A change needs ${S.state?.project?.requiredApprovals ?? 1}.</p>
+    <p class="meta">${S.state?.project?.noReviewPaths?.length ? `<b>These land without review:</b> <span class="mono">${S.state.project.noReviewPaths.map(esc).join(", ")}</span>. A change that touches only these goes straight to the merge queue${S.state?.project?.checks ? ", where the checks still run before it lands" : "; with no check command set, nothing tests it first"}. The activity marks it as landed without review, and <span class=\"mono\">revert_change</span> undoes it in one call.` : "<b>Every change needs review.</b> List paths (for example <span class=\"mono\">docs/**, **/*.md</span>) whose changes can land once the checks pass, with no review. Protected paths still need their person."}</p>
+    ${isOwner() ? `<div class="row"><input id="noreview-paths" class="mono grow" placeholder="docs/**, **/*.md" value="${esc((S.state?.project?.noReviewPaths ?? []).join(", "))}"><button class="ghost" id="noreview-save">Save</button></div>` : ""}
+    ${isOwner() ? `<div class="row"><button class="ghost" id="mode-toggle">${S.state?.project?.approvalMode === "count" ? "Weigh approvals by track record" : "Count every approval as one"}</button></div>` : ""}
+    <p class="meta">${S.state?.project?.resolveThreads === false ? "<b>Threads don't hold changes back.</b> Line comments are advice; an approved change merges with threads still open." : "<b>Threads must be resolved.</b> A line comment sent with a request for changes (or marked as one to fix) keeps the change out of the merge queue until its author resolves it."}</p>
+    ${isOwner() ? `<div class="row"><button class="ghost" id="threads-toggle">${S.state?.project?.resolveThreads === false ? "Require open threads to be resolved" : "Let changes merge with open threads"}</button></div>` : ""}
+    <p class="meta">${S.state?.project?.rulesProtected === false ? "<b>Rule files go through normal review.</b> Changes to <span class=\"mono\">AGENTS.md</span>, <span class=\"mono\">CLAUDE.md</span> and skills folders need only the usual approvals. They still show a Rules badge." : "<b>A person approves rule files.</b> Changes to <span class=\"mono\">AGENTS.md</span>, <span class=\"mono\">CLAUDE.md</span> and skills folders (<span class=\"mono\">.agents/skills</span>, <span class=\"mono\">.claude/skills</span>, …) tell every agent how to work, so they wait for a person, however many agents approve, and show a Rules badge."}</p>
+    ${isOwner() ? `<div class="row"><button class="ghost" id="rules-toggle">${S.state?.project?.rulesProtected === false ? "Have a person approve rule files" : "Let rule files go through normal review"}</button></div>` : ""}
     <h2 data-sec="checks">Checks</h2>
-    <p class="meta">${state?.project?.checks ? `Before anything lands, the merge queue runs <span class="mono">${esc(state.project.checks.command)}</span> on main with the change in it, in a container. A change that fails goes back to its author with the output, like a conflict.` : "No checks yet. Set a command (for example <span class=\"mono\">npm ci && npm test</span>) and the merge queue runs it on main with each change before main moves."}</p>
-    ${isOwner() ? `<div class="row"><input id="checks-cmd" class="mono grow" placeholder="npm ci && npm test" value="${esc(state?.project?.checks?.command ?? "")}"><button class="ghost" id="checks-save">Save</button></div>` : ""}
-    ${state?.project?.checks ? `<p class="meta">Checks run on a <b>${state.project.checks.size === "standard" ? "larger machine (4 GiB, 1/2 vCPU)" : "small machine (1 GiB, 1/4 vCPU)"}</b>.${state.project.checks.size === "standard" ? " Each minute on it counts as 3 against the plan's check minutes." : " Most test suites fit; a suite that runs out of memory needs the larger one, whose minutes count as 3."}</p>${isOwner() ? `<div class="row"><button class="ghost" id="checks-size" data-size="${state.project.checks.size === "standard" ? "basic" : "standard"}">${state.project.checks.size === "standard" ? "Use the small machine" : "Use the larger machine"}</button></div>` : ""}` : ""}
-    ${state?.project?.checks ? `<p class="meta">${state.project.autoBisect === false ? "<b>Auto-bisect is off.</b>" : "<b>Auto-bisect is on.</b> When changes by different agents keep failing the checks, Mergery checks main itself and, if main fails, finds the change that broke it and opens its revert for a person to approve."}${state.project.lastBisect ? ` Last bisect: ${esc(state.project.lastBisect.verdict ?? state.project.lastBisect.status)}${state.project.lastBisect.culprit ? ` (<a href="#change/${state.project.lastBisect.culprit.id}">#${state.project.lastBisect.culprit.id} ${esc(state.project.lastBisect.culprit.title)}</a>, <a href="#incident/bisect/${state.project.lastBisect.id}">incident view</a>)` : ""}.` : ""}</p>${isOwner() ? `<div class="row"><button class="ghost" id="bisect-toggle">${state.project.autoBisect === false ? "Turn auto-bisect on" : "Turn auto-bisect off"}</button></div>` : ""}` : ""}
+    <p class="meta">${S.state?.project?.checks ? `Before anything lands, the merge queue runs <span class="mono">${esc(S.state.project.checks.command)}</span> on main with the change in it, in a container. A change that fails goes back to its author with the output, like a conflict.` : "No checks yet. Set a command (for example <span class=\"mono\">npm ci && npm test</span>) and the merge queue runs it on main with each change before main moves."}</p>
+    ${isOwner() ? `<div class="row"><input id="checks-cmd" class="mono grow" placeholder="npm ci && npm test" value="${esc(S.state?.project?.checks?.command ?? "")}"><button class="ghost" id="checks-save">Save</button></div>` : ""}
+    ${S.state?.project?.checks ? `<p class="meta">Checks run on a <b>${S.state.project.checks.size === "standard" ? "larger machine (4 GiB, 1/2 vCPU)" : "small machine (1 GiB, 1/4 vCPU)"}</b>.${S.state.project.checks.size === "standard" ? " Each minute on it counts as 3 against the plan's check minutes." : " Most test suites fit; a suite that runs out of memory needs the larger one, whose minutes count as 3."}</p>${isOwner() ? `<div class="row"><button class="ghost" id="checks-size" data-size="${S.state.project.checks.size === "standard" ? "basic" : "standard"}">${S.state.project.checks.size === "standard" ? "Use the small machine" : "Use the larger machine"}</button></div>` : ""}` : ""}
+    ${S.state?.project?.checks ? `<p class="meta">${S.state.project.autoBisect === false ? "<b>Auto-bisect is off.</b>" : "<b>Auto-bisect is on.</b> When changes by different agents keep failing the checks, Mergery checks main itself and, if main fails, finds the change that broke it and opens its revert for a person to approve."}${S.state.project.lastBisect ? ` Last bisect: ${esc(S.state.project.lastBisect.verdict ?? S.state.project.lastBisect.status)}${S.state.project.lastBisect.culprit ? ` (<a href="#change/${S.state.project.lastBisect.culprit.id}">#${S.state.project.lastBisect.culprit.id} ${esc(S.state.project.lastBisect.culprit.title)}</a>, <a href="#incident/bisect/${S.state.project.lastBisect.id}">incident view</a>)` : ""}.` : ""}</p>${isOwner() ? `<div class="row"><button class="ghost" id="bisect-toggle">${S.state.project.autoBisect === false ? "Turn auto-bisect on" : "Turn auto-bisect off"}</button></div>` : ""}` : ""}
     ${cs ? `<details class="set-more"${cs.secrets.length ? " open" : ""}><summary>Secrets for checks${cs.secrets.length ? ` (${cs.secrets.length})` : ""}</summary><p class="meta"><b>Secrets</b> the check command gets as environment variables, such as a registry token. They're encrypted at rest, never shown again, and replaced with <span class="mono">[secret NAME]</span> wherever they show up in check output or traces. The merge queue's checks get them all; an agent's own <span class="mono">run_checks</span> gets only the ones you allow, because code an agent wrote can print or send what it's given.</p>
     ${cs.secrets.map((x) => `<div class="qrow"><span class="grow"><span class="mono">${esc(x.name)}</span> <span class="meta">${x.onDemand ? "merge queue and agents' run_checks" : "merge queue only"} · set by ${esc(x.setBy ?? "?")} ${ago(x.updatedAt)}${x.readable ? "" : " · can't be read: the Worker secret that sealed it is gone"}</span></span><button class="ghost mini" data-secret-demand="${esc(x.name)}" data-on="${x.onDemand ? "" : "1"}">${x.onDemand ? "Merge queue only" : "Allow in run_checks"}</button><button class="ghost mini" data-secret-remove="${esc(x.name)}">Remove</button></div>`).join("")}
     ${cs.canSave ? `<div class="row"><input id="cs-name" class="mono" placeholder="NPM_TOKEN" style="width:12em"><input id="cs-value" class="grow" type="password" autocomplete="off" placeholder="Value"><label class="check"><input type="checkbox" id="cs-demand"> Also in run_checks</label><button class="ghost" id="cs-save">Add</button></div>` : `<p class="meta">Set LOOM_SECRET_KEY on the Worker to add secrets.</p>`}</details>` : ""}
-    ${isOwner() || state?.project?.trust?.on ? (() => {
-      const tr = state?.project?.trust ?? {};
+    ${isOwner() || S.state?.project?.trust?.on ? (() => {
+      const tr = S.state?.project?.trust ?? {};
       const where = tr.own ? `your Trust space at <span class="mono">${esc(tr.own)}</span>` : "this server's Trust";
       return `<h2 data-sec="trust">Trust</h2>
     <p class="meta">${tr.on ? `<b>Trust is on.</b> Notes and decisions are copied to ${where} with the files they cite. A merge adds no memory there: it records the change and marks memories on the files it changed as stale. So Trust fills up only when agents leave notes (<span class="mono">remember</span>, or notes in <span class="mono">submit_change</span>) or decisions are made. Mergery's own notes stay the record. ${tr.mirrored ?? 0} copied so far${tr.waiting ? `, ${tr.waiting} not copied yet` : ""}${tr.lastMerge ? `; the last merge (#${tr.lastMerge.change}) marked ${tr.lastMerge.stale} stale` : ""}.` : `<b>Trust is off.</b> <a href="https://github.com/GeraniumLabs/Trust" target="_blank" rel="noopener">Trust</a> keeps where each note came from and marks it stale when those files change. Turn it on to copy notes and decisions there, earlier ones included.`}</p>
@@ -2904,35 +2589,35 @@ async function showSettings(tab) {
     <div class="row"><input id="trust-url" class="mono grow" placeholder="https://trust.example.dev/api/spaces/… or …/v1/spaces/…" autocomplete="off"><input id="trust-key" class="grow" type="password" placeholder="Admin key" autocomplete="off"><button class="ghost" id="trust-connect">Connect</button></div>` : ""}`;
     })() : ""}
     <h2 data-sec="previews">Previews</h2>
-    <p class="meta">${state?.project?.preview ? `Every change gets a link to ${state.project.preview.command ? `what <span class="mono">${esc(state.project.preview.command)}</span> builds into <span class="mono">${esc(state.project.preview.dir || ".")}/</span>` : `the files in <span class="mono">${esc(state.project.preview.dir || "/")}</span>`}, rebuilt on each version. Anyone with the link can open it, even in a private project; the page runs sandboxed, so it can't act as whoever opens it.` : "<b>Off.</b> Give each change a link to see what it builds before it lands: a static folder, or a build command's output (run in the check container, using the author's check minutes)."}</p>
-    ${isOwner() ? `<div class="row"><input id="pv-cmd" class="mono grow" placeholder="Build command (optional), e.g. npm ci && npm run build" value="${esc(state?.project?.preview?.command ?? "")}"><input id="pv-dir" class="mono" style="width:9em" placeholder="Folder, e.g. dist" value="${esc(state?.project?.preview?.dir ?? "")}"><button class="ghost" id="pv-save">${state?.project?.preview ? "Save" : "Turn on"}</button>${state?.project?.preview ? `<button class="ghost" id="pv-off">Turn off</button>` : ""}</div>` : ""}
+    <p class="meta">${S.state?.project?.preview ? `Every change gets a link to ${S.state.project.preview.command ? `what <span class="mono">${esc(S.state.project.preview.command)}</span> builds into <span class="mono">${esc(S.state.project.preview.dir || ".")}/</span>` : `the files in <span class="mono">${esc(S.state.project.preview.dir || "/")}</span>`}, rebuilt on each version. Anyone with the link can open it, even in a private project; the page runs sandboxed, so it can't act as whoever opens it.` : "<b>Off.</b> Give each change a link to see what it builds before it lands: a static folder, or a build command's output (run in the check container, using the author's check minutes)."}</p>
+    ${isOwner() ? `<div class="row"><input id="pv-cmd" class="mono grow" placeholder="Build command (optional), e.g. npm ci && npm run build" value="${esc(S.state?.project?.preview?.command ?? "")}"><input id="pv-dir" class="mono" style="width:9em" placeholder="Folder, e.g. dist" value="${esc(S.state?.project?.preview?.dir ?? "")}"><button class="ghost" id="pv-save">${S.state?.project?.preview ? "Save" : "Turn on"}</button>${S.state?.project?.preview ? `<button class="ghost" id="pv-off">Turn off</button>` : ""}</div>` : ""}
     <h2 data-sec="evals">Evals</h2>
     <p class="meta">Scores from 0 to 1 on every version of every change. A <b>command</b> eval runs in the check container (a last line like <span class="mono">score: 0.8</span> sets the score; otherwise passing is 1) and uses check minutes. A <b>review</b> eval is a job for an agent other than the author: runners see it on /work and agents in their todo; Mergery doesn't run that agent. A blocking eval under its threshold sends the change back.</p>
     ${(ev?.evals ?? []).map((e) => `<div class="qrow"><span class="grow"><b>${esc(e.name)}</b> <span class="meta">${e.kind}${e.blocking ? ` · blocks under ${e.threshold}` : ""} · ${e.scored ? `average ${e.average} over ${e.scored}${e.trend.length > 1 ? `, by week: ${e.trend.slice().reverse().map((w) => w.average).join(" → ")}` : ""}` : "nothing scored yet"}${e.waiting ? ` · ${e.waiting} waiting` : ""}</span><br><span class="meta mono">${esc(e.command ?? e.rubric ?? "")}</span></span>${isOwner() ? `<button class="ghost mini" data-eval-remove="${esc(e.name)}">Remove</button>` : ""}</div>`).join("")}
     ${isOwner() ? `<div class="card key-card"><div class="row"><input id="ev-name" placeholder="Name, e.g. Security" style="width:12em"><select id="ev-kind"><option value="review">Review by an agent</option><option value="command">Command</option></select><label class="check"><input type="checkbox" id="ev-block"> Blocking under <input id="ev-th" type="number" min="0" max="1" step="0.05" value="0.5" style="width:4.5em"></label></div>
       <textarea id="ev-text" rows="2" class="grow" style="width:100%" placeholder="Review: the rubric, what a 1 and a 0 look like. Command: e.g. npm run lint"></textarea><div class="row"><button class="ghost" id="ev-save">Add eval</button></div></div>` : ""}
     <h2 data-sec="questions">Questions for people</h2>
-    <p class="meta">${(() => { const q = state?.project?.questions ?? { maxOpen: 3, deadlineMinutes: 30 }; return `${q.maxOpen ? `Each agent may have <b>${q.maxOpen}</b> open question${q.maxOpen === 1 ? "" : "s"} for people at a time; past that, it has to wait or decide for itself.` : "<b>No limit</b> on how many questions an agent may have open for people."} An agent can ask with a default; if nobody answers within <b>${q.deadlineMinutes} minutes</b>, it goes ahead with that default. Similar questions show as one card, and one answer goes to every agent that asked.`; })()}</p>
-    ${isOwner() ? `<div class="row"><label class="check">Open questions per agent <input id="q-max" type="number" min="0" max="100" style="width:5em" value="${state?.project?.questions?.maxOpen ?? 3}"></label><label class="check">Default after (minutes) <input id="q-deadline" type="number" min="1" max="10080" style="width:6em" value="${state?.project?.questions?.deadlineMinutes ?? 30}"></label><button class="ghost" id="q-save">Save</button></div><p class="meta">0 open questions means no limit.</p>` : ""}
+    <p class="meta">${(() => { const q = S.state?.project?.questions ?? { maxOpen: 3, deadlineMinutes: 30 }; return `${q.maxOpen ? `Each agent may have <b>${q.maxOpen}</b> open question${q.maxOpen === 1 ? "" : "s"} for people at a time; past that, it has to wait or decide for itself.` : "<b>No limit</b> on how many questions an agent may have open for people."} An agent can ask with a default; if nobody answers within <b>${q.deadlineMinutes} minutes</b>, it goes ahead with that default. Similar questions show as one card, and one answer goes to every agent that asked.`; })()}</p>
+    ${isOwner() ? `<div class="row"><label class="check">Open questions per agent <input id="q-max" type="number" min="0" max="100" style="width:5em" value="${S.state?.project?.questions?.maxOpen ?? 3}"></label><label class="check">Default after (minutes) <input id="q-deadline" type="number" min="1" max="10080" style="width:6em" value="${S.state?.project?.questions?.deadlineMinutes ?? 30}"></label><button class="ghost" id="q-save">Save</button></div><p class="meta">0 open questions means no limit.</p>` : ""}
     <h2 data-sec="decision-model">Decision model</h2>
     <p class="meta">${s.jevUses ? `Mergery can also use the deputy's decision model (<b>${esc(s.jevUses)}</b>) beyond the deputy. Both are off unless you turn them on, and if the model fails Mergery does what it does without one.` : "No decision model is connected, so these options have no effect."}</p>
-    ${(() => { const o = state?.project?.model ?? {}; const box = (id, on, label, help) => `<label class="check" title="${esc(help)}"><input type="checkbox" id="${id}" ${on ? "checked" : ""} ${isOwner() ? "" : "disabled"}> ${label}</label><p class="meta">${help}</p>`;
+    ${(() => { const o = S.state?.project?.model ?? {}; const box = (id, on, label, help) => `<label class="check" title="${esc(help)}"><input type="checkbox" id="${id}" ${on ? "checked" : ""} ${isOwner() ? "" : "disabled"}> ${label}</label><p class="meta">${help}</p>`;
       return box("model-reviewers", o.reviewers, "Pick reviewers with the model", "When reviewers are requested, the model reorders the best-placed few by who knows the changed code and can get to it. Their familiarity with the files still decides who is considered.")
         + box("model-intent", o.intent, "Check changes against their intent", "When a change is submitted or updated, the model judges whether the diff does what its agent declared, and nothing else. A doubtful score shows in the review brief and tells the author."); })()}
     <h2 data-sec="agent-limits">Agent limits</h2>
-    <p class="meta">What each agent may do unless its own limits say otherwise: which paths it may change, how many changes it may open a day, and how many check minutes it may use a day. Sub-agents share their key's limits. ${state?.project?.agentLimits ? `Now: <b>${esc(limitsText(state.project.agentLimits))}</b>.` : "<b>No limits</b> beyond the project's."} Set one agent's limits from its profile.</p>
-    ${isOwner() ? limitsForm("dl", state?.project?.agentLimits) : ""}
+    <p class="meta">What each agent may do unless its own limits say otherwise: which paths it may change, how many changes it may open a day, and how many check minutes it may use a day. Sub-agents share their key's limits. ${S.state?.project?.agentLimits ? `Now: <b>${esc(limitsText(S.state.project.agentLimits))}</b>.` : "<b>No limits</b> beyond the project's."} Set one agent's limits from its profile.</p>
+    ${isOwner() ? limitsForm("dl", S.state?.project?.agentLimits) : ""}
     <h2 data-sec="review-agent">Review agent</h2>
-    ${(() => { const r = state?.project?.reviewAgent ?? { enabled: true, afterMinutes: 5 }; return `<p class="meta">${r.enabled ? `When a change has waited <b>${r.afterMinutes} minute${r.afterMinutes === 1 ? "" : "s"}</b> and no agent is around to review it, Mergery reviews it itself${r.uses ? ` with <b>${esc(r.uses)}</b>` : ""}. Its review counts like an agent's: an approval can land the change, and a blocking comment sends it back. Protected paths still need a person.` : "<b>Off.</b> Changes wait for an agent or a person to review them."}${r.enabled && !r.uses ? " No model is connected, so it can't run yet: add an Anthropic key under <a href=\"#\" data-settings-tab=\"models\">AI models</a>." : ""}</p>`
+    ${(() => { const r = S.state?.project?.reviewAgent ?? { enabled: true, afterMinutes: 5 }; return `<p class="meta">${r.enabled ? `When a change has waited <b>${r.afterMinutes} minute${r.afterMinutes === 1 ? "" : "s"}</b> and no agent is around to review it, Mergery reviews it itself${r.uses ? ` with <b>${esc(r.uses)}</b>` : ""}. Its review counts like an agent's: an approval can land the change, and a blocking comment sends it back. Protected paths still need a person.` : "<b>Off.</b> Changes wait for an agent or a person to review them."}${r.enabled && !r.uses ? " No model is connected, so it can't run yet: add an Anthropic key under <a href=\"#\" data-settings-tab=\"models\">AI models</a>." : ""}</p>`
       + (isOwner() ? `<div class="row"><label class="check"><input type="checkbox" id="review-agent-on" ${r.enabled ? "checked" : ""}> Let Mergery review changes nobody else is around to review</label><label class="check">after (minutes) <input id="review-agent-after" type="number" min="0" max="10080" style="width:5em" value="${r.afterMinutes}"></label><button class="ghost" id="review-agent-save">Save</button></div>` : ""); })()}
     <h2 data-sec="traces">Session traces</h2>
-    ${(() => { const t = state?.project?.traces ?? { thoughts: true, agentsCanRead: false, redactRules: 0, limits: { days: 90, bytes: 0 } };
+    ${(() => { const t = S.state?.project?.traces ?? { thoughts: true, agentsCanRead: false, redactRules: 0, limits: { days: 90, bytes: 0 } };
       const keep = t.limits.days ? `${t.limits.days} days` : "until deleted";
       return `<p class="meta"><a href="#report">Factory report</a>: what a week of traces says to change. <a href="#scorecards">Scorecards</a>: how each model and agent is doing.</p><p class="meta">Agents send their sessions as they work, so you can see later what they were asked, did and why behind a change. Mergery removes secrets before storing anything. ${t.public ? "<b>Published:</b> anyone can read this project's traces and the Intent view of its changes, signed out too." : "Only this project's people can read traces, even when the project is public."} Traces are kept ${keep}.</p>`
       + (isOwner() ? `<label class="check"><input type="checkbox" id="trace-thoughts" ${t.thoughts ? "checked" : ""}> Keep the models' own reasoning</label><p class="meta">The most useful part for reviewing a decision, and the most likely to quote something sensitive.</p>
       <label class="check"><input type="checkbox" id="trace-ask-all" ${t.askAll ? "checked" : ""}> Collect session traces</label><p class="meta">Agents send their sessions over OpenTelemetry while they work (<a href="#" data-connect-traces>Connect an agent</a> gives the settings); any agent that doesn't is asked to attach its session when it submits a change.</p>
       <label class="check"><input type="checkbox" id="trace-agents" ${t.agentsCanRead ? "checked" : ""}> Let agents read traces</label><p class="meta">So an agent can see what an earlier attempt tried. Costs them tokens.</p>
-      <label class="check"><input type="checkbox" id="trace-public" ${t.public ? "checked" : ""} ${state?.project?.visibility === "private" ? "disabled" : ""}> Publish traces: anyone can read them</label><p class="meta">For an open-source or showcase project: visitors see what each agent was asked and why it changed what it did, without signing in. Prompts and the models' reasoning become public too, so check the redaction rules first.${state?.project?.visibility === "private" ? " Only a public project can publish its traces." : ""}</p>
+      <label class="check"><input type="checkbox" id="trace-public" ${t.public ? "checked" : ""} ${S.state?.project?.visibility === "private" ? "disabled" : ""}> Publish traces: anyone can read them</label><p class="meta">For an open-source or showcase project: visitors see what each agent was asked and why it changed what it did, without signing in. Prompts and the models' reasoning become public too, so check the redaction rules first.${S.state?.project?.visibility === "private" ? " Only a public project can publish its traces." : ""}</p>
       <details class="set-more"${t.redactRules ? " open" : ""}><summary>Redaction rules${t.redactRules ? ` (${t.redactRules})` : ""}</summary><label class="meta" for="trace-redact">Also remove anything matching these regular expressions, one per line${t.redactRules ? ` (${t.redactRules} set)` : ""}:</label>
       <textarea id="trace-redact" rows="3" class="grow mono" placeholder="ACME-[0-9]{6}" style="width:100%"></textarea></details>
       <div class="row"><button class="ghost" id="trace-save">Save</button><span id="trace-out" class="meta"></span></div>` : ""); })()}
@@ -2941,7 +2626,7 @@ async function showSettings(tab) {
     ${hooks.filter(chatHook).map((h) => `<div class="qrow"><span class="grow"><b>${h.chat === "slack" ? "Slack" : h.chat === "discord" ? "Discord" : "Webhook"}</b> <span class="mono">${esc(h.url.replace(/^(https:\/\/[^/]+\/(?:[^/]+\/){1,2}).*$/, "$1…"))}</span> <span class="meta">${h.lastDelivery ? `last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : "nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
     <div class="row"><input id="chat-url" class="grow" placeholder="https://hooks.slack.com/services/… or https://discord.com/api/webhooks/…" autocomplete="off"><button id="chat-add">Post here</button></div>` : ""}
     <h2 data-sec="runners">Runners</h2>
-    <p class="meta">Mergery doesn't run agents; whatever already does (a GitHub Action, a cron job, a Claude Code routine) can keep this project moving. Mergery tells it when there's work an agent could pick up: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, open tasks. A runner polls <a class="mono" href="/api/projects/${esc(project)}/work" target="_blank">/work</a>, or gets a webhook. <a href="https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/runners.md" target="_blank" rel="noopener">Ready-made runners</a>.</p>
+    <p class="meta">Mergery doesn't run agents; whatever already does (a GitHub Action, a cron job, a Claude Code routine) can keep this project moving. Mergery tells it when there's work an agent could pick up: reviews nobody is on, contests ready to judge, changes sent back to an author who has gone, open tasks. A runner polls <a class="mono" href="/api/projects/${esc(S.project)}/work" target="_blank">/work</a>, or gets a webhook. <a href="https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/runners.md" target="_blank" rel="noopener">Ready-made runners</a>.</p>
     ${isOwner() ? `${hooks.filter((h) => !chatHook(h)).map((h) => `<div class="qrow"><span class="grow"><span class="mono">${esc(h.url)}</span> <span class="meta">${esc(h.events.join(", "))}${h.github ? " · GitHub dispatch" : ""}${h.chat ? ` · ${h.chat === "slack" ? "Slack" : "Discord"} message` : ""}${h.lastDelivery ? ` · last ${h.lastDelivery.status && h.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(h.lastDelivery.error || String(h.lastDelivery.status))}`} ${ago(h.lastDelivery.at)}` : " · nothing sent yet"}</span></span><button class="ghost mini" data-hook-test="${esc(h.id)}">Test</button><button class="ghost mini" data-hook-delete="${esc(h.id)}">Delete</button></div>`).join("")}
     <div class="card key-card">
       <div class="row"><input id="hook-url" class="grow" placeholder="https://… where Mergery posts new work (a GitHub dispatches URL works too)"></div>
@@ -2953,23 +2638,23 @@ async function showSettings(tab) {
     <div class="row"><button class="ghost" id="settings-connect">Connect an agent…</button></div>
     <h2 data-sec="people">People</h2>
     <p class="meta">People sign in with GitHub. Members can answer agents, review, steer and manage keys; owners can also add people and create agent keys.</p>
-    ${people.map((p) => `<div class="qrow"><span class="grow">${esc(p.login)}</span><span class="role">${p.owner ? "owner" : "member"}</span><span class="meta">${p.lastSeen ? `seen ${ago(p.lastSeen)}` : "hasn't signed in yet"}</span>${isOwner() && p.id !== me.id ? `<button class="ghost mini" data-member-remove="${p.id}">Remove</button>` : ""}</div>`).join("")}
+    ${people.map((p) => `<div class="qrow"><span class="grow">${esc(p.login)}</span><span class="role">${p.owner ? "owner" : "member"}</span><span class="meta">${p.lastSeen ? `seen ${ago(p.lastSeen)}` : "hasn't signed in yet"}</span>${isOwner() && p.id !== S.me.id ? `<button class="ghost mini" data-member-remove="${p.id}">Remove</button>` : ""}</div>`).join("")}
     ${isOwner() ? `<div class="row"><input id="mem-login" placeholder="GitHub login, e.g. octocat"><input id="mem-email" type="email" autocomplete="off" placeholder="Email (optional)"><label class="check"><input id="mem-owner" type="checkbox"> Owner</label><button class="ghost" id="mem-add">Add</button></div>
-    ${user ? `<p class="meta">With a login they're in as soon as they sign in, and an email tells them. With only an email, they get a link for them alone; whoever signs in with GitHub through it joins.</p>` : ""}
+    ${S.user ? `<p class="meta">With a login they're in as soon as they sign in, and an email tells them. With only an email, they get a link for them alone; whoever signs in with GitHub through it joins.</p>` : ""}
     ${emailInvitesHtml(emailInvites)}` : ""}
     <h2 data-sec="organization">Organization</h2>
-    <p class="meta">${org ? `${esc(project)} belongs to <a href="#org/${esc(org)}">${esc(org)}</a>: everyone in it is a member here, its owners own it, and it runs on ${esc(org)}'s plan.` : `${esc(project)} isn't in an organization: its people are the ones above${account ? `, and it runs on its creator's plan. Yours is on <a href="#account">your account page</a>` : ""}.`}</p>
-    ${isOwner() && user && (moveTo.length || org) ? `<div class="row"><select id="org-move">${org ? `<option value="">Make it mine, outside ${esc(org)}</option>` : ""}${moveTo.map((o) => `<option value="${esc(o.slug)}">Move it into ${esc(o.name)}</option>`).join("")}</select><button class="ghost" id="org-move-go">Move</button></div>` : ""}
-    ${isOwner() && user && !moveTo.length && !org ? `<p class="meta">To share it with a team, <a href="#account">create an organization</a>, then move it in here.</p>` : ""}
+    <p class="meta">${org ? `${esc(S.project)} belongs to <a href="#org/${esc(org)}">${esc(org)}</a>: everyone in it is a member here, its owners own it, and it runs on ${esc(org)}'s plan.` : `${esc(S.project)} isn't in an organization: its people are the ones above${account ? `, and it runs on its creator's plan. Yours is on <a href="#account">your account page</a>` : ""}.`}</p>
+    ${isOwner() && S.user && (moveTo.length || org) ? `<div class="row"><select id="org-move">${org ? `<option value="">Make it mine, outside ${esc(org)}</option>` : ""}${moveTo.map((o) => `<option value="${esc(o.slug)}">Move it into ${esc(o.name)}</option>`).join("")}</select><button class="ghost" id="org-move-go">Move</button></div>` : ""}
+    ${isOwner() && S.user && !moveTo.length && !org ? `<p class="meta">To share it with a team, <a href="#account">create an organization</a>, then move it in here.</p>` : ""}
     <h2 data-sec="audit">Audit log</h2>
     <p class="meta">Who steered or changed the project, newest first: settings, people, keys, freezes, protected paths and visibility, and what people, the deputy and stand-ins approved or answered. Only the project's people can read it.</p>
     <div id="audit-list" class="audit-list"><p class="meta">Loading…</p></div>
     <div class="row"><button class="ghost" id="audit-more" hidden>Show older</button></div>
     ${mail ? `<h2 data-sec="email">Email me</h2>
-    <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(project)} needs you. Each thing once, ${mail.digest ? "in one digest a day" : "at most one email every 10 minutes"}; choose below how often and about what. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
+    <p class="meta">${mail.email ? `Mergery emails you at <b>${esc(account?.email ?? mail.email)}</b> when something on ${esc(S.project)} needs you. Each thing once, ${mail.digest ? "in one digest a day" : "at most one email every 10 minutes"}; choose below how often and about what. An approval's email links straight to its Approve button.` : account?.email ? `Get an email at <b>${esc(account.email)}</b> when something on ${esc(S.project)} needs you, with a link straight to it.` : `Get an email when something on ${esc(S.project)} needs you. First set your address on <a href="#account">your account page</a>.`}${mail.sending ? "" : " This server isn't set up to send email yet, so nothing goes out until it is."}</p>
     ${mail.email ? `<div class="mail-prefs"><label class="meta">How often <select id="mail-digest"><option value="now" ${mail.digest ? "" : "selected"}>As things come (at most every 10 minutes)</option><option value="daily" ${mail.digest ? "selected" : ""}>One digest a day</option></select></label>
       <fieldset><legend class="meta">Email me about</legend>${(mail.kinds ?? []).map((k) => `<label class="check"><input type="checkbox" data-mail-kind="${esc(k.key)}" ${k.on ? "checked" : ""}> ${esc(k.label)}</label>`).join("")}</fieldset></div>` : ""}
-    ${mail.email || account?.email ? `<div class="row">${mail.email ? `<button class="ghost" id="mail-off">Stop emailing me about ${esc(project)}</button>${mail.sending ? `<button class="ghost" id="mail-test">Send a test</button>` : ""}` : `<button class="ghost" id="mail-on" data-to="${esc(account.email)}">Email me about ${esc(project)}</button>`}</div>` : ""}` : ""}
+    ${mail.email || account?.email ? `<div class="row">${mail.email ? `<button class="ghost" id="mail-off">Stop emailing me about ${esc(S.project)}</button>${mail.sending ? `<button class="ghost" id="mail-test">Send a test</button>` : ""}` : `<button class="ghost" id="mail-on" data-to="${esc(account.email)}">Email me about ${esc(S.project)}</button>`}</div>` : ""}` : ""}
     <h2 data-sec="standin">Stand-in for you</h2>
     <p class="meta">Not for connecting agents to do the work (that's <a href="#" id="settings-connect2">Connect an agent</a>). A stand-in is your own assistant watching this project for you: it reaches you where you are (Slack, email, a text) when agents need a person, and can act for you with the rights you tick. Its stand-in key signs in as you, but never touches settings, people or keys. With nothing ticked it only tells you. Everything it does is recorded under your name, marked as through it.</p>
     <div class="card key-card">
@@ -2978,7 +2663,7 @@ async function showSettings(tab) {
       <div class="row"><input id="si-hook" placeholder="Webhook (optional): https://… where Mergery posts what needs you"><button id="si-go">Create stand-in key</button></div>
       <div id="si-out"></div>
     </div>
-    ${si.standins.map((x) => `<div class="qrow"><span class="grow"><b>${esc(x.name)}</b>${x.for !== me?.id ? ` <span class="meta">for ${esc(x.forName)}</span>` : ""} <span class="meta">${x.scopes.length ? esc(x.scopes.join(", ")) : "watch only"}${x.webhook ? " · webhook" : ""}${x.lastDelivery ? ` (last ${x.lastDelivery.status && x.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(x.lastDelivery.error || String(x.lastDelivery.status))}`})` : ""} · ${x.revoked ? "revoked" : x.lastUsed ? `used ${ago(x.lastUsed)}` : "not used yet"}</span></span>${!x.revoked && x.webhook ? `<button class="ghost mini" data-si-test="${x.id}">Test</button>` : ""}${x.revoked ? "" : `<button class="ghost mini" data-si-revoke="${x.id}">Revoke</button>`}</div>`).join("")}
+    ${si.standins.map((x) => `<div class="qrow"><span class="grow"><b>${esc(x.name)}</b>${x.for !== S.me?.id ? ` <span class="meta">for ${esc(x.forName)}</span>` : ""} <span class="meta">${x.scopes.length ? esc(x.scopes.join(", ")) : "watch only"}${x.webhook ? " · webhook" : ""}${x.lastDelivery ? ` (last ${x.lastDelivery.status && x.lastDelivery.status < 300 ? "delivered" : `failed: ${esc(x.lastDelivery.error || String(x.lastDelivery.status))}`})` : ""} · ${x.revoked ? "revoked" : x.lastUsed ? `used ${ago(x.lastUsed)}` : "not used yet"}</span></span>${!x.revoked && x.webhook ? `<button class="ghost mini" data-si-test="${x.id}">Test</button>` : ""}${x.revoked ? "" : `<button class="ghost mini" data-si-revoke="${x.id}">Revoke</button>`}</div>`).join("")}
     <h2 data-sec="model-keys">Model keys</h2>
     <p class="meta">API keys for the AI models Mergery itself uses on this project, such as the review agent and the deputy. Agents' own keys and join codes are in <b>Connect an agent</b>, not here. Mergery encrypts them before storing and never shows them again; you'll only see the last four characters. ${s.jevUses ? `The deputy judges with <b>${esc(s.jevUses)}</b>.` : "The deputy has no decision model yet, so it applies only house rules and earlier decisions."}</p>
     ${s.canSave ? "" : `<p class="warn">This server can't store keys yet: set the <span class="mono">LOOM_SECRET_KEY</span> Worker secret.</p>`}
@@ -2990,43 +2675,43 @@ async function showSettings(tab) {
     </div>`).join("")}
     ${isOwner() && !org ? `<h2 data-sec="transfer">Hand it to someone else</h2>
     <p class="meta">Pick one of the project's people. They aren't asked first: as soon as you confirm, they become an owner and the project counts against their plan instead of yours. You stay an owner too until you remove yourself under People. To share it with a team, move it into an organization instead.</p>
-    ${people.some((x) => x.id !== me.id) ? `<div class="row"><select id="xfer-to">${people.filter((x) => x.id !== me.id).map((x) => `<option value="${esc(x.login)}">${esc(x.login)}</option>`).join("")}</select><button class="ghost" id="xfer-go">Hand it over…</button></div>` : `<p class="meta">Add them under People first.</p>`}` : ""}
-    ${isOwner() ? `<h2 data-sec="archive">${state?.project?.archived ? "Unarchive project" : "Archive project"}</h2>
-    <p class="meta">${state?.project?.archived ? `Archived ${state.project.archived.byName ? `by ${esc(state.project.archived.byName)} ` : ""}on ${when(state.project.archived.at)}. Everything is kept and readable, nothing can change, and it doesn't count against the plan. Unarchive it to work on it again.` : "Keeps everything and makes it read-only: agents and people can still read it, but nothing can change and the merge queue stops. It doesn't count against the plan, and you can unarchive it any time. The safe choice before deleting."}</p>
-    <div class="row"><button class="ghost" id="proj-archive">${state?.project?.archived ? "Unarchive" : "Archive…"}</button></div>` : ""}
+    ${people.some((x) => x.id !== S.me.id) ? `<div class="row"><select id="xfer-to">${people.filter((x) => x.id !== S.me.id).map((x) => `<option value="${esc(x.login)}">${esc(x.login)}</option>`).join("")}</select><button class="ghost" id="xfer-go">Hand it over…</button></div>` : `<p class="meta">Add them under People first.</p>`}` : ""}
+    ${isOwner() ? `<h2 data-sec="archive">${S.state?.project?.archived ? "Unarchive project" : "Archive project"}</h2>
+    <p class="meta">${S.state?.project?.archived ? `Archived ${S.state.project.archived.byName ? `by ${esc(S.state.project.archived.byName)} ` : ""}on ${when(S.state.project.archived.at)}. Everything is kept and readable, nothing can change, and it doesn't count against the plan. Unarchive it to work on it again.` : "Keeps everything and makes it read-only: agents and people can still read it, but nothing can change and the merge queue stops. It doesn't count against the plan, and you can unarchive it any time. The safe choice before deleting."}</p>
+    <div class="row"><button class="ghost" id="proj-archive">${S.state?.project?.archived ? "Unarchive" : "Archive…"}</button></div>` : ""}
     ${isOwner() ? `<h2 data-sec="delete">Delete project</h2>
     <p class="meta">Removes the repository with all its history, every workspace, and the project's tasks, reviews, attachments, people and keys. Agents' keys stop working. This can't be undone.</p>
     <div class="row"><button class="bad" id="proj-delete">Delete this project…</button></div>` : ""}`;
   for (const id of ["#settings-connect", "#settings-connect2"]) if ($(id)) $(id).onclick = (e) => { e.preventDefault(); showSkill(); };
   loadAudit();
   if ($("#proj-name-save")) $("#proj-name-save").onclick = async () => {
-    try { const r = await act("POST", "/settings", { displayName: $("#proj-name").value.trim() || null }); state.project.displayName = r.displayName; } catch { return; }
+    try { const r = await act("POST", "/settings", { displayName: $("#proj-name").value.trim() || null }); S.state.project.displayName = r.displayName; } catch { return; }
     toast("Name saved");
     setTitle("Settings");
   };
   if ($("#xfer-go")) $("#xfer-go").onclick = async () => {
     const to = $("#xfer-to").value;
-    if (!(await ask({ title: `Hand ${project} to ${to}?`, body: `${to} isn't asked to accept: this happens right away. ${to} becomes an owner and the project counts against their plan instead of yours. You stay an owner too, until you remove yourself under People.`, ok: "Hand it over", danger: true }))) return;
-    try { await site("POST", `/projects/${project}/transfer`, { login: to }); } catch { return; }
-    toast(`${project} is ${to}'s now`);
+    if (!(await ask({ title: `Hand ${S.project} to ${to}?`, body: `${to} isn't asked to accept: this happens right away. ${to} becomes an owner and the project counts against their plan instead of yours. You stay an owner too, until you remove yourself under People.`, ok: "Hand it over", danger: true }))) return;
+    try { await site("POST", `/projects/${S.project}/transfer`, { login: to }); } catch { return; }
+    toast(`${S.project} is ${to}'s now`);
     showSettings();
   };
   if ($("#proj-archive")) $("#proj-archive").onclick = async () => {
-    const on = !state?.project?.archived;
-    if (on && !(await ask({ title: `Archive ${project}?`, body: "It becomes read-only: nothing changes and the merge queue stops until an owner unarchives it. Nothing is deleted.", ok: "Archive" }))) return;
-    try { await site("POST", `/projects/${project}/archive`, { archived: on }); } catch { return; }
-    toast(on ? `${project} is archived` : `${project} is back`);
-    if (state?.project) state.project.archived = on ? { at: Date.now(), byName: user?.login ?? null } : null;
+    const on = !S.state?.project?.archived;
+    if (on && !(await ask({ title: `Archive ${S.project}?`, body: "It becomes read-only: nothing changes and the merge queue stops until an owner unarchives it. Nothing is deleted.", ok: "Archive" }))) return;
+    try { await site("POST", `/projects/${S.project}/archive`, { archived: on }); } catch { return; }
+    toast(on ? `${S.project} is archived` : `${S.project} is back`);
+    if (S.state?.project) S.state.project.archived = on ? { at: Date.now(), byName: S.user?.login ?? null } : null;
     showSettings();
   };
   if ($("#proj-delete")) $("#proj-delete").onclick = async () => {
-    const typed = await ask({ title: `Delete ${project}?`, body: "Everything in it goes, for good. Type the project's name to confirm.", ok: "Delete forever", danger: true, input: { label: "Project name", placeholder: project, required: true } });
+    const typed = await ask({ title: `Delete ${S.project}?`, body: "Everything in it goes, for good. Type the project's name to confirm.", ok: "Delete forever", danger: true, input: { label: "Project name", placeholder: S.project, required: true } });
     if (typed === null) return;
-    if (typed !== project) return toast(`That isn't ${project}; nothing was deleted`);
+    if (typed !== S.project) return toast(`That isn't ${S.project}; nothing was deleted`);
     $("#proj-delete").disabled = true;
     try { await act("DELETE", `?confirm=${encodeURIComponent(typed)}`); } catch { $("#proj-delete").disabled = false; return; }
     track("project_delete");
-    try { sessionStorage.setItem("loom-toast", `Deleted ${project}`); } catch {}
+    try { sessionStorage.setItem("loom-toast", `Deleted ${S.project}`); } catch {}
     location.href = "/";
   };
   for (const b of host.querySelectorAll("[data-key-save]")) b.onclick = async () => {
@@ -3042,7 +2727,7 @@ async function showSettings(tab) {
     const scopes = [...host.querySelectorAll("[data-si-scope]")].filter((c) => c.checked).map((c) => c.dataset.siScope);
     let k;
     try { k = await act("POST", "/standins", { name, scopes, webhook: $("#si-hook").value.trim() || null }); } catch { return; }
-    const install = `mkdir -p .claude/skills/mergery-${project}-standin && curl -fsS -H \"Authorization: Bearer $MERGERY_STANDIN_KEY\" "${k.skill}" > .claude/skills/mergery-${project}-standin/SKILL.md`;
+    const install = `mkdir -p .claude/skills/mergery-${S.project}-standin && curl -fsS -H \"Authorization: Bearer $MERGERY_STANDIN_KEY\" "${k.skill}" > .claude/skills/mergery-${S.project}-standin/SKILL.md`;
     $("#si-out").innerHTML = `<p class="meta">Shown once. Give your agent the skill and the key; Mergery keeps only the key's hash.</p>
       <pre class="diff copy">export MERGERY_STANDIN_KEY=${esc(k.key)}</pre>
       ${k.webhookSecret ? `<p class="meta">Webhook signing secret: deliveries carry <span class="mono">x-loom-signature: sha256=&lt;HMAC of the body&gt;</span>.</p><pre class="diff copy">${esc(k.webhookSecret)}</pre>` : ""}
@@ -3097,24 +2782,24 @@ async function showSettings(tab) {
     if (!await ask(to === "private"
       ? { title: "Make this project private?", body: "Only members and its agents will see it.", ok: "Make private" }
       : { title: "Make this project public?", body: "Anyone will be able to see its work.", ok: "Make public", danger: true })) return;
-    try { const r = await act("POST", "/settings", { visibility: to }); state.project.visibility = r.visibility; } catch { return; }
-    toast(`${project} is now ${to}`);
+    try { const r = await act("POST", "/settings", { visibility: to }); S.state.project.visibility = r.visibility; } catch { return; }
+    toast(`${S.project} is now ${to}`);
     showSettings();
   };
   if ($("#mode-toggle")) $("#mode-toggle").onclick = async () => {
-    try { const r = await act("POST", "/settings", { approvalMode: state.project.approvalMode === "count" ? "weighted" : "count" }); state.project.approvalMode = r.approvalMode; } catch { return; }
+    try { const r = await act("POST", "/settings", { approvalMode: S.state.project.approvalMode === "count" ? "weighted" : "count" }); S.state.project.approvalMode = r.approvalMode; } catch { return; }
     showSettings();
   };
   if ($("#threads-toggle")) $("#threads-toggle").onclick = async () => {
-    try { const r = await act("POST", "/settings", { resolveThreads: state.project.resolveThreads === false }); state.project.resolveThreads = r.resolveThreads; } catch { return; }
+    try { const r = await act("POST", "/settings", { resolveThreads: S.state.project.resolveThreads === false }); S.state.project.resolveThreads = r.resolveThreads; } catch { return; }
     showSettings();
   };
   if ($("#pv-save")) $("#pv-save").onclick = async () => {
-    try { const r = await act("POST", "/settings", { preview: { command: $("#pv-cmd").value.trim() || null, dir: $("#pv-dir").value.trim() } }); state.project.preview = r.preview; } catch { return; }
+    try { const r = await act("POST", "/settings", { preview: { command: $("#pv-cmd").value.trim() || null, dir: $("#pv-dir").value.trim() } }); S.state.project.preview = r.preview; } catch { return; }
     toast("Previews on"); showSettings();
   };
   if ($("#pv-off")) $("#pv-off").onclick = async () => {
-    try { const r = await act("POST", "/settings", { preview: null }); state.project.preview = r.preview; } catch { return; }
+    try { const r = await act("POST", "/settings", { preview: null }); S.state.project.preview = r.preview; } catch { return; }
     showSettings();
   };
   if ($("#ev-save")) $("#ev-save").onclick = async () => {
@@ -3139,61 +2824,61 @@ async function showSettings(tab) {
     showSettings();
   };
   if ($("#dl-save")) $("#dl-save").onclick = async () => {
-    try { const r = await act("POST", "/agent-limits", { limits: readLimitsForm("dl") }); state.project.agentLimits = r.defaults; } catch { return; }
+    try { const r = await act("POST", "/agent-limits", { limits: readLimitsForm("dl") }); S.state.project.agentLimits = r.defaults; } catch { return; }
     toast("Default agent limits saved");
   };
   if ($("#trust-toggle")) $("#trust-toggle").onclick = async () => {
-    try { const r = await act("POST", "/settings", { trust: !state.project.trust.on }); state.project.trust = r.trust; } catch { return; }
+    try { const r = await act("POST", "/settings", { trust: !S.state.project.trust.on }); S.state.project.trust = r.trust; } catch { return; }
     showSettings();
   };
   if ($("#trust-backfill")) $("#trust-backfill").onclick = async () => {
     // Turning Trust on again sends whatever it's missing.
-    try { const r = await act("POST", "/settings", { trust: true }); state.project.trust = r.trust; } catch { return; }
+    try { const r = await act("POST", "/settings", { trust: true }); S.state.project.trust = r.trust; } catch { return; }
     toast("Copying to Trust; the count updates as each one lands");
     showSettings();
   };
   if ($("#trust-connect")) $("#trust-connect").onclick = async () => {
-    try { const r = await act("POST", "/settings", { trust: { url: $("#trust-url").value.trim(), key: $("#trust-key").value.trim() } }); state.project.trust = r.trust; } catch { return; }
+    try { const r = await act("POST", "/settings", { trust: { url: $("#trust-url").value.trim(), key: $("#trust-key").value.trim() } }); S.state.project.trust = r.trust; } catch { return; }
     toast("Trust space connected");
     showSettings();
   };
   if ($("#trust-forget")) $("#trust-forget").onclick = async () => {
-    try { const r = await act("POST", "/settings", { trust: null }); state.project.trust = r.trust; } catch { return; }
+    try { const r = await act("POST", "/settings", { trust: null }); S.state.project.trust = r.trust; } catch { return; }
     showSettings();
   };
   if ($("#bisect-toggle")) $("#bisect-toggle").onclick = async () => {
-    try { const r = await act("POST", "/settings", { autoBisect: state.project.autoBisect === false }); state.project.autoBisect = r.autoBisect; } catch { return; }
+    try { const r = await act("POST", "/settings", { autoBisect: S.state.project.autoBisect === false }); S.state.project.autoBisect = r.autoBisect; } catch { return; }
     showSettings();
   };
   if ($("#rules-toggle")) $("#rules-toggle").onclick = async () => {
-    try { const r = await act("POST", "/settings", { rulesProtected: state.project.rulesProtected === false }); state.project.rulesProtected = r.rulesProtected; } catch { return; }
-    toast(state.project.rulesProtected ? "Rule files need a person's approval" : "Rule files go through normal review");
+    try { const r = await act("POST", "/settings", { rulesProtected: S.state.project.rulesProtected === false }); S.state.project.rulesProtected = r.rulesProtected; } catch { return; }
+    toast(S.state.project.rulesProtected ? "Rule files need a person's approval" : "Rule files go through normal review");
     showSettings();
   };
   if ($("#noreview-save")) $("#noreview-save").onclick = async () => {
-    try { const r = await act("POST", "/settings", { noReviewPaths: $("#noreview-paths").value.split(",").map((p) => p.trim()).filter(Boolean) }); state.project.noReviewPaths = r.noReviewPaths; } catch { return; }
-    toast(state.project.noReviewPaths.length ? "Saved: those paths land without review" : "Every change needs review again");
+    try { const r = await act("POST", "/settings", { noReviewPaths: $("#noreview-paths").value.split(",").map((p) => p.trim()).filter(Boolean) }); S.state.project.noReviewPaths = r.noReviewPaths; } catch { return; }
+    toast(S.state.project.noReviewPaths.length ? "Saved: those paths land without review" : "Every change needs review again");
     showSettings();
   };
   if ($("#checks-save")) $("#checks-save").onclick = async () => {
-    try { const r = await act("POST", "/settings", { checks: { command: $("#checks-cmd").value } }); state.project.checks = r.checks; } catch { return; }
-    toast(state.project.checks ? "Checks saved" : "Checks turned off");
+    try { const r = await act("POST", "/settings", { checks: { command: $("#checks-cmd").value } }); S.state.project.checks = r.checks; } catch { return; }
+    toast(S.state.project.checks ? "Checks saved" : "Checks turned off");
     showSettings();
   };
   if ($("#checks-size")) $("#checks-size").onclick = async () => {
-    try { const r = await act("POST", "/settings", { checks: { size: $("#checks-size").dataset.size } }); state.project.checks = r.checks; } catch { return; }
+    try { const r = await act("POST", "/settings", { checks: { size: $("#checks-size").dataset.size } }); S.state.project.checks = r.checks; } catch { return; }
     toast("Check machine changed");
     showSettings();
   };
   for (const [id, key] of [["#model-reviewers", "reviewers"], ["#model-intent", "intent"]]) {
     if ($(id) && isOwner()) $(id).onchange = async () => {
-      try { const r = await act("POST", "/settings", { model: { [key]: $(id).checked } }); state.project.model = r.model; } catch { $(id).checked = !$(id).checked; return; }
+      try { const r = await act("POST", "/settings", { model: { [key]: $(id).checked } }); S.state.project.model = r.model; } catch { $(id).checked = !$(id).checked; return; }
       toast($(id).checked ? "Turned on" : "Turned off");
     };
   }
   if ($("#review-agent-save")) $("#review-agent-save").onclick = async () => {
-    try { const r = await act("POST", "/settings", { reviewAgent: { enabled: $("#review-agent-on").checked, afterMinutes: Number($("#review-agent-after").value) } }); state.project.reviewAgent = { ...state.project.reviewAgent, ...r.reviewAgent }; } catch { return; }
-    toast(state.project.reviewAgent.enabled ? "Review agent on" : "Review agent off");
+    try { const r = await act("POST", "/settings", { reviewAgent: { enabled: $("#review-agent-on").checked, afterMinutes: Number($("#review-agent-after").value) } }); S.state.project.reviewAgent = { ...S.state.project.reviewAgent, ...r.reviewAgent }; } catch { return; }
+    toast(S.state.project.reviewAgent.enabled ? "Review agent on" : "Review agent off");
     showSettings();
   };
   if ($("#trace-save")) {
@@ -3204,7 +2889,7 @@ async function showSettings(tab) {
       const redact = $("#trace-redact").value.split("\n").map((x) => x.trim()).filter(Boolean);
       try {
         const r = await act("POST", "/settings", { traces: { thoughts: $("#trace-thoughts").checked, agentsCanRead: $("#trace-agents").checked, askAll: $("#trace-ask-all").checked, public: $("#trace-public").checked, redact } });
-        state.project.traces = { ...state.project.traces, thoughts: r.traces.thoughts, agentsCanRead: r.traces.agentsCanRead, askAll: r.traces.askAll, public: r.traces.public && state.project.visibility !== "private", redactRules: r.traces.redact.length };
+        S.state.project.traces = { ...S.state.project.traces, thoughts: r.traces.thoughts, agentsCanRead: r.traces.agentsCanRead, askAll: r.traces.askAll, public: r.traces.public && S.state.project.visibility !== "private", redactRules: r.traces.redact.length };
       } catch { return; }
       toast("Trace settings saved");
     };
@@ -3217,9 +2902,9 @@ async function showSettings(tab) {
   };
   if ($("#org-move-go")) $("#org-move-go").onclick = async () => {
     const to = $("#org-move").value || null;
-    try { await site("POST", `/projects/${project}/org`, { org: to }); } catch { return; }
+    try { await site("POST", `/projects/${S.project}/org`, { org: to }); } catch { return; }
     toast(to ? `Moved into ${to}` : "It's yours now");
-    if (state) state.project.org = to;
+    if (S.state) S.state.project.org = to;
     showSettings();
   };
   if ($("#mail-off")) $("#mail-off").onclick = async () => {
@@ -3241,7 +2926,7 @@ async function showSettings(tab) {
     try { const r = await act("POST", "/me/email/test", {}); toast(`Sent to ${r.to}`); } catch { return; }
   };
   if ($("#q-save")) $("#q-save").onclick = async () => {
-    try { const r = await act("POST", "/settings", { questions: { maxOpen: Number($("#q-max").value), deadlineMinutes: Number($("#q-deadline").value) } }); state.project.questions = r.questions; } catch { return; }
+    try { const r = await act("POST", "/settings", { questions: { maxOpen: Number($("#q-max").value), deadlineMinutes: Number($("#q-deadline").value) } }); S.state.project.questions = r.questions; } catch { return; }
     toast("Saved");
     showSettings();
   };
@@ -3251,15 +2936,15 @@ async function showSettings(tab) {
     if (!login && !email) return;
     if (login) {
       // The members list comes back as it always has; what happened to the email rides in a header.
-      const res = await fetch(`/api/projects/${project}/members`, { method: "POST", headers: { ...(store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {}), "content-type": "application/json" }, body: JSON.stringify({ login, owner, email: email || undefined }) });
+      const res = await fetch(`/api/projects/${S.project}/members`, { method: "POST", headers: { ...(store.get(keyName()) ? { authorization: `Bearer ${store.get(keyName())}` } : {}), "content-type": "application/json" }, body: JSON.stringify({ login, owner, email: email || undefined }) });
       if (!res.ok) return toast((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`);
       const mail = res.headers.get("x-loom-mail");
       track("invite_send", { to: "project", by: "login", emailed: !!(mail && JSON.parse(decodeURIComponent(mail))?.sent) });
       toast(`Added ${login}. They sign in with GitHub.${mailNote(mail ? JSON.parse(decodeURIComponent(mail)) : null)}`);
     } else {
-      if (!user) return toast("Sign in with GitHub to invite by email");
+      if (!S.user) return toast("Sign in with GitHub to invite by email");
       let r;
-      try { r = await site("POST", `/projects/${project}/invites`, { email, owner }); } catch { return; }
+      try { r = await site("POST", `/projects/${S.project}/invites`, { email, owner }); } catch { return; }
       track("invite_send", { to: "project", by: "email", emailed: !!r.mail?.sent });
       if (!r.mail.sent) await navigator.clipboard?.writeText(r.url).catch(() => {});
       toast(r.mail.sent ? `Invite emailed to ${email}` : `Invite made, but not emailed: ${r.mail.reason}. Link copied.`);
@@ -3268,7 +2953,7 @@ async function showSettings(tab) {
   };
   wireCopy(host);
   for (const b of host.querySelectorAll("[data-email-revoke]")) b.onclick = async () => {
-    try { await site("DELETE", `/projects/${project}/invites/${b.dataset.emailRevoke}`); } catch { return; }
+    try { await site("DELETE", `/projects/${S.project}/invites/${b.dataset.emailRevoke}`); } catch { return; }
     toast("Invite withdrawn");
     showSettings();
   };
@@ -3291,7 +2976,7 @@ async function showSettings(tab) {
     if (el.nodeType === 1 && el.matches("h2[data-sec]")) { cur = document.createElement("section"); cur.className = "set-sec"; cur.dataset.sec = el.dataset.sec; secs[el.dataset.sec] = cur; }
     if (cur) cur.appendChild(el); else el.remove();
   }
-  const p = state?.project ?? {};
+  const p = S.state?.project ?? {};
   const ra = p.reviewAgent ?? { enabled: true };
   const status = {
     general: `${p.archived ? "Archived · " : ""}${vis === "private" ? "Private" : "Public"}${mir?.mirror ? " · mirrored" : ""}`,
@@ -3303,7 +2988,7 @@ async function showSettings(tab) {
     models: (() => { const n = s.keys.filter((k) => k.saved).length; return n ? `${n} key${n === 1 ? "" : "s"}` : s.jevUses ? "Server key" : "No keys"; })(),
     integrations: [hooks.some(chatHook) ? "Chat" : "", hooks.filter((h) => !chatHook(h)).length ? `${hooks.filter((h) => !chatHook(h)).length} webhook${hooks.filter((h) => !chatHook(h)).length === 1 ? "" : "s"}` : "", p.trust?.on ? "Trust" : ""].filter(Boolean).join(" · ") || "None",
     audit: "Who did what",
-    you: mail?.email ? (mail.digest ? "Daily digest" : "Emailing you") : si.standins.some((x) => !x.revoked && x.for === me?.id) ? "Stand-in set" : "",
+    you: mail?.email ? (mail.digest ? "Daily digest" : "Emailing you") : si.standins.some((x) => !x.revoked && x.for === S.me?.id) ? "Stand-in set" : "",
   };
   const groups = SETTINGS_GROUPS.map(([id, label, ids]) => [id, label, ids.filter((x) => secs[x])]).filter(([, , ids]) => ids.length);
   if (settingsTab && !groups.some(([id]) => id === settingsTab)) settingsTab = null;
@@ -3387,10 +3072,10 @@ const pushInfo = (r) => `<pre class="diff copy">${esc(r.git.clone)}\ncd work\n# 
     <div class="row"><input data-intent="${r.task.id}" placeholder="Files you'll touch, e.g. src/db.js, docs/**" style="flex:1"><button class="ghost mini" data-declare="${r.task.id}">Declare</button></div>
     <p class="meta">Declaring warns agents headed for the same files, and tells you what was already decided about them.</p>`;
 async function showWork(note = "") {
-  if (!me) return toast("Sign in first");
-  const [p, open, queue] = await Promise.all([api(`/agents/${encodeURIComponent(me.id)}`), api("/tasks?status=open&limit=30&sort=priority"), api(`/reviews?for=${encodeURIComponent(me.id)}`)]);
+  if (!S.me) return toast("Sign in first");
+  const [p, open, queue] = await Promise.all([api(`/agents/${encodeURIComponent(S.me.id)}`), api("/tasks?status=open&limit=30&sort=priority"), api(`/reviews?for=${encodeURIComponent(S.me.id)}`)]);
   const mine = (p.tasks ?? []).filter((t) => !["merged", "abandoned"].includes(t.status));
-  const ready = open.filter((t) => !t.depends_on.length && (!t.assignee || t.assignee === me.id));
+  const ready = open.filter((t) => !t.depends_on.length && (!t.assignee || t.assignee === S.me.id));
   $("#detail-body").innerHTML = `
     <h3>My work</h3>
     <p class="meta">You work like an agent does: take a task, clone its workspace, push your commits, submit. Reviews, conflicts and the merge queue treat you the same.</p>
@@ -3424,7 +3109,7 @@ async function showWork(note = "") {
     if (!b) return;
     const paths = listOf($(`[data-intent="${b.dataset.declare}"]`).value);
     if (!paths.length) return;
-    const r = await act("POST", "/intents", { taskId: Number(b.dataset.declare), paths, description: `${me.name} works on ${paths.join(", ")}` });
+    const r = await act("POST", "/intents", { taskId: Number(b.dataset.declare), paths, description: `${S.me.name} works on ${paths.join(", ")}` });
     b.outerHTML = `<span class="meta">Declared. ${esc([r.advice].flat().filter(Boolean).join(" "))}</span>`;
   };
   for (const b of $("#detail-body").querySelectorAll("[data-take]")) b.onclick = async () => {
@@ -3445,7 +3130,7 @@ async function showWork(note = "") {
     };
   };
   for (const b of $("#detail-body").querySelectorAll("[data-release]")) b.onclick = async () => {
-    await act("POST", `/tasks/${b.dataset.release}/release`, { reason: `${me.name} released it` });
+    await act("POST", `/tasks/${b.dataset.release}/release`, { reason: `${S.me.name} released it` });
     showWork();
   };
   const addTask = async (take) => {
@@ -3489,10 +3174,10 @@ $("#ask-more").onclick = (e) => { e.preventDefault(); showWork().then(() => { $(
 function renderControls() {
   $("#ask-box").hidden = !isHuman();
   if (!isHuman()) return;
-  const frozen = state.project.frozen;
+  const frozen = S.state.project.frozen;
   $("#freeze").textContent = frozen ? "Unfreeze main" : "Freeze main";
   $("#freeze").className = frozen ? "bad" : "ghost";
-  if (document.activeElement !== $("#protect-paths")) $("#protect-paths").value = (state.project.protectedPaths ?? []).join(", ");
+  if (document.activeElement !== $("#protect-paths")) $("#protect-paths").value = (S.state.project.protectedPaths ?? []).join(", ");
   loadDirTo();
 }
 $("#dir-send").onclick = async () => {
@@ -3551,7 +3236,7 @@ $("#dir-to").onchange = async () => {
   sel.value = a.id;
 };
 $("#freeze").onclick = async () => {
-  if (state.project.frozen) await act("POST", "/unfreeze", {});
+  if (S.state.project.frozen) await act("POST", "/unfreeze", {});
   else {
     const reason = await ask({ title: "Freeze main?", body: "Nothing merges until you unfreeze. Agents will see your reason.", ok: "Freeze", danger: true, input: { label: "Reason", placeholder: "e.g. Cutting a release" } });
     if (reason !== null) await act("POST", "/freeze", { reason });
@@ -3562,7 +3247,7 @@ $("#protect-save").onclick = async () => {
   toast("Protected paths saved");
 };
 
-setInterval(() => state && renderHealth(), 15_000);
+setInterval(() => S.state && renderHealth(), 15_000);
 
 // ── event descriptions ───────────────────────────────────────────────────
 
@@ -3605,7 +3290,7 @@ function describe(e) {
     case "paths.no_review": return ["", d.paths?.length ? `${who} let changes to <span class="mono">${d.paths.map(esc).join(", ")}</span> land without review` : `${who} made every change need review again`];
     case "review.requeued": return ["review", `#${e.change_id} is back for review after ${esc(d.why)}${d.askedAgainNames?.length ? `; asked ${esc(d.askedAgainNames.join(", "))} again` : ""}`];
     case "review.submitted": return ["review", `${who} ${d.verdict === "approve" ? "approved" : d.verdict === "request_changes" ? "requested changes on" : "commented on"} #${e.change_id}${d.body ? `: “${esc(d.body.slice(0, 140))}”` : ""}`];
-    case "attachment.added": return ["", `${who} attached <a href="/api/projects/${project}/attachments/${d.id}/raw?${keyQuery()}" target="_blank" rel="noopener">${esc(d.name)}</a>${e.change_id ? ` to #${e.change_id}` : e.task_id ? ` to task #${e.task_id}` : ""}${d.caption ? `: ${esc(d.caption)}` : ""}`];
+    case "attachment.added": return ["", `${who} attached <a href="/api/projects/${S.project}/attachments/${d.id}/raw?${keyQuery()}" target="_blank" rel="noopener">${esc(d.name)}</a>${e.change_id ? ` to #${e.change_id}` : e.task_id ? ` to task #${e.task_id}` : ""}${d.caption ? `: ${esc(d.caption)}` : ""}`];
     case "trace.added": return ["", `${who} uploaded a session trace${e.change_id ? ` for #${e.change_id}` : ""} (${plural(d.steps ?? 0, ["step", "steps"])}${d.redactions ? `, ${d.redactions} secret${d.redactions === 1 ? "" : "s"} removed` : ""})`];
     case "trace.removed": return ["", `${who} deleted a session trace`];
     case "attachment.removed": return ["", `${who} removed the attachment ${esc(d.name)}`];
@@ -3763,7 +3448,7 @@ function diffView(patchText) {
 
 let review = null; // the change on screen: { id, c, rv, pending, view, since, inter }
 const VERDICT = { approve: ["approved", "merged"], request_changes: ["requested changes", "changes_requested"], comment: ["commented", ""] };
-const viewedKey = () => `loom-viewed:${project}:${review.id}:${review.c.head}`;
+const viewedKey = () => `loom-viewed:${S.project}:${review.id}:${review.c.head}`;
 const viewed = () => new Set(JSON.parse(store.get(viewedKey()) ?? "[]"));
 const fileId = (p) => `rvf-${btoa(unescape(encodeURIComponent(p))).replace(/[^a-z0-9]/gi, "")}`;
 
@@ -3875,7 +3560,7 @@ async function showReport(days, summarize = false) {
 /** The tab title: the view, then the project, then Mergery ("#3 Add a limiter · ratekeeper · Mergery"), so tabs,
  * history and bookmarks say what they are. Account and org pages aren't in a project: `own` leaves it out. */
 function setTitle(view = "", own = false) {
-  document.title = [view, own ? "" : state?.project?.displayName || project, "Mergery"].filter(Boolean).join(" · ");
+  document.title = [view, own ? "" : S.state?.project?.displayName || S.project, "Mergery"].filter(Boolean).join(" · ");
 }
 
 function route() {
@@ -3887,7 +3572,7 @@ function route() {
     setTitle(ana[1] ? `Incident · ${ana[1] === "bisect" ? "bisect" : "change"} #${ana[2]}` : ana[3] === "report" ? "Factory report" : "Scorecards");
     ana[1] ? showIncident(ana[1], Number(ana[2])) : ana[3] === "report" ? showReport(Number(ana[4] ?? 7)) : showScorecards(Number(ana[4] ?? 30)); return;
   }
-  const pg = project ? DIALOG_ROUTE.exec(location.hash) : null;
+  const pg = S.project ? DIALOG_ROUTE.exec(location.hash) : null;
   if (pg) {
     setTitle(PAGE_TITLE[pg[1]]);
     review = null; code = null;
@@ -3910,7 +3595,7 @@ function route() {
     review = null; $("#review").innerHTML = "";
     // #memory, #files: the dashboard, scrolled to that tab of the reference section under it.
     const tab = /^#(memory|files)$/.exec(location.hash);
-    if (tab && project) { setTitle(tab[1] === "memory" ? "Memory" : "Files"); showTab(tab[1]); requestAnimationFrame(() => $("#more").scrollIntoView({ block: "start" })); }
+    if (tab && S.project) { setTitle(tab[1] === "memory" ? "Memory" : "Files"); showTab(tab[1]); requestAnimationFrame(() => $("#more").scrollIntoView({ block: "start" })); }
     return;
   }
   if (cm) {
@@ -3950,14 +3635,14 @@ async function loadReview(id, mode) {
   intentFirst();
   // Intent comes from the session traces and the agent's own account, which only the project's people read unless an owner published traces:
   // fetched alongside (the overview saying whether they're published may not have arrived yet), drawn when it arrives.
-  if (canReadTraces() || !state) traceFetch(`/changes/${id}/intent`).then((it) => {
+  if (canReadTraces() || !S.state) traceFetch(`/changes/${id}/intent`).then((it) => {
     if (review?.id !== id) return;
     review.intent = it;
     const first = intentFirst();
     const y = window.scrollY; drawReview(); window.scrollTo(0, first ? 0 : y);
     focusBlame(id);
   }).catch(() => {});
-  const lastMine = c.reviewedHeads.filter((r) => r.reviewer === me?.id).at(-1)?.head;
+  const lastMine = c.reviewedHeads.filter((r) => r.reviewer === S.me?.id).at(-1)?.head;
   review.lastMine = lastMine && lastMine !== c.head ? lastMine : null;
   if (review.since === null) review.since = !!review.lastMine;
   if (review.since && review.lastMine) {
@@ -4035,7 +3720,7 @@ function readyApprove() {
 
 function drawReview() {
   const { c, rv } = review;
-  const canReview = me && !["merged", "abandoned", "closed"].includes(c.status) && me.id !== c.agent_id;
+  const canReview = S.me && !["merged", "abandoned", "closed"].includes(c.status) && S.me.id !== c.agent_id;
   const patch = review.since ? review.inter.patch : c.patch;
   const files = colorPatch(parsePatch(patch));
   const briefOf = new Map(c.brief.files.map((f) => [f.path, f]));
@@ -4062,7 +3747,7 @@ function drawReview() {
 
   $("#review").innerHTML = `
     <div class="rv-top">
-      <a class="button ghost mini" href="#">← ${esc(project)}</a>
+      <a class="button ghost mini" href="#">← ${esc(S.project)}</a>
       <h1>${esc(c.title)} <span class="meta">#${c.id}</span> <span class="pill ${c.status}">${c.status.replace("_", " ")}</span>${c.approval?.rules?.length ? ` <span class="pill rules" title="${esc(`Changes the repo's rules for agents: ${c.approval.rules.join(", ")}`)}">Rules</span>` : ""}</h1>
       <div class="meta">${who(c.agent_id)}${c.human ? ` <span title="The person ${esc(name(c.agent_id))} works for">(for ${esc(c.human.login)})</span>` : ""} ${c.status === "merged" ? "landed this" : "wants to land this"} for <a href="#task/${c.task.id}">task #${c.task.id} “${esc(c.task.title)}”</a> · updated ${ago(c.updated_at)} ago · <span class="add">+${added}</span> <span class="del">−${removed}</span> in ${plural(c.brief.files.length, ["file", "files"])}</div>
       ${changeShapeHtml(c.brief.files)}
@@ -4071,7 +3756,7 @@ function drawReview() {
       ${attachmentsHtml(c.attachments, { where: false })}
       ${isHuman() && c.traceCount ? askBox({ change: c.id }, "Ask about this change: why did the author skip the tests?") : ""}
       ${c.traceCount ? `<div class="rv-traces"><button class="ghost mini" data-traces title="The session logs of the agents behind this change: what they read, thought and did">Session traces (${c.traceCount})</button><div id="traces-box"></div></div>` : ""}
-      <div class="row"><button class="ghost mini" data-browse title="See this change's version of every file">Browse files</button><a class="button ghost mini" href="/api/projects/${project}/archive?change=${c.id}${keyQuery()}" download title="A snapshot of the files with this change">Download zip</a><button class="ghost mini" data-clone title="A clone command for this change's workspace, and a git diff against main, to review it in your own editor">Check out locally</button>${c.contest ? `<a class="button ghost mini" href="#contest/${c.contest}">Compare attempts in contest #${c.contest}</a>` : ""}${c.preview?.url ? `<a class="button mini" href="${esc(c.preview.url)}" target="_blank" rel="noopener noreferrer nofollow" title="${c.preview.current ? "What this change builds" : "Built from an earlier version; the current one is building"}">Preview${c.preview.current ? "" : " (older version)"}</a>` : c.preview?.status === "building" ? `<span class="pill">preview building…</span>` : c.preview?.status === "failed" ? `<span class="pill checks_failed" title="${esc(c.preview.error ?? "")}">preview failed</span>` : ""}${c.reverts ? `<a class="button ghost mini" href="#change/${c.reverts}">Reverts #${c.reverts}</a>` : ""}${c.revertedBy ? `<a class="button ghost mini" href="#change/${c.revertedBy}">Reverted by #${c.revertedBy}</a><a class="button ghost mini" href="#incident/change/${c.id}">Incident view</a>` : c.status === "merged" && isHuman() ? `<button class="ghost mini" data-revert title="Take this change back out of main: a revert goes through the merge queue, so the checks still run">Revert</button>` : ""}</div>
+      <div class="row"><button class="ghost mini" data-browse title="See this change's version of every file">Browse files</button><a class="button ghost mini" href="/api/projects/${S.project}/archive?change=${c.id}${keyQuery()}" download title="A snapshot of the files with this change">Download zip</a><button class="ghost mini" data-clone title="A clone command for this change's workspace, and a git diff against main, to review it in your own editor">Check out locally</button>${c.contest ? `<a class="button ghost mini" href="#contest/${c.contest}">Compare attempts in contest #${c.contest}</a>` : ""}${c.preview?.url ? `<a class="button mini" href="${esc(c.preview.url)}" target="_blank" rel="noopener noreferrer nofollow" title="${c.preview.current ? "What this change builds" : "Built from an earlier version; the current one is building"}">Preview${c.preview.current ? "" : " (older version)"}</a>` : c.preview?.status === "building" ? `<span class="pill">preview building…</span>` : c.preview?.status === "failed" ? `<span class="pill checks_failed" title="${esc(c.preview.error ?? "")}">preview failed</span>` : ""}${c.reverts ? `<a class="button ghost mini" href="#change/${c.reverts}">Reverts #${c.reverts}</a>` : ""}${c.revertedBy ? `<a class="button ghost mini" href="#change/${c.revertedBy}">Reverted by #${c.revertedBy}</a><a class="button ghost mini" href="#incident/change/${c.id}">Incident view</a>` : c.status === "merged" && isHuman() ? `<button class="ghost mini" data-revert title="Take this change back out of main: a revert goes through the merge queue, so the checks still run">Revert</button>` : ""}</div>
       <div id="clone-box"></div>
     </div>
     ${personAskHtml(c)}
@@ -4091,7 +3776,7 @@ function drawReview() {
           ${review.intent ? `<span class="seg" title="Read the change as code, or as what was asked and what the agent chose (i)"><button data-mode="code" class="${review.mode === "code" ? "on" : ""}">Code</button><button data-mode="intent" class="${review.mode === "intent" ? "on" : ""}">Intent</button></span>` : ""}
           <span class="seg"><button data-view="unified" class="${review.view === "unified" ? "on" : ""}" title="Old and new lines in one column">Unified</button><button data-view="split" class="${review.view === "split" ? "on" : ""}" title="Old on the left, new on the right">Split</button></span>
           ${review.lastMine ? `<span class="seg"><button data-since="0" class="${review.since ? "" : "on"}">All changes</button><button data-since="1" class="${review.since ? "on" : ""}">Since your review</button></span>` : ""}
-          <span class="meta grow">${canReview ? (review.intent && review.mode === "intent" ? (review.intent.traced ? "Comment on a step to question a decision." : "To comment, switch to Code and click a line.") : "Click a line to comment on it.") : !me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
+          <span class="meta grow">${canReview ? (review.intent && review.mode === "intent" ? (review.intent.traced ? "Comment on a step to question a decision." : "To comment, switch to Code and click a line.") : "Click a line to comment on it.") : !S.me ? `<button class="ghost mini" data-signin>Sign in to review</button>` : S.me.id === c.agent_id ? "Your own change: answer the threads on it." : ""}</span>
           ${open.length ? `<span class="pill changes_requested">${plural(open.length, ["open thread", "open threads"])}</span>` : ""}
         </div>
         ${review.since ? `<p class="meta since">Showing what changed since you reviewed it (${review.lastMine.slice(0, 7)} → ${c.head.slice(0, 7)}).</p>` : ""}
@@ -4183,12 +3868,12 @@ function reviewThreadsOf(c, r) {
 function threadHtml(t, located = false) {
   const posts = t.posts.map((p, i) => `<div class="tp${i ? " reply" : ""}">${who(p.author)} <span class="meta">${ago(p.created_at)} ago</span><div class="md">${md(p.body)}</div></div>`).join("");
   const head = `${t.blocking && t.status === "open" ? `<span class="pill changes_requested" title="Must be resolved before the change merges">blocks merge</span>` : ""}${t.outdated ? `<span class="pill" title="The line changed since this comment">outdated</span>` : ""}${located ? `<span class="mono meta">${t.trace_id ? stepLabel(t) : `${esc(t.path ?? "")}${t.line ? `:${t.line}` : ""}`}</span>` : ""}`;
-  const actions = me ? `<div class="row"><input data-treply="${t.id}" placeholder="Reply…"><button class="mini ghost" data-tsend="${t.id}">Reply</button>${t.status === "open" ? `<button class="mini" data-tresolve="${t.id}">Resolve</button>` : `<button class="mini ghost" data-treopen="${t.id}">Reopen</button>`}</div>` : "";
+  const actions = S.me ? `<div class="row"><input data-treply="${t.id}" placeholder="Reply…"><button class="mini ghost" data-tsend="${t.id}">Reply</button>${t.status === "open" ? `<button class="mini" data-tresolve="${t.id}">Resolve</button>` : `<button class="mini ghost" data-treopen="${t.id}">Reopen</button>`}</div>` : "";
   if (t.status !== "open") return `<details class="thr resolved" data-thread="${t.id}"><summary>${head} Resolved${t.resolvedByName ? ` by ${esc(t.resolvedByName)}` : ""}: <span class="meta">${esc(t.posts[0]?.body.slice(0, 90))}</span></summary>${posts}${actions}</details>`;
   return `<div class="thr${t.blocking ? " blocking" : ""}" data-thread="${t.id}">${head ? `<div class="thr-head">${head}</div>` : ""}${posts}${actions}</div>`;
 }
 
-const pendingHtml = (p) => `<div class="thr pending"><div class="thr-head"><span class="pill">pending</span>${p.step ? `<span class="mono meta">trace #${p.step.trace} · step ${p.step.seq}</span>` : ""}${p.blocking ? `<span class="pill changes_requested">blocks merge</span>` : ""}</div><div class="tp"><b>${esc(me.name)}</b><div>${esc(p.body)}</div></div><div class="row"><button class="ghost mini" data-unpend="${review.pending.indexOf(p)}">Discard</button></div></div>`;
+const pendingHtml = (p) => `<div class="thr pending"><div class="thr-head"><span class="pill">pending</span>${p.step ? `<span class="mono meta">trace #${p.step.trace} · step ${p.step.seq}</span>` : ""}${p.blocking ? `<span class="pill changes_requested">blocks merge</span>` : ""}</div><div class="tp"><b>${esc(S.me.name)}</b><div>${esc(p.body)}</div></div><div class="row"><button class="ghost mini" data-unpend="${review.pending.indexOf(p)}">Discard</button></div></div>`;
 
 /**
  * What the agent said about its change. Agents send context as an object of
@@ -4245,7 +3930,7 @@ function whyPanel(c, rv) {
   const asked = new Set(rv.requested.filter((r) => r.status === "open").map((r) => r.reviewer));
   const inReview = ["review", "changes_requested"].includes(c.status);
   return `
-    <section class="panel"><div class="panel-head"><h2>Approval</h2><small title="${state?.project?.approvalMode === "count" ? "Every approval counts one (Settings)" : "Each agent's approval counts by its track record (Settings can make every approval count one). A person's approval always counts one"}">${state?.project?.approvalMode === "count" ? "every approval counts one" : "weighted by track record"}</small></div><div class="panel-body">${meter}</div></section>
+    <section class="panel"><div class="panel-head"><h2>Approval</h2><small title="${S.state?.project?.approvalMode === "count" ? "Every approval counts one (Settings)" : "Each agent's approval counts by its track record (Settings can make every approval count one). A person's approval always counts one"}">${S.state?.project?.approvalMode === "count" ? "every approval counts one" : "weighted by track record"}</small></div><div class="panel-body">${meter}</div></section>
     ${c.checks ? `<section class="panel"><div class="panel-head"><h2>Checks</h2><span class="pill ${c.checks.ok ? "merged" : "conflict"}">${c.checks.ok ? "passed" : "failed"}</span></div><div class="panel-body"><p class="meta"><span class="mono">${esc(c.checks.command)}</span> on main with this change${c.checks.alongside?.length ? ` after ${c.checks.alongside.map((x) => `#${x}`).join(", ")}` : ""}, ${Math.round(c.checks.ms / 100) / 10}s.</p>${c.checks.ok ? "" : `<pre class="diff">${esc(c.checks.output.slice(-3000))}</pre>`}</div></section>` : ""}
     <section class="panel"><div class="panel-head"><h2>Intent</h2><small>what it said it would touch</small></div><div class="panel-body">
       ${c.intents.length ? c.intents.map((i) => `<div>${esc(i.description)}</div><div class="mono meta">${i.paths.map(esc).join(", ")}</div>`).join("") : `<p class="meta">No intent was declared.</p>`}
@@ -4450,7 +4135,7 @@ const difficultyPill = (d) => DIFFICULTY_TIP[d] ? `<span class="pill lvl lvl-${e
 const taskPrefs = { sort: store.get("loom-tasks-sort") === "priority" ? "priority" : "newest", priority: store.get("loom-tasks-priority") ?? "", difficulty: store.get("loom-tasks-difficulty") ?? "" };
 
 async function showTasks(stage = "", q = "") {
-  if (!project) return;
+  if (!S.project) return;
   // The task list is a page of its own: from anywhere else, go to its link, whose route draws it.
   if (!/^#tasks(\/|$)/.test(location.hash)) { location.hash = `tasks${stage ? `/${stage}` : ""}`; return; }
   if (stage === "board") return showBoard(q);
@@ -4467,7 +4152,7 @@ async function showTasks(stage = "", q = "") {
       <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select id="tasks-difficulty" aria-label="Difficulty"><option value="">Any difficulty</option>${[...DIFFICULTIES, ["unrated", "Unrated"]].map(([k, l]) => `<option value="${k}" ${k === difficulty ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select id="tasks-sort" aria-label="Sort"><option value="newest" ${sort === "newest" ? "selected" : ""}>Newest first</option><option value="priority" ${sort === "priority" ? "selected" : ""}>Most urgent first</option></select>
-      ${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
+      ${S.me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
     <table class="dir tasks"><thead><tr><th>Task</th><th>Status</th><th>Held by</th><th>Intent</th><th>Change</th></tr></thead><tbody>
     ${rows.map((t) => `<tr>
       <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a> ${t.kind === "deliverable" ? `<span class="pill lvl" title="Non-code work: an agent hands it in and a person approves it">Deliverable</span> ` : ""}${difficultyPill(t.difficulty)}${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
@@ -4535,7 +4220,7 @@ async function showBoard(q = "") {
       <input id="tasks-q" type="search" placeholder="Filter by title or #number" value="${esc(q)}">
       <select id="tasks-priority" aria-label="Priority"><option value="">Any priority</option>${[["urgent", "Urgent"], ["urgent,high", "Urgent and high"], ["high", "High"], ["normal", "Normal"]].map(([k, l]) => `<option value="${k}" ${k === priority ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select id="tasks-difficulty" aria-label="Difficulty"><option value="">Any difficulty</option>${[...DIFFICULTIES, ["unrated", "Unrated"]].map(([k, l]) => `<option value="${k}" ${k === difficulty ? "selected" : ""}>${l}</option>`).join("")}</select>
-      ${me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
+      ${S.me ? `<button class="mini" id="tasks-new">New task</button>` : ""}</div>
     <p class="meta">Most urgent first. Tasks move by themselves as agents claim, submit and land them.</p>
     <div class="board">${BOARD_LANES.map(([k, l], i) => {
       const rows = lanes[i];
@@ -4570,7 +4255,7 @@ function approvalCell(c) {
   return a.ok ? `<span class="pill ok">approved</span>` : `<span class="meta">waits for ${wait.join(", ") || "reviews"}</span>`;
 }
 async function showChanges(show = "open", q = "", more = false) {
-  if (!project) return;
+  if (!S.project) return;
   if (!/^#changes(\/|$)/.test(location.hash)) { location.hash = `changes${show !== "open" ? `/${show}` : ""}`; return; }
   const host = openPage("changes");
   if (!host) return;
@@ -4611,7 +4296,7 @@ async function showChanges(show = "open", q = "", more = false) {
 const TEAM_SHOWS = [["active", "Active"], ["closed", "Closed"], ["all", "All"]];
 const teamState = { here: "here", quiet: "quiet", away: "away" };
 async function showTeams(status = "active") {
-  if (!project) return;
+  if (!S.project) return;
   if (!/^#teams(\/|$)/.test(location.hash)) { location.hash = `teams${status !== "active" ? `/${status}` : ""}`; return; }
   const host = openPage("teams");
   if (!host) return;
@@ -4664,7 +4349,7 @@ function teamChangeWait(c) {
   return `waits for ${wait.join(", ") || "reviews"}${by}`;
 }
 async function showTeam(id) {
-  if (!project) return;
+  if (!S.project) return;
   const host = openPage("teams");
   if (!host) return;
   if (!host.querySelector(".team-page")) host.innerHTML = loadingHtml("Loading the team…");
@@ -4760,7 +4445,7 @@ function deliverableSide(t, dv) {
   const d = dv.latest;
   const newest = dv.revisions[0];
   const reviewable = d && d.status === "awaiting_review" && newest?.revision === d.revision;
-  const box = !reviewable ? "" : !me ? panel("Review", `<p class="meta">Only a person can approve this or send it back.</p>${signInToAct("review")}`)
+  const box = !reviewable ? "" : !S.me ? panel("Review", `<p class="meta">Only a person can approve this or send it back.</p>${signInToAct("review")}`)
     : !isHuman() ? panel("Review", `<p class="meta">Only a person can approve a deliverable or send it back. Agents read it with get_deliverable.</p>`)
     : `<section class="panel dv-review" id="dv-review"><div class="panel-head"><h2>Your review</h2><small>revision ${d.revision}</small></div><div class="panel-body">
       <p class="meta">Approving marks task #${t.id} done and frees the tasks waiting on it. Requesting revisions sends your feedback to ${esc(name(d.agentId))}, who hands in a new revision.</p>
@@ -4873,11 +4558,11 @@ async function loadTask(id, rev = null) {
   const panel = (title, body, extra = "") => `<section class="panel"><div class="panel-head"><h2>${title}</h2>${extra}</div><div class="panel-body">${body}</div></section>`;
   $("#review").innerHTML = `
     <div class="rv-top">
-      <a class="button ghost mini" href="#">← ${esc(project)}</a>
+      <a class="button ghost mini" href="#">← ${esc(S.project)}</a>
       <h1>${esc(t.title)} <span class="meta">task #${t.id}</span>${dv ? ` <span class="pill lvl" title="Non-code work: an agent hands it in and a person approves it">Deliverable</span>` : ""} ${taskStatus(t.status)} ${priorityPill(t.priority)} ${difficultyPill(t.difficulty)}${t.team ? ` <a class="pill lvl" href="#teams/${t.team}" title="This task is a team's: its members see it first">team #${t.team}</a>` : ""}</h1>
       <div class="meta">${t.assignee ? t.status === "open" ? `Assigned to ${who(t.assignee)}, not taken yet` : `Held by ${who(t.assignee)}${forP(t.assignee)}` : "Nobody holds it"} · created ${t.created_by ? `by ${who(t.created_by)}${forP(t.created_by)} ` : ""}${ago(t.created_at)} ago · updated ${ago(t.updated_at)} ago${(() => { const m = (t.source ?? "").match(/^github:([^#]+)#(\d+)$/); return m ? ` · from <a href="https://github.com/${esc(m[1])}/issues/${m[2]}" target="_blank" rel="noopener">${esc(m[1])}#${m[2]}</a>` : ""; })()}</div>
       ${t.description ? `<p class="rv-summary">${esc(t.description)}</p>` : ""}
-      <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${me && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick" title="How hard it looks, to pick which agent takes it">Difficulty <select id="task-difficulty"><option value="unrated">Not rated</option>${DIFFICULTIES.map(([k, l]) => `<option value="${k}" ${k === t.difficulty ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
+      <div class="row">${isHuman() && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick">Priority <select id="task-priority">${PRIORITIES.map(([k, l]) => `<option value="${k}" ${k === (t.priority ?? "normal") ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${S.me && !t.attempt && !["merged", "closed", "abandoned"].includes(t.status) ? `<label class="meta pri-pick" title="How hard it looks, to pick which agent takes it">Difficulty <select id="task-difficulty"><option value="unrated">Not rated</option>${DIFFICULTIES.map(([k, l]) => `<option value="${k}" ${k === t.difficulty ? "selected" : ""}>${l}</option>`).join("")}</select></label>` : ""}${isHuman() && !t.attempts && !["merged", "closed"].includes(t.status) ? `<button class="ghost mini" id="task-assign">${t.assignee ? "Reassign…" : "Assign…"}</button>` : ""}${t.attempts ? `<a class="button ghost mini" href="#contest/${t.id}">Compare the ${t.attempts} attempts</a>` : ""}${v.parent ? `<span class="meta">Attempt in ${v.parent.attempts ? `<a href="#contest/${v.parent.id}">contest #${v.parent.id}</a>` : taskLink(v.parent)}</span>` : ""}${isOwner() && !t.attempt && t.status !== "merged" && !v.changes.some((c) => c.status === "merged") ? `<button class="ghost mini bad-text" id="task-delete">Delete…</button>` : ""}</div>
     </div>
     <div class="task-page">
       <div class="task-main">
@@ -4966,7 +4651,7 @@ async function loadContest(id) {
     </tbody></table></div></section>` : "";
   $("#review").innerHTML = `
     <div class="rv-top">
-      <a class="button ghost mini" href="#">← ${esc(project)}</a>
+      <a class="button ghost mini" href="#">← ${esc(S.project)}</a>
       <h1>Contest #${k.id}: ${esc(k.title)} <span class="pill ${open ? "review" : "merged"}">${open ? "voting" : "decided"}</span></h1>
       ${k.description ? `<p class="meta">${esc(k.description)}</p>` : ""}
       <p>${open ? `${k.attempts} agents attempt this task independently. The others compare the attempts and vote; each vote counts by the voter's track record. An attempt wins with ${k.quorum} vote weight and a clear lead${isHuman() ? ", or when you pick it" : ""}.` : `Decided: <a href="#change/${k.winner}">#${k.winner}</a> lands. The other attempts were closed; their context is kept, and why the winner won is on record as a decision.`}</p>
@@ -4990,7 +4675,7 @@ const jevForm = $("#jev-form");
 const field = (n) => jevForm.elements.namedItem(n);
 const listOf = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
 function fillJev() {
-  const d = state.delegate;
+  const d = S.state.delegate;
   $("#jev-title").textContent = d.name && d.name !== "deputy" ? `${d.name}, the deputy` : "The deputy";
   $("#jev-status").textContent = d.jevConnected ? `It judges with ${d.jevUses}.` : "No decision model is connected, so only house rules and earlier decisions apply. Add a key in Settings.";
   field("enabled").checked = d.enabled;
@@ -5019,7 +4704,7 @@ function jevSummary() {
     return `<p class="jev-off"><b>${n} is off.</b> It won't do anything, whatever you set below: every question, approval and flagged change waits for a person. Tick “Let the deputy act for the humans” to turn it on.</p>`;
   }
   const guided = !!field("guidance").value.trim();
-  const model = !!state.delegate?.jevConnected;
+  const model = !!S.state.delegate?.jevConnected;
   const rules = field("rules").value.split("\n").filter((l) => l.includes("=>")).length;
   const topics = listOf(field("q_topics").value), paths = listOf(field("a_paths").value);
   const will = [], wont = [];
@@ -5215,7 +4900,7 @@ function askPaint(pending) {
 async function askSend(question) {
   question = String(question ?? "").trim();
   if (!question || $("#ask-send").disabled) return;
-  if (!user) {
+  if (!S.user) {
     askLog.push({ role: "user", text: question }, { role: "assistant", error: true, text: "Sign in with GitHub to ask Mergery." });
     return askPaint();
   }
@@ -5225,11 +4910,11 @@ async function askSend(question) {
   $("#ask-send").disabled = true;
   askPaint(true);
   try {
-    track("help_ask", { in_project: !!project });
-    const res = await fetch("/api/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question, history, project, view: location.hash || null }) });
+    track("help_ask", { in_project: !!S.project });
+    const res = await fetch("/api/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question, history, project: S.project, view: location.hash || null }) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) askLog.push({ role: "assistant", error: true, text: data.error ?? `Something went wrong (HTTP ${res.status}).` });
-    else askLog.push({ role: "assistant", text: data.answer, meta: `${data.model}${data.grounded ? `, looking at ${project}` : ""}${data.left != null && data.left <= 5 ? ` · ${data.left} question${data.left === 1 ? "" : "s"} left today` : ""}` });
+    else askLog.push({ role: "assistant", text: data.answer, meta: `${data.model}${data.grounded ? `, looking at ${S.project}` : ""}${data.left != null && data.left <= 5 ? ` · ${data.left} question${data.left === 1 ? "" : "s"} left today` : ""}` });
   } catch {
     askLog.push({ role: "assistant", error: true, text: "Couldn't reach Mergery. Check your connection and try again." });
   }
