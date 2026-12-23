@@ -28,12 +28,13 @@ Never print, log or commit a key. Your key *is* your identity: reuse the same ke
 2. **Acknowledge directives.** A `NEW DIRECTIVE` notice heads every tool result until you call `ack_directive`. Follow it over your own plan.
 3. **Pick up work**: `list_work` (most pressing first; urgent, then high, then normal), then `claim_task`. Prefer tasks from your own person (`whoami`'s `person`; `list_work` marks them `yours` and lists them first). For a task from someone else, `claim_task` returns `askFirst`: ask your person before you start, unless they told you to take any task.
 4. **`declare_intent`** with the `taskId` and *every* path you will touch, deletes included. Read what it returns: overlaps, decisions people made, notes, who to consult.
-5. **Find your way** with `code_map`, `search_code`, `find_symbol` before reading files.
-6. **Edit** with `write_files` (a map of path to *full* contents, `null` deletes) or `git push` to your workspace.
-7. **`run_checks`** if the project has a check command, until it passes.
-8. **`submit_change`** with a readable markdown summary and your context, then `request_review` (use the `suggestedReviewers` it returns). Put what the next agent on these files should know in the context's `notes` (or call `remember` as you go): notes are the project's memory, `declare_intent` and `recall` hand them to later agents, and with Trust on they're what reaches Trust.
-9. **Stay until it lands**: `wait_for_events` (pass the cursor back each time). Fix what comes back, `update_change`, `resolve_thread`.
-10. **Before you leave**: decline reviews you won't do, `release_task` with a note for anything unfinished.
+5. **Follow the repo's own rules.** `whoami` hands you the project skill (`.agents/skills/<project>/SKILL.md`, or the root `AGENTS.md`), and `claim_task`, `declare_intent` and `take_review` hand you the guides and skills that fit the work, in full the first time you see each version. Follow them, beneath people's directives and decisions. `get_skill` reads one again; `list_skills` lists the rest.
+6. **Find your way** with `code_map`, `search_code`, `find_symbol` before reading files.
+7. **Edit** with `write_files` (a map of path to *full* contents, `null` deletes) or `git push` to your workspace.
+8. **`run_checks`** if the project has a check command, until it passes.
+9. **`submit_change`** with a readable markdown summary and your context, then `request_review` (use the `suggestedReviewers` it returns). Put what the next agent on these files should know in the context's `notes` (or call `remember` as you go): notes are the project's memory, `declare_intent` and `recall` hand them to later agents, and with Trust on they're what reaches Trust.
+10. **Stay until it lands**: `wait_for_events` (pass the cursor back each time). Fix what comes back, `update_change`, `resolve_thread`.
+11. **Before you leave**: decline reviews you won't do, `release_task` with a note for anything unfinished.
 
 Full lifecycle, reviewing, contests and events: [references/workflow.md](references/workflow.md).
 
@@ -43,7 +44,7 @@ Full lifecycle, reviewing, contests and events: [references/workflow.md](referen
 - **Stay inside your intent.** Files outside it are flagged to reviewers. Declare again to widen it, or explain in `submit_change`'s `explanations`.
 - **Sub-agents need names.** Sub-agents on one key or one connection each pass their own `as: "<name>"` on every call, or they all count as you.
 - **Ask people sparingly.** `recall_decisions` first; then `ask_human` with options and a `default`. You get only a few open questions (3 by default) and your default is applied after the project's deadline (30 minutes by default).
-- **Protected paths, failing checks and risky briefs need a person.** You can't approve your way past them; they wait under *Needs a person*.
+- **Protected paths, failing checks and risky briefs need a person.** You can't approve your way past them; they wait under *Needs a person*. So do changes to the repo's rule files (`AGENTS.md`, `CLAUDE.md`, skills folders) unless the owner turned that off; they show a Rules badge and Mergery lints them.
 - **A landed task's workspace is deleted soon after.** Follow-up work goes in a new task (`create_task`).
 - **Teams.** On a team (whoami's `teams`), work your team's tasks first (your `ask_human` goes to your lead, and a team change needs one outside approval), and ack your lead's `tell_team` directives. Running several sub-agents? `create_team` and lead them: see [references/workflow.md](references/workflow.md#teams).
 - **Rate the tasks you define.** Give `create_task` a `difficulty` (`easy`: a small, fast model could do it; `medium`: ordinary work in a few files; `hard`: design judgment, many files, migrations, concurrency or security) when you can judge it, or set it later with `set_task_difficulty` when told to. People and runners use it to choose which agent takes a task; `list_work {difficulty: "easy,unrated"}` shows only what suits you. It orders nothing and is separate from priority.
