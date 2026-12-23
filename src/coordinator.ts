@@ -4,7 +4,7 @@
 // into main through a queue. Main is only ever written by this object.
 
 import { DurableObject } from "cloudflare:workers";
-import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
+import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileConflict, type FileChange, type Remote, type TagObject, type TagUpdate } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } from "./paths";
 import { MERGE_ATTEMPTS, MERGE_LOCK_MS, MERGE_PASS_MS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "./mergelock";
@@ -442,6 +442,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE trust_links ADD COLUMN conflict_with TEXT",
       "ALTER TABLE trust_links ADD COLUMN superseded_by TEXT",
       "UPDATE agents SET name = 'deputy' WHERE id = 'delegate' AND name = 'jev'",
+      // Release tags in git: who tagged (so the tag object is the same every time it's made), and whether
+      // Mergery's repository and the mirror have it (the tag object's oid there), or why not.
+      "ALTER TABLE tags ADD COLUMN tagger TEXT",
+      "ALTER TABLE tags ADD COLUMN git_oid TEXT",
+      "ALTER TABLE tags ADD COLUMN git_error TEXT",
+      "ALTER TABLE tags ADD COLUMN mirror_oid TEXT",
+      "ALTER TABLE tags ADD COLUMN mirror_error TEXT",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
       "UPDATE changes SET status = 'closed' WHERE status = 'changes_requested' AND EXISTS (SELECT 1 FROM events e WHERE e.type = 'change.closed' AND e.change_id = changes.id)",
@@ -1547,7 +1554,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "tags" && b && !c && m === "DELETE") {
       ownerOnly("delete tags");
-      return json(this.deleteTag(actor, decodeURIComponent(b)));
+      return json(await this.deleteTag(actor, decodeURIComponent(b)));
     }
     if (a === "tasks" && b && !c && m === "DELETE") {
       ownerOnly("delete tasks");
@@ -3900,7 +3907,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     try {
       const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed(), MERGE_HISTORY);
       const r = await w.pushOut(url, token, commit, branch, force);
-      return this.recordMirror({ ...base, before: r.before, ok: true, upToDate: !r.pushed, forced: r.forced || undefined, at: Date.now() });
+      const run = this.recordMirror({ ...base, before: r.before, ok: true, upToDate: !r.pushed, forced: r.forced || undefined, at: Date.now() });
+      // The mirror's tags follow main: a tag made since, or one whose commit only just got there.
+      if (url === this.mirrorConfig?.url && this.tagsPending("mirror")) await this.serialTags(() => this.syncTags("mirror"));
+      return run;
     } catch (e: any) {
       if (e instanceof DivergedError) {
         return this.recordMirror({ ...base, before: e.theirs, ok: false, diverged: true, at: Date.now(),
@@ -4189,6 +4199,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.emit("change.merged", { actor: ch.agent_id, change: ch.id, task: ch.task_id, data: { commit, version, files, ...data } });
     await this.meter("changes", { add: 1 });
     this.mirrorSoon();
+    // A tag git turned away earlier gets another try.
+    if (this.tagsPending("git")) this.ctx.waitUntil(this.serialTags(() => this.syncTags("git")).catch((e) => console.error("tags", e)));
     if (files.some((f) => isTest(f.path))) this.mainTestsStale = true;
     this.learn(ch.agent_id, "wrote", files, ch.symbols ?? {});
     await this.notesFromContext(ch).catch((e) => console.error("notes", e));
@@ -5537,14 +5549,20 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** The landed history of main, oldest first: one entry per commit that moved it. */
   /** Tags on main, newest first: the version and commit each marks, its notes, and how many changes landed in it. */
   private listTags() {
-    const rows = this.sql.exec("SELECT name, version, commit_sha, notes, created_by, created_at FROM tags ORDER BY version DESC, created_at DESC").toArray();
+    const rows = this.sql.exec("SELECT name, version, commit_sha, notes, created_by, created_at, git_oid, git_error, mirror_oid, mirror_error FROM tags ORDER BY version DESC, created_at DESC").toArray();
+    const mirror = this.mirrorConfig;
+    const mirrorCurrent = !!mirror && this.meta("tags_mirror_url") === mirror.url;
     return {
       mainVersion: this.mainVersion,
+      mirror: mirror ? mirrorName(mirror.url) : null,
       tags: rows.map((t, i) => {
         const prev = (rows.slice(i + 1).find((r) => (r.version as number) < (t.version as number))?.version as number | undefined) ?? 0;
         return {
           name: t.name, version: t.version, commit: t.commit_sha, notes: t.notes ?? "", createdBy: t.created_by, createdByName: t.created_by ? this.agentName(t.created_by as string) : null, createdAt: t.created_at,
           changes: this.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE status = 'merged' AND merged_version > ? AND merged_version <= ?", prev, t.version).one().n as number,
+          // In git: on Mergery's repository, and on the mirror when there is one. A failure is shown here and tried again after the next landing.
+          git: { ok: !!t.git_oid, error: (t.git_error as string | null) ?? null },
+          mirror: mirror ? { repo: mirrorName(mirror.url), ok: mirrorCurrent && !!t.mirror_oid, error: mirrorCurrent ? (t.mirror_error as string | null) ?? null : null } : null,
         };
       }),
     };
@@ -5576,17 +5594,150 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let commit: string | null = null;
     if (version === this.mainVersion) commit = await (await this.openMain("read")).head().catch(() => null) ?? null;
     if (!commit) commit = (this.sql.exec("SELECT merged_commit FROM changes WHERE status = 'merged' AND merged_version = ? AND merged_commit IS NOT NULL ORDER BY id DESC LIMIT 1", version).toArray()[0]?.merged_commit as string | undefined) ?? null;
-    this.sql.exec("INSERT INTO tags (name, version, commit_sha, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)", name, version, commit, notes, actor.id, Date.now());
+    const at = Date.now();
+    const tagger = { name: actor.name, email: `${actor.id}@agents.mergery.dev`, at };
+    this.sql.exec("INSERT INTO tags (name, version, commit_sha, notes, created_by, created_at, tagger) VALUES (?, ?, ?, ?, ?, ?, ?)", name, version, commit, notes, actor.id, at, JSON.stringify(tagger));
     this.emit("tag.created", { actor: actor.id, data: { name, version } });
+    // The tag is kept whatever git says: a failure shows on it and is tried again after the next landing.
+    await this.serialTags(() => this.syncTags("git"));
+    this.mirrorTagsSoon();
     return this.listTags().tags.find((t) => t.name === name);
   }
 
-  private deleteTag(actor: Agent, name: string) {
-    const row = this.sql.exec("SELECT version FROM tags WHERE name = ?", name).toArray()[0];
+  private async deleteTag(actor: Agent, name: string) {
+    const row = this.sql.exec("SELECT * FROM tags WHERE name = ?", name).toArray()[0];
     if (!row) throw new HttpError(404, `no tag ${name}`);
+    // Remember what the tag object was, so git and the mirror lose it too, and only it: a tag of that name someone else made stays.
+    const tag = this.tagObject(row);
+    if (tag) {
+      const gone = this.tagsGone;
+      gone[name] = { oid: await tagOid(tag), git: true, mirror: !!this.mirrorConfig || undefined };
+      this.setMeta("tags_gone", JSON.stringify(gone));
+    }
     this.sql.exec("DELETE FROM tags WHERE name = ?", name);
     this.emit("tag.deleted", { actor: actor.id, data: { name, version: row.version } });
+    if (tag) {
+      await this.serialTags(() => this.syncTags("git"));
+      this.mirrorTagsSoon();
+    }
     return { ok: true, name };
+  }
+
+  // ── release tags in git: each tag is an annotated tag, with its notes, on Mergery's repository and on the mirror ──
+  // Only the tag objects are sent (gitops pushTags): nothing is fetched, so tags cost no memory to speak of.
+
+  private tagChain: Promise<unknown> = Promise.resolve();
+
+  /** One tag sync at a time, so two never race over what's pending. */
+  private serialTags<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.tagChain.then(work, work);
+    this.tagChain = next.catch(() => {});
+    return next;
+  }
+
+  /** Deleted tags git or the mirror may still have: the tag object's oid, and which of the two still need it removed. */
+  private get tagsGone(): Record<string, { oid: string; git?: boolean; mirror?: boolean }> {
+    return JSON.parse(this.meta("tags_gone") ?? "{}");
+  }
+
+  /** The annotated tag a row stands for. Tags from before tags went to git get their tagger fixed now, so the object stays the same. */
+  private tagObject(row: Record<string, any>): TagObject | null {
+    if (!row.commit_sha) return null;
+    let tagger = row.tagger ? JSON.parse(row.tagger as string) : null;
+    if (!tagger) {
+      const by = row.created_by as string | null;
+      tagger = { name: (by && this.agentName(by)) || "Mergery", email: `${by ?? "mergery"}@agents.mergery.dev`, at: row.created_at as number };
+      this.sql.exec("UPDATE tags SET tagger = ? WHERE name = ? AND created_at = ?", JSON.stringify(tagger), row.name, row.created_at);
+    }
+    return { name: row.name as string, commit: row.commit_sha as string, notes: (row.notes as string) ?? "", tagger };
+  }
+
+  /** Whether git or the mirror has tag work waiting. Asked before any network call, so a landing with nothing to do costs nothing. */
+  private tagsPending(target: "git" | "mirror"): boolean {
+    if (target === "mirror") {
+      const c = this.mirrorConfig;
+      if (!c) return false;
+      if (this.meta("tags_mirror_url") !== c.url) return !!this.sql.exec("SELECT 1 FROM tags LIMIT 1").toArray().length;
+    }
+    return !!this.sql.exec(`SELECT 1 FROM tags WHERE ${target}_oid IS NULL AND commit_sha IS NOT NULL LIMIT 1`).toArray().length || Object.values(this.tagsGone).some((g) => g[target]);
+  }
+
+  /** After a tag is made or deleted: the mirror follows, if it keeps up by itself. */
+  private mirrorTagsSoon() {
+    if (!this.mirrorConfig?.auto) return;
+    this.ctx.waitUntil(this.serialMirror(() => this.serialTags(() => this.syncTags("mirror"))).catch((e) => console.error("mirror tags", e)));
+  }
+
+  /**
+   * Bring git's or the mirror's tags in line with Mergery's: send the tags it lacks, remove the ones that were deleted.
+   * A tag of the same name that Mergery didn't make is left alone. Never throws: each tag records how it went.
+   */
+  private async syncTags(target: "git" | "mirror"): Promise<void> {
+    const mirror = this.mirrorConfig;
+    if (target === "mirror") {
+      if (!mirror) return;
+      // A new mirror starts from nothing: every tag goes to it, and deletes meant for the old one are dropped.
+      if (this.meta("tags_mirror_url") !== mirror.url) {
+        this.sql.exec("UPDATE tags SET mirror_oid = NULL, mirror_error = NULL");
+        const gone = this.tagsGone;
+        for (const g of Object.values(gone)) delete g.mirror;
+        this.setMeta("tags_gone", JSON.stringify(gone));
+        this.setMeta("tags_mirror_url", mirror.url);
+      }
+    }
+    const rows = this.sql.exec("SELECT * FROM tags").toArray();
+    const mark = (row: Record<string, any>, oid: string | null, error: string | null) =>
+      this.sql.exec(`UPDATE tags SET ${target}_oid = ?, ${target}_error = ? WHERE name = ? AND created_at = ?`, oid, error ? error.slice(0, 500) : null, row.name, row.created_at);
+    let url = "", username = "x", token: string | null = null;
+    try {
+      if (target === "git") {
+        ({ url, token } = await this.mainRemote("write"));
+      } else {
+        url = mirror!.url;
+        username = "x-access-token";
+        token = await this.mirrorToken();
+      }
+      if (!token) throw new Error("the saved token can't be read any more (the Worker secret that sealed it changed); save it again under Settings");
+      const there = await remoteTags(url, username, token);
+      const gone = this.tagsGone;
+      const updates: TagUpdate[] = [];
+      const want = new Map<string, { row: Record<string, any>; oid: string }>();
+      const settled = new Map<string, string>();
+      for (const row of rows) {
+        const tag = this.tagObject(row);
+        if (!tag) { mark(row, null, "no commit was recorded for this tag, so it can't go to git"); continue; }
+        const oid = await tagOid(tag);
+        const have = there.get(tag.name) ?? null;
+        if (have === oid) { mark(row, oid, null); settled.set(tag.name, oid); continue; }
+        if (have && have !== gone[tag.name]?.oid) { mark(row, null, `there's already a tag ${tag.name} there that Mergery didn't make, so it was left alone`); continue; }
+        updates.push({ name: tag.name, old: have, tag });
+        want.set(tag.name, { row, oid });
+      }
+      const removing = new Map<string, string>();
+      for (const [name, g] of Object.entries(gone)) {
+        if (!g[target] || want.has(name)) continue;
+        // Only the tag Mergery made goes; missing there, or someone else's tag now, there's nothing to remove.
+        if (there.get(name) === g.oid) updates.push({ name, old: g.oid, tag: null });
+        removing.set(name, g.oid);
+      }
+      const results = await pushTags(url, username, token, updates);
+      for (const [name, { row, oid }] of want) {
+        const error = results.get(name);
+        mark(row, error ? null : oid, error ? `turned away: ${error}` : null);
+        if (!error) settled.set(name, oid);
+      }
+      // Done with a delete once it's gone there, or a new tag of the name replaced it. Read again: a tag may have been deleted meanwhile.
+      const now = this.tagsGone;
+      for (const [name, oid] of removing) if (!results.get(name) && now[name]?.oid === oid) delete now[name][target];
+      // (A delete of the tag just sent, made while this ran, names that tag's own oid and stays.)
+      for (const [name, oid] of settled) if (now[name] && now[name].oid !== oid) delete now[name][target];
+      for (const [name, g] of Object.entries(now)) if (!g.git && !g.mirror) delete now[name];
+      this.setMeta("tags_gone", Object.keys(now).length ? JSON.stringify(now) : null);
+    } catch (e: any) {
+      console.error(`tags to ${target}`, e);
+      const error = target === "mirror" ? pushError(url, e) : `couldn't reach Mergery's repository: ${String(e?.message ?? e).slice(0, 300)}`;
+      for (const row of rows) if (!row[`${target}_oid`]) mark(row, null, error);
+    }
   }
 
   private landedHistory(): { change: number; title: string; commit: string; version: number; agent: string }[] {

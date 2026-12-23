@@ -116,3 +116,43 @@ test("main goes out with its whole history, then only what's new; a copy pushed 
   assert.deepEqual(await w.pushOut(copy.remote, copy.token, after, "mergery/main"), { before: null, pushed: true, forced: false });
   await assert.rejects(Workspace.remoteHead(copy.remote, "art_v1_nope"), /401|403|auth/i);
 });
+
+test("release tags go out on their own: only the tag object is sent, a foreign commit is turned away per tag, and deletes work", { skip: !shimUp, timeout: 60_000 }, async () => {
+  const { pushTags, remoteTags, tagOid } = await import("../src/gitops.ts");
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const suffix = Date.now().toString(36).slice(-5);
+  const r = await fetch(`${shim}/repos`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: `tags-${suffix}` }) }).then((x) => x.json());
+  const withAuth = r.remote.replace("://", `://x:${String(r.token).split("?expires=")[0]}@`);
+  const dir = await mkdtemp(join(tmpdir(), "loom-tags-"));
+  const g = (...args: string[]) => run("git", ["-C", dir, "-c", "user.name=ann", "-c", "user.email=ann@example.com", ...args]);
+  await g("init", "-q", "-b", "main");
+  await writeFile(join(dir, "a.txt"), "0\n");
+  await g("add", ".");
+  await g("commit", "-qm", "c0");
+  const c0 = (await g("rev-parse", "HEAD")).stdout.trim();
+  await g("commit", "-q", "--allow-empty", "-m", "c1");
+  await g("push", "-q", withAuth, "main");
+
+  const tag = { name: "v1.0.0", commit: c0, notes: "## Changes\n- First", tagger: { name: "Ann", email: "ann@agents.mergery.dev", at: 1_800_000_000_000 } };
+  const oid = await tagOid(tag);
+  assert.equal(await tagOid({ ...tag }), oid, "the same fields make the same tag object");
+  assert.deepEqual([...(await remoteTags(r.remote, "x", r.token))], []);
+  const missing = { ...tag, name: "v9", commit: "1".repeat(40) };
+  const res = await pushTags(r.remote, "x", r.token, [{ name: "v1.0.0", old: null, tag }, { name: "v9", old: null, tag: missing }]);
+  assert.equal(res.get("v1.0.0"), null);
+  assert.ok(res.get("v9"), "a tag on a commit the remote lacks is turned away");
+  assert.deepEqual([...(await remoteTags(r.remote, "x", r.token))], [["v1.0.0", oid]]);
+
+  // A plain clone sees an annotated tag with the notes, on the older commit.
+  await g("fetch", "-q", withAuth, "refs/tags/v1.0.0:refs/tags/v1.0.0");
+  assert.equal((await g("cat-file", "-t", "v1.0.0")).stdout.trim(), "tag");
+  assert.equal((await g("rev-list", "-n1", "v1.0.0")).stdout.trim(), c0);
+  assert.match((await g("tag", "-l", "-n9", "v1.0.0")).stdout, /First/);
+
+  const gone = await pushTags(r.remote, "x", r.token, [{ name: "v1.0.0", old: oid, tag: null }]);
+  assert.equal(gone.get("v1.0.0"), null);
+  assert.deepEqual([...(await remoteTags(r.remote, "x", r.token))], []);
+  await assert.rejects(pushTags(r.remote, "x", "art_v1_nope", [{ name: "v2", old: null, tag }]), /401|403/);
+});

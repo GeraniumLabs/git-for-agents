@@ -389,7 +389,7 @@ Mergery is where the work happens, but people and tools that live on GitHub can 
 - **The copy is an outlet.** Nothing is read back from it. If someone pushes to it directly, Mergery stops instead of throwing their commits away: the next push fails with that reason, **Needs a person** lists it, and an owner can press **Overwrite GitHub's copy** or point the mirror at another branch (say `mergery/main`). A push that fails for any other reason (a revoked token, a protected branch) shows up the same way and is tried again at the next landing.
 - **From a script:** `PUT /settings/mirror {url, token, branch?, auto?}`, `POST /export {url?, token?, branch?, force?}`.
 
-Only main is pushed: not workspaces, tags or git notes.
+Main and release tags are pushed: not workspaces or git notes. A tag an owner makes on **Code › Releases** goes to git as an annotated tag carrying its notes, on Mergery's own repository and on the copy, and deleting it removes it from both. A tag of the same name on the copy that Mergery didn't make is left alone. If git or the copy turns a tag away, the tag is still kept: the reason shows under it, and it's tried again after the next landing.
 
 Workspaces fetch the latest 200 generations of history, not all of it. A repository with thousands of commits stays as fast as a new one. A merge whose base is older than that fetches the rest.
 

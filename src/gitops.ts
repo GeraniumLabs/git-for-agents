@@ -625,3 +625,89 @@ export function unifiedDiff(path: string, before: string | null, after: string |
   }
   return out;
 }
+
+// ── release tags: annotated tags sent to a remote on their own ──
+
+/** An annotated tag as Mergery keeps it. The same fields always make the same tag object, so every copy gets one oid. */
+export interface TagObject {
+  name: string;
+  commit: string;
+  notes: string;
+  tagger: Identity & { at: number };
+}
+
+/** A change to one tag on a remote: `old` is what it points at there now (null: missing), `tag` what it should be (null: delete it). */
+export interface TagUpdate {
+  name: string;
+  old: string | null;
+  tag: TagObject | null;
+}
+
+const ZERO = "0".repeat(40);
+
+/** Write tag objects into a scratch repository: nothing is fetched, so this costs a few hundred bytes a tag. */
+async function writeTags(tags: TagObject[]): Promise<{ fs: MemoryFS; oids: string[] }> {
+  const fs = new MemoryFS();
+  await fs.mkdir(DIR);
+  await git.init({ fs, dir: DIR });
+  const oids: string[] = [];
+  for (const t of tags) {
+    const message = `${(t.notes.trim() || t.name).replace(/\r\n/g, "\n")}\n`;
+    const tagger = { name: t.tagger.name, email: t.tagger.email, timestamp: Math.floor(t.tagger.at / 1000), timezoneOffset: 0 };
+    oids.push(await git.writeTag({ fs, dir: DIR, tag: { object: t.commit, type: "commit", tag: t.name, tagger, message } }));
+  }
+  return { fs, oids };
+}
+
+/** The oid a tag object gets. */
+export async function tagOid(tag: TagObject): Promise<string> {
+  return (await writeTags([tag])).oids[0];
+}
+
+/** The tags on a remote, name to oid, asked the way a push asks: so it also proves the token may push there. */
+export async function remoteTags(url: string, username: string, token: string): Promise<Map<string, string>> {
+  const onAuth = () => ({ username, password: tokenSecret(token) });
+  const refs = await git.listServerRefs({ http, url, onAuth, forPush: true, protocolVersion: 1, prefix: "refs/tags/" });
+  return new Map(refs.filter((r) => !r.ref.endsWith("^{}")).map((r) => [r.ref.slice("refs/tags/".length), r.oid]));
+}
+
+const pkt = (line: string) => {
+  const body = enc.encode(line);
+  return enc.encode((body.length + 4).toString(16).padStart(4, "0") + line);
+};
+
+/**
+ * Create, move or delete tags on a remote in one push that carries only the tag objects. A push through git.push walks
+ * from the tagged commit back to the shallow edge and sends every commit and tree it meets, because the remote's
+ * branch is ahead of the commit rather than behind it; the remote already has the commit, so the tag is all it needs.
+ * A tag whose commit the remote lacks is turned away for that tag alone. Returns each tag's error, or null for done.
+ */
+export async function pushTags(url: string, username: string, token: string, updates: TagUpdate[]): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>();
+  if (!updates.length) return out;
+  const sent = updates.filter((u) => u.tag);
+  const { fs, oids } = await writeTags(sent.map((u) => u.tag!));
+  const want = new Map(sent.map((u, i) => [u.name, oids[i]]));
+  const lines = updates.map((u, i) => pkt(`${u.old ?? ZERO} ${want.get(u.name) ?? ZERO} refs/tags/${u.name}${i === 0 ? "\0report-status delete-refs agent=mergery" : ""}\n`));
+  const parts: Uint8Array[] = [...lines, enc.encode("0000")];
+  if (oids.length) parts.push((await git.packObjects({ fs, dir: DIR, oids })).packfile!);
+  const body = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (body.set(p, at), at + p.length), 0);
+  const res = await fetch(`${url.replace(/\/$/, "")}/git-receive-pack`, {
+    method: "POST",
+    headers: { "content-type": "application/x-git-receive-pack-request", accept: "application/x-git-receive-pack-result", authorization: `Basic ${btoa(`${username}:${tokenSecret(token)}`)}` },
+    body,
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`HTTP Error: ${res.status} ${res.statusText} ${text.slice(0, 200)}`.trim());
+  // report-status: "unpack ok", then "ok <ref>" or "ng <ref> <reason>" for each, in pkt-lines.
+  const unpack = /unpack ([^\n]*)/.exec(text)?.[1]?.trim();
+  for (const u of updates) {
+    const ref = `refs/tags/${u.name}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ng = new RegExp(`ng ${ref} ([^\\n]*)`).exec(text);
+    if (ng) out.set(u.name, ng[1].trim() || "turned away");
+    else if (new RegExp(`ok ${ref}(?![A-Za-z0-9._-])`).test(text)) out.set(u.name, null);
+    else out.set(u.name, unpack && unpack !== "ok" ? `the push was turned away: ${unpack}` : "no answer for this tag");
+  }
+  return out;
+}

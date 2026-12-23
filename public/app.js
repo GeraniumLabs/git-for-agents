@@ -1873,10 +1873,11 @@ async function drawReleases(main) {
       ${r.mainVersion ? `${tagged ? `<p class="meta">This version is already tagged ${esc(latest.name)}. You can give it another name too.</p>` : ""}
       <div class="row"><input id="tag-name" placeholder="Name, e.g. v1.2.0" value="${esc(nextTagName(latest?.name))}" aria-label="Tag name" maxlength="64"><button class="ghost mini" id="tag-draft" title="Write notes from the changes and decisions that landed since the last tag">Draft notes from what landed</button></div>
       <textarea id="tag-notes" rows="8" placeholder="Release notes (markdown)" aria-label="Release notes"></textarea>
-      <div class="row"><button id="tag-save">Tag v${r.mainVersion}</button><span class="meta">Tags are kept in Mergery. They aren't pushed to git yet.</span></div>`
+      <div class="row"><button id="tag-save">Tag v${r.mainVersion}</button><span class="meta">The tag goes to git as an annotated tag with these notes${r.mirror ? `, and to ${esc(r.mirror)}` : ""}.</span></div>`
       : `<p class="meta">Nothing has landed on main yet, so there's no version to tag.</p>`}</details>` : ""}
     ${r.tags.length ? r.tags.map((t) => `<article class="release">
       <div class="release-head"><h2 class="mono">${esc(t.name)}</h2><span class="meta">main v${t.version}${t.commit ? ` · <span class="mono" title="${esc(t.commit)}">${esc(t.commit.slice(0, 7))}</span>` : ""} · ${plural(t.changes, ["change", "changes"])} · tagged ${t.createdByName ? `by ${esc(t.createdByName)} ` : ""}${ago(t.createdAt)} ago</span><span class="grow"></span>${isOwner() ? `<button class="ghost mini bad-text" data-tag-delete="${esc(t.name)}">Delete</button>` : ""}</div>
+      ${tagPlaces(t)}
       ${t.notes ? `<div class="md release-notes">${md(t.notes)}</div>` : `<p class="meta">No notes.</p>`}</article>`).join("")
     : `<p class="empty">No releases yet.${isOwner() ? "" : " The project's owners tag versions of main here."}</p>`}`;
   wire(main);
@@ -1902,6 +1903,12 @@ async function drawReleases(main) {
     try { await act("DELETE", `/tags/${encodeURIComponent(b.dataset.tagDelete)}`); } catch { return; }
     drawReleases(main);
   };
+}
+/** Where a tag is in git: Mergery's repository and the mirror, or why it isn't there yet (tried again after the next landing). */
+function tagPlaces(t) {
+  const place = (at, yes, no) => at.ok ? `<span>${yes}</span>` : at.error ? `<span class="bad-text">${no}: ${esc(at.error)}</span>` : `<span>${no} yet</span>`;
+  const parts = [t.git ? place(t.git, "In git", "Not in git") : "", t.mirror ? place(t.mirror, `On ${esc(t.mirror.repo)}`, `Not on ${esc(t.mirror.repo)}`) : ""].filter(Boolean);
+  return parts.length ? `<p class="meta tag-places">${parts.join(" · ")}</p>` : "";
 }
 /** A guess at the next tag's name: v1.1.1 after v1.1.0, blank if the last one doesn't end in a number. */
 function nextTagName(last) {
