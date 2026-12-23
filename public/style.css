@@ -1132,6 +1132,7 @@ dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); bor
 .release-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 .release-head h2 { margin: 0; font-size: var(--fs-16); text-transform: none; letter-spacing: 0; color: var(--ink); }
 .release-notes { margin-top: 6px; overflow-wrap: anywhere; }
+.tag-places { margin: 4px 0 0; overflow-wrap: anywhere; } .tag-places .bad-text { color: var(--bad); }
 
 /* Settings › Email me: how often, and which kinds of item. */
 .mail-prefs { margin: 8px 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }

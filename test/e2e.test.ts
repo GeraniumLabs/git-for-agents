@@ -574,6 +574,8 @@ test("tags and releases: owners tag a version of main with notes drafted from wh
   assert.equal(v1.version, draft.version);
   assert.equal(v1.changes, 1);
   assert.ok(v1.commit);
+  assert.deepEqual(v1.git, { ok: true, error: null }, "the tag went to git too");
+  assert.equal(v1.mirror, null);
   await assert.rejects(admin.req("POST", "/tags", { name: "v1.0.0" }), /already a tag/);
 
   // The next draft starts after the tag.
@@ -2935,6 +2937,18 @@ test("an owner mirrors main to another git host: each landing is pushed, a copy 
   const status = await admin.req("GET", "/settings/mirror");
   assert.equal(status.last.ok, true);
   assert.equal(status.last.commit, main1);
+
+  // Tags follow main out: an annotated tag with its notes, and deleting it takes it off the copy too.
+  const tagThere = async () => (await run("git", ["ls-remote", copy.remote.replace("://", `://x:${token}@`), "refs/tags/v1.0.0"])).stdout.split(/\s/)[0] || null;
+  const v1 = await admin.req("POST", "/tags", { name: "v1.0.0", notes: "First release" });
+  assert.equal(v1.git.ok, true, v1.git.error);
+  for (let i = 0; i < 40 && !(await tagThere()); i++) await new Promise((r) => setTimeout(r, 250));
+  assert.ok(await tagThere(), "the tag reached the copy");
+  const shown = (await admin.req("GET", "/tags")).tags[0];
+  assert.equal(shown.mirror.ok, true, shown.mirror.error);
+  await admin.req("DELETE", "/tags/v1.0.0");
+  for (let i = 0; i < 40 && (await tagThere()); i++) await new Promise((r) => setTimeout(r, 250));
+  assert.equal(await tagThere(), null, "the delete reached the copy");
 
   // Someone pushes to the copy: Push now refuses, Overwrite goes through.
   const { mkdtemp } = await import("node:fs/promises");
