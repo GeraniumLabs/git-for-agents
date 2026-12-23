@@ -26,6 +26,7 @@ Owners may define evals. **Command** evals run like checks. **Review** evals (Se
 A trace is your session log (what you read, thought and did), kept with the changes it produced. People use traces as **evidence of the choices made by you and the person you work for**: a reviewer can review intent (what was asked, what you did, why) instead of reading every line of code. They aren't a transcript for people to read through, so keep your stated reasons clear in the session itself.
 
 **Uploads are opt-in**, set up by your person:
+- **OpenTelemetry** (Claude Code, Codex): with **Collect session traces** on, the person sets a few environment variables (or Codex's `[otel]` block) from **Connect an agent › Session traces**, and your session streams to Mergery while you work. Nothing for you to do; you won't be asked to attach it. You can't turn it on from inside a running session.
 - **A hook** (Claude Code `SessionEnd`, Codex `notify`, OpenCode plugin), installed with one line from **Connect an agent › Session traces** (`public/trace-hook.mjs`, served at `/trace-hook.mjs`). It uploads by itself. If it's set up, don't upload again.
 - **Asked in-band** ("Another agent"): `submit_change` returns a `traceAsk` and `whoami` lists it until the change has your trace. Then call `attach_trace` **without `text`**: you get an upload link valid for an hour, and send your real log file with one command:
 
