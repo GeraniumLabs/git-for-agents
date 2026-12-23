@@ -4,10 +4,10 @@
 // into main through a queue. Main is only ever written by this object.
 
 import { DurableObject } from "cloudflare:workers";
-import { DivergedError, WS_DEPTH, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
+import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, unifiedDiff, type FileConflict, type FileChange, type Remote } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } from "./paths";
-import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
+import { MERGE_ATTEMPTS, MERGE_LOCK_MS, MERGE_PASS_MS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "./mergelock";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
 import { loginCommands } from "./gitlogin";
 import { aliasUrl } from "./gitalias";
@@ -141,10 +141,10 @@ const MERGE_IDENTITY = { name: "Mergery merge queue", email: "merge-queue@merger
 const STEERING = new Set(["directive", "main.frozen", "main.unfrozen", "paths.protected", "delegate.configured"]);
 /** Events a person might care about, shown on the overview instead of the full stream. */
 const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
+  "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published", "standin.acted", "review.agent_failed"];
 /** Events that can put something in front of a person; stand-in webhooks are checked after them. */
-const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "checks.misconfigured", "proposal.made", "task.assigned"]);
+const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "merge.stalled", "checks.misconfigured", "proposal.made", "task.assigned"]);
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
 const CHATTER_LIMIT = 20;
@@ -167,8 +167,8 @@ const MIRROR_PUSH_MS = 120_000;
 const CHECK_PASS_TTL_MS = 24 * 3_600_000;
 /** Past this many bytes of objects, the next main checkout starts fresh instead of from the last one. */
 const SEED_BYTES = 64 * 1024 * 1024;
-/** Failed merge attempts before a change goes back to its author with merge.failed, instead of retrying forever. */
-const MERGE_ATTEMPTS = 5;
+/** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
+const RECONCILE_HISTORY = 50;
 /** A merge still "merging" this long after it started was cut off (the object restarted mid-merge): check main and finish it. */
 const MERGE_STALL_MS = 5 * 60_000;
 /** How long a workspace outlives the change that landed (or closed) it, before its Artifacts repo is deleted. */
@@ -2928,7 +2928,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** Head, merge base, changed files and patch of a workspace against main. */
   private async analyze(wsName: string) {
-    const w = await this.openMain("read");
+    const w = await this.openMain("read", undefined, MERGE_HISTORY);
     const main = (await w.head())!;
     const head = await w.fetchFrom("ws", this.remote(wsName, await this.token(wsName, "read")), "main", WS_DEPTH);
     const base = (await w.mergeBase(main, head)) ?? main;
@@ -3624,7 +3624,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let w: Workspace, mainW: Remote, main: string;
     try {
       mainW = await this.mainRemote("write");
-      w = await this.openMain("write", mainW);
+      w = await this.openMain("write", mainW, MERGE_HISTORY);
       main = (await w.head())!;
     } catch (e: any) {
       return this.retryMerge(ids, e);
@@ -4403,7 +4403,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const out: { id: number; outcome: string; commit?: string }[] = [];
     let w: Workspace;
     try {
-      w = await this.openMain("read");
+      w = await this.openMain("read", undefined, MERGE_HISTORY);
     } catch (e) {
       console.error("reconcile: can't read main", e);
       return [];
@@ -4413,25 +4413,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const ch = this.change(r.id as number);
       if (ch.status === "merging" && isMergeLockActive(this.mergingSince)) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
       let onMain = false;
-      try { onMain = !!ch.head && (await w.isAncestor(ch.head, tip, true)); } catch { onMain = false; /* main never received the commit */ }
+      // A change cut off after main moved landed in the last few commits: look that far back, not through
+      // all of history, which is what a "no" (the usual answer) would otherwise fetch.
+      try { onMain = !!ch.head && (await w.isAncestor(ch.head, tip, RECONCILE_HISTORY)); } catch { onMain = false; /* main never received the commit */ }
       if (!onMain) {
         if (ch.status === "merging") {
           // Count it like any failed attempt: a merge that is cut off every time (checks that outlast
           // the alarm, say) otherwise loops forever, paying for a machine each round.
-          const attempts = Number(this.meta(`merge_attempts:${ch.id}`) ?? 0) + 1;
-          if (attempts >= MERGE_ATTEMPTS) {
-            this.setMeta(`merge_attempts:${ch.id}`, null);
-            this.sql.exec("UPDATE changes SET status = 'changes_requested', updated_at = ? WHERE id = ?", Date.now(), ch.id);
-            const error = "the merge was cut off before main moved, every time (often checks that run longer than a merge can wait)";
-            this.emit("merge.failed", { change: ch.id, task: ch.task_id, to: ch.agent_id, data: { error, attempts,
-              advice: `Merging was cut off ${attempts} times (${error}). Check how long the project's checks take with run_checks, then update_change to queue it again, or withdraw_change if it's no longer needed.` } });
-            out.push({ id: ch.id, outcome: "stopped after repeated cut-offs" });
-            continue;
-          }
-          this.setMeta(`merge_attempts:${ch.id}`, String(attempts));
-          this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), ch.id);
-          this.emit("merge.retry", { change: ch.id, task: ch.task_id, data: { error: "the merge was cut off before main moved; trying again", reconciled: true, attempt: attempts, of: MERGE_ATTEMPTS } });
-          await this.armAlarm(Date.now() + 1000);
+          // A cut-off is the queue's trouble (the object ran out of memory or was restarted), not the change's:
+          // count it like any failed attempt, which slows the retries down past MERGE_ATTEMPTS, and keep the approval.
+          const attempts = this.countMergeFailure(ch, "the merge was cut off before main moved; trying again", true);
+          await this.armAlarm(Date.now() + mergeRetryDelay(attempts));
         }
         out.push({ id: ch.id, outcome: ch.status === "merging" ? "requeued" : "not on main" });
         continue;
@@ -5422,8 +5414,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * operation), but it starts from the objects the last one fetched, so only
    * what changed since comes over the network.
    */
-  private async openMain(mode: "read" | "write", remote?: Remote): Promise<Workspace> {
-    const w = await Workspace.open(remote ?? (await this.mainRemote(mode)), "main", this.seed());
+  private async openMain(mode: "read" | "write", remote?: Remote, depth = HISTORY): Promise<Workspace> {
+    const w = await Workspace.open(remote ?? (await this.mainRemote(mode)), "main", this.seed(), depth);
     this.mainSeed = w;
     return w;
   }
@@ -5790,7 +5782,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (task.assignee !== actor.id && actor.id !== "admin") throw new HttpError(403, `task ${taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name})`);
     if (!this.checks) throw new HttpError(409, "this project has no check command; an owner sets one in Settings");
     if (!task.workspace) throw new HttpError(409, `task ${taskId} has no workspace yet; claim it first`);
-    const w = await this.openMain("read");
+    const w = await this.openMain("read", undefined, MERGE_HISTORY);
     const main = (await w.head())!;
     const head = await w.fetchFrom("ws", this.remote(task.workspace as string, await this.token(task.workspace as string, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, head) ? null : await w.merge(main, head);
@@ -6004,20 +5996,28 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.withdraw(id, null, `its workspace ${ch.workspace} no longer exists, so it can't land (${error})`);
         continue;
       }
-      const attempts = Number(this.meta(`merge_attempts:${id}`) ?? 0) + 1;
-      if (attempts >= MERGE_ATTEMPTS) {
-        // Stop instead of looping: the author hears why, and can fix and update_change, or withdraw_change.
-        this.setMeta(`merge_attempts:${id}`, null);
-        this.sql.exec("UPDATE changes SET status = 'changes_requested', updated_at = ? WHERE id = ?", Date.now(), id);
-        this.emit("merge.failed", { change: id, task: ch.task_id, to: ch.agent_id, data: { error, attempts,
-          advice: `Merging failed ${attempts} times (${error}). Fix what's wrong and update_change to queue it again, or withdraw_change if it's no longer needed.` } });
-        continue;
-      }
-      this.setMeta(`merge_attempts:${id}`, String(attempts));
-      // Back off: 5 s, 10 s, 20 s, … up to 5 minutes.
-      this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now() + Math.min(5000 * 2 ** (attempts - 1), 300_000), id);
-      this.emit("merge.retry", { change: id, task: ch.task_id, data: { error, attempt: attempts, of: MERGE_ATTEMPTS } });
+      this.countMergeFailure(ch, error);
     }
+  }
+
+  /**
+   * A merge attempt failed for the queue's own reasons: put the change back
+   * in the queue, approval and all, a little later each time (5 s, 10 s, 20 s,
+   * … up to 5 minutes). From MERGE_ATTEMPTS on it is tried every
+   * MERGE_SLOW_RETRY_MS, and merge.stalled tells people and the author once,
+   * since retrying alone isn't fixing it. Returns the attempt's number.
+   */
+  private countMergeFailure(ch: any, error: string, reconciled = false): number {
+    const attempts = Number(this.meta(`merge_attempts:${ch.id}`) ?? 0) + 1;
+    this.setMeta(`merge_attempts:${ch.id}`, String(attempts));
+    const wait = mergeRetryDelay(attempts);
+    this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now() + wait, ch.id);
+    this.emit("merge.retry", { change: ch.id, task: ch.task_id, data: { error, ...(reconciled ? { reconciled } : {}), attempt: attempts, of: MERGE_ATTEMPTS, retryIn: wait } });
+    if (attempts === MERGE_ATTEMPTS) {
+      this.emit("merge.stalled", { change: ch.id, task: ch.task_id, to: ch.agent_id, data: { error, attempts, retryEveryMinutes: MERGE_SLOW_RETRY_MS / 60_000,
+        advice: `Merging failed ${attempts} times for reasons outside the change (${error}). It keeps its approval and stays queued, tried again every ${MERGE_SLOW_RETRY_MS / 60_000} minutes. Nothing to fix in the change; withdraw_change if it's no longer needed.` } });
+    }
+    return attempts;
   }
 
   /** Main moved: tell every other active agent whose work touches what landed. */
@@ -6069,9 +6069,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!task.workspace) throw new HttpError(400, "task has no workspace yet; claim it first");
     const wsRow = this.sql.exec("SELECT * FROM workspaces WHERE name = ?", task.workspace).one() as any;
     const wsRemote = this.remote(task.workspace, await this.token(task.workspace, "write"));
-    const w = await Workspace.open(wsRemote, "main", this.seed());
+    const w = await Workspace.open(wsRemote, "main", this.seed(), MERGE_HISTORY);
     const ours = (await w.head())!;
-    const main = await w.fetchFrom("main", await this.mainRemote("read"));
+    const main = await w.fetchFrom("main", await this.mainRemote("read"), "main", MERGE_HISTORY);
     if (await w.isAncestor(main, ours)) return { status: "up-to-date", head: ours };
     const result = await w.merge(ours, main, resolutions ?? {});
     if (!result.tree) {
