@@ -10,6 +10,9 @@ export const S = {
   user: null,
   auth: { github: false, dev: false },
   notMember: false,
+  code: null, // what the page shows: { key, target, q, files, tree, label }
+  review: null, // the change on screen: { id, c, rv, pending, view, since, inter }
+  blameFocus: null,
 };
 
 export const $ = (s) => document.querySelector(s);
