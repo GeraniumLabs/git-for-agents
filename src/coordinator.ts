@@ -1444,7 +1444,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "tasks" && b && !c) return json(this.taskView(Number(b)));
       if (a === "changes" && b && c === "reviewers") return json({ candidates: this.reviewerCandidates(Number(b), Number(url.searchParams.get("limit") ?? 5)), requested: this.reviewRequests(Number(b)) });
       if (a === "changes" && b && c === "interdiff") return json(await this.interdiff(Number(b), url.searchParams));
-      // A change's intent comes from its session traces, so it's for the people who can read those (below).
+      // A change's Intent view is for the project's members, with trace steps only for those who can read traces (below).
       if (a === "changes" && b && c === "evals") return json({ evals: this.changeEvals(Number(b)) });
       if (a === "changes" && b && c !== "intent") return json(await this.changeDetail(Number(b)));
       if (a === "review-tasks") return json(this.reviewTasks(url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
@@ -1702,9 +1702,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "skills" && b === "show" && m === "GET") return json(await this.getSkill(actor, url.searchParams.get("ref") ?? url.searchParams.get("name") ?? "", url.searchParams.get("file")));
     // Traces are for the project's people (and its agents, if an owner allows), even on a public project,
     // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
+    // The Intent view's stated part (the task, people's decisions and reviews, the agent's own plan, reasons and summary) is
+    // for anyone in the project, agents included, so agent reviewers can review intent. Steps from session traces come
+    // along only for those who can read traces; the OTLP export is all trace, so it stays behind the same gate.
     if (a === "changes" && b && c === "intent" && m === "GET") {
-      this.assertCanReadTraces(actor);
-      return d === "otlp" ? json(await this.changeIntentOtlp(Number(b))) : json(await this.changeIntent(Number(b)));
+      if (d === "otlp") { this.assertCanReadTraces(actor); return json(await this.changeIntentOtlp(Number(b))); }
+      return json(await this.changeIntent(Number(b), { traces: this.canReadTraces(actor) }));
     }
     // Asking Mergery about what it holds, the incident view and the factory report: people only, like traces.
     if (a === "ask" && m === "POST") { this.assertCanReadTraces(actor); return json(await this.askLoom(actor, body)); }
@@ -3247,7 +3250,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path?: string; line?: number; step?: { trace: number; seq: number }; body: string; blocking?: boolean }[] }) {
     const ch = this.change(id);
     if (!["approve", "request_changes", "comment"].includes(body.verdict)) throw new HttpError(400, "verdict must be approve, request_changes or comment");
-    if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the session traces)");
+    if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the Intent view: get_intent)");
     const mode = body.mode ?? null;
     if (ch.agent_id === actor.id) throw new HttpError(403, "agents cannot review their own change");
     // A review can't change what already happened; it used to flip merged and
@@ -10190,9 +10193,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private get traceLimits() { return traceLimits(this.env, this.meta("plan")); }
 
+  private canReadTraces(actor: Agent): boolean {
+    if (actor.role === "human") return !actor.standin;
+    return this.traceSettings.agentsCanRead;
+  }
+
   private assertCanReadTraces(actor: Agent) {
-    if (actor.role === "human" && !actor.standin) return;
-    if (actor.role !== "human" && this.traceSettings.agentsCanRead) return;
+    if (this.canReadTraces(actor)) return;
     throw new HttpError(403, actor.role === "human" ? "a stand-in key can't read traces" : "only the project's people can read traces; an owner can let agents read them in Settings");
   }
 
@@ -10525,18 +10532,21 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * change's files with the reasons it gave, each pinned to a step of a
    * fingerprinted trace.
    */
-  private async changeIntent(id: number) {
+  /** A change's Intent view. With traces: false (a reader who can't read traces), only what isn't from a session trace. */
+  private async changeIntent(id: number, opts: { traces?: boolean } = {}) {
     const ch = this.change(id);
     const task = this.task(ch.task_id);
     const files: unknown = typeof ch.files === "string" ? JSON.parse(ch.files) : ch.files;
     const paths: string[] = (Array.isArray(files) ? files : []).map((f: any) => (typeof f === "string" ? f : f?.path)).filter(Boolean);
-    const traces = this.sql.exec(`SELECT * FROM traces WHERE ${LIVE_TRACE} AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id`, id, id).toArray() as any[];
+    const linked = this.sql.exec(`SELECT * FROM traces WHERE ${LIVE_TRACE} AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id`, id, id).toArray() as any[];
+    const traces = opts.traces === false ? [] : linked;
     const person: any[] = [];
     const agent: any[] = [];
     for (const t of traces) {
       const it = intentOf(await this.traceSteps(t.id), { paths, taskId: ch.task_id as number, changeId: id });
-      for (const a of it.asks) person.push({ kind: "ask", text: a.text, at: a.ts, trace: t.id, seq: a.seq });
-      for (const a of it.acts) agent.push({ ...a, at: a.ts, trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id) });
+      // step is what review_change takes to comment on a decision rather than a line.
+      for (const a of it.asks) person.push({ kind: "ask", text: a.text, at: a.ts, trace: t.id, seq: a.seq, step: { trace: t.id, seq: a.seq } });
+      for (const a of it.acts) agent.push({ ...a, at: a.ts, trace: t.id, step: { trace: t.id, seq: a.seq }, agent: t.agent_id, agentName: this.agentName(t.agent_id) });
     }
     const people = new Set(["admin", ...this.sql.exec("SELECT id FROM agents WHERE role = 'human'").toArray().map((r) => r.id as string)]);
     for (const d of this.decisionRows("retired_at IS NULL AND (change_id = ? OR task_id = ?)", id, ch.task_id)) person.push({ kind: "decision", text: d.decision, question: d.question, at: d.created_at, by: d.by, byName: d.byName });
@@ -10562,6 +10572,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       person, agent,
       evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id), person: this.humanRef(this.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
       unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && (a.why || a.trace) && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
+      ...(traces.length < linked.length ? {
+        tracesHidden: linked.length - traces.length,
+        note: `${linked.length - traces.length} session trace${linked.length - traces.length === 1 ? "" : "s"} on this change ${linked.length - traces.length === 1 ? "is" : "are"} left out: only the project's people can read traces, unless an owner lets agents read them in Settings. This is the agent's stated intent, people's decisions and reviews; unexplained counts only the reasons shown here.`,
+      } : {}),
     };
   }
 

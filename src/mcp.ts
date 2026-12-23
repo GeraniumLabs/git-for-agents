@@ -336,7 +336,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "get_change",
-    description: "Read a change: its patch, the author's summary and context, declared intents, files touched outside those intents, reviews, review threads (line comments with replies; open blocking ones must be resolved before it merges), the review brief (which files are riskiest and whether a person needs to look), and any conflicts with who caused them. sinceMyReview=true adds what changed since you last reviewed it.",
+    description: "Read a change: its patch, the author's summary and context, declared intents, files touched outside those intents, reviews, review threads (line comments with replies; open blocking ones must be resolved before it merges), the review brief (which files are riskiest and whether a person needs to look), and any conflicts with who caused them. sinceMyReview=true adds what changed since you last reviewed it. get_intent reads what was asked and decided behind it.",
     inputSchema: obj({ changeId: num("Change id"), sinceMyReview: { type: "boolean", description: "Also return the diff from the version you last reviewed to the current one" } }, ["changeId"]),
     run: async (a, call) => {
       const detail = await call("GET", `/changes/${a.changeId}`);
@@ -346,9 +346,15 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "get_intent",
+    description: "Read a change's Intent view: what was asked and decided, and why the agent did what it did, so you can review intent rather than only code. Returns the task; person (people's asks, decisions and reviews); agent (the author's acts in order: its declared plan, each file with its reason, and its submit summary, marked stated, plus the steps from its session traces); unexplained (files nothing explains); evidence (the traces it came from). A step from a trace carries step {trace, seq}: pass that to review_change's comments to question the decision instead of a line. Trace steps are included only if the project's owners let agents read traces; otherwise tracesHidden says how many traces were left out and you get the stated part.",
+    inputSchema: obj({ changeId: num("Change id") }, ["changeId"]),
+    run: (a, call) => call("GET", `/changes/${a.changeId}/intent`),
+  },
+  {
     name: "review_change",
-    description: "Review another agent's change. verdict: approve, request_changes or comment. Each comment opens a thread the author must answer: on a line (path, line), or on a decision in the author's session trace (step: {trace, seq}, from get_change's intent); with request_changes (or blocking=true) the change can't merge until the thread is resolved. Approving resolves your own open threads. Approvals on the current head move the change into the merge queue. Start with the brief from get_change: it ranks files by risk.",
-    inputSchema: obj({ changeId: num("Change id"), verdict: { type: "string", enum: ["approve", "request_changes", "comment"] }, body: str("Review summary"), mode: { type: "string", enum: ["code", "intent"], description: "How you reviewed: code if you read the diff, intent if you judged what was asked and decided (the change's session traces) without reading every line. Recorded with the review" }, comments: { type: "array", items: obj({ path: str("File (for a line comment)"), line: num("Line in the new version of the file"), step: obj({ trace: num("Session trace id"), seq: num("Step number in that trace") }, ["trace", "seq"]), body: str("Comment"), blocking: { type: "boolean", description: "Must be resolved before merge (default: true with request_changes, false otherwise)" } }, ["body"]) } }, ["changeId", "verdict"]),
+    description: "Review another agent's change. verdict: approve, request_changes or comment. Each comment opens a thread the author must answer: on a line (path, line), or on a decision in the author's session trace (step: {trace, seq}, from get_intent); with request_changes (or blocking=true) the change can't merge until the thread is resolved. Approving resolves your own open threads. Approvals on the current head move the change into the merge queue. Start with the brief from get_change: it ranks files by risk.",
+    inputSchema: obj({ changeId: num("Change id"), verdict: { type: "string", enum: ["approve", "request_changes", "comment"] }, body: str("Review summary"), mode: { type: "string", enum: ["code", "intent"], description: "How you reviewed: code if you read the diff, intent if you judged what was asked and decided (get_intent) without reading every line. Recorded with the review" }, comments: { type: "array", items: obj({ path: str("File (for a line comment)"), line: num("Line in the new version of the file"), step: obj({ trace: num("Session trace id"), seq: num("Step number in that trace") }, ["trace", "seq"]), body: str("Comment"), blocking: { type: "boolean", description: "Must be resolved before merge (default: true with request_changes, false otherwise)" } }, ["body"]) } }, ["changeId", "verdict"]),
     run: (a, call) => call("POST", `/changes/${a.changeId}/reviews`, a),
   },
   {

@@ -1809,9 +1809,19 @@ test("a change's intent: the person's asks and decisions, the agent's acts and r
   await admin.review(ch.id, "approve", "Trimming at the source is right");
 
   const base = `${url}/api/projects/${name}`;
-  assert.equal((await fetch(`${base}/changes/${ch.id}/intent`)).status, 401, "intent comes from traces: people only");
-  assert.equal((await fetch(`${base}/changes/${ch.id}/intent`, { headers: { authorization: `Bearer ${ada.key}` } })).status, 403);
+  assert.equal((await fetch(`${base}/changes/${ch.id}/intent`)).status, 401, "a private project's intent is for its members");
+  // An agent reviewer gets the stated part without the trace gate: the person's review, the agent's own account, no trace steps.
+  const rex = admin.as((await admin.addAgent("rex", "reviewer")).key);
+  const stated = await rex.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(stated.traced, false);
+  assert.equal(stated.tracesHidden, 1);
+  assert.match(stated.note, /an owner lets agents read them in Settings/);
+  assert.deepEqual(stated.person.map((p: any) => p.kind), ["review"], "no asks from the trace");
+  assert.ok(stated.agent.length && stated.agent.every((a: any) => a.stated && !a.step), "only the agent's stated acts");
+  assert.deepEqual(stated.evidence, []);
+  assert.equal((await fetch(`${base}/changes/${ch.id}/intent/otlp`, { headers: { authorization: `Bearer ${rex.key}` } })).status, 403, "the OTLP export is all trace");
   const it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(it.tracesHidden, undefined);
   assert.deepEqual(it.paths, ["src/db.js"]);
   assert.deepEqual(it.person.map((p: any) => [p.kind, p.text]), [["ask", "Trim titles before saving"], ["review", "approved: Trimming at the source is right"]]);
   assert.equal(it.traced, true);
@@ -1819,8 +1829,17 @@ test("a change's intent: the person's asks and decisions, the agent's acts and r
   assert.deepEqual(it.agent.filter((a: any) => a.stated).map((a: any) => [a.kind, a.what]), [["loom", `Submitted change #${ch.id}`]], "the agent's own account comes along");
   assert.match(it.agent[0].why, /keeps every caller covered/);
   assert.equal(it.agent[0].trace, tr.id);
+  assert.deepEqual(it.agent[0].step, { trace: tr.id, seq: it.agent[0].seq }, "a step id review_change takes");
   assert.deepEqual(it.evidence.map((e: any) => [e.trace, e.sha256]), [[tr.id, tr.sha256]]);
   assert.deepEqual(it.unexplained, []);
+  // Once an owner lets agents read traces, the agent reviewer sees the steps and can comment on one.
+  await admin.req("POST", "/settings", { traces: { agentsCanRead: true } });
+  const full = await rex.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(full.traced, true);
+  assert.deepEqual(full.agent.filter((a: any) => !a.stated).map((a: any) => a.kind), ["edit", "command"]);
+  const step = full.agent.find((a: any) => a.step).step;
+  const rv = await rex.req("POST", `/changes/${ch.id}/reviews`, { verdict: "comment", mode: "intent", comments: [{ step, body: "Why trim in db.js and not the form?" }] });
+  assert.ok(rv);
   assert.equal((await admin.change(ch.id)).status !== undefined, true, "the public change view still works");
 });
 
