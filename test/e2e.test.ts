@@ -543,6 +543,52 @@ test("task priority: people set any level, agents only high, urgent leads the wo
   assert.equal((await admin.req("GET", "/attention")).items.length, before);
 });
 
+test("tags and releases: owners tag a version of main with notes drafted from what landed; agents can read but not tag", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-tags");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "tags", files: SEED, requiredApprovals: 0 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const land = async (title: string) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.write(ws, { [`notes/${t.id}.md`]: `${title}\n` }, title);
+    const ch = await ada.submit(t.id, title, title, { plan: [title] });
+    for (let i = 0; i < 60 && (await ada.change(ch.id)).status !== "merged"; i++) await new Promise((r) => setTimeout(r, 500));
+    return { task: t, change: ch };
+  };
+  const one = await land("Add a schema");
+  await admin.req("POST", "/decisions", { question: "Which database?", decision: "SQLite for now", taskId: one.task.id });
+
+  const draft = await ada.req("GET", "/tags/draft");
+  assert.equal(draft.since, null);
+  assert.deepEqual(draft.changes.map((c: any) => c.id), [one.change.id]);
+  assert.match(draft.notes, /Add a schema/);
+  assert.match(draft.notes, /SQLite for now/);
+
+  // Only owners tag and delete; names are checked and unique.
+  await assert.rejects(ada.req("POST", "/tags", { name: "v1.0.0", notes: "x" }), /only the project's owners/);
+  await assert.rejects(admin.req("POST", "/tags", { name: "v 1" }), /tag name/);
+  const v1 = await admin.req("POST", "/tags", { name: "v1.0.0", notes: draft.notes });
+  assert.equal(v1.version, draft.version);
+  assert.equal(v1.changes, 1);
+  assert.ok(v1.commit);
+  await assert.rejects(admin.req("POST", "/tags", { name: "v1.0.0" }), /already a tag/);
+
+  // The next draft starts after the tag.
+  const two = await land("Use the schema");
+  const next = await admin.req("GET", "/tags/draft");
+  assert.equal(next.since.name, "v1.0.0");
+  assert.deepEqual(next.changes.map((c: any) => c.id), [two.change.id]);
+  const list = await ada.req("GET", "/tags");
+  assert.deepEqual(list.tags.map((t: any) => t.name), ["v1.0.0"]);
+
+  await assert.rejects(ada.req("DELETE", "/tags/v1.0.0"), /only the project's owners/);
+  await admin.req("DELETE", "/tags/v1.0.0");
+  assert.deepEqual((await admin.req("GET", "/tags")).tags, []);
+});
+
 test("the task board: each task says which of the tasks it depends on haven't landed yet", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");

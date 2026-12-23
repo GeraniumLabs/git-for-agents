@@ -1115,6 +1115,18 @@ dialog.dv-full iframe { flex: 1; width: 100%; border: 1px solid var(--line); bor
 @media (min-width: 901px) { a.button.dv-jump { display: none; } }
 .audit-row .audit-when { flex: none; min-width: 4.5em; }
 
+/* Releases on the code page (#code/releases): main's tags and their notes. */
+.tag-new { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 14px; }
+.tag-new summary { cursor: pointer; font-weight: 600; }
+.tag-new .row { gap: 8px; margin: 8px 0; flex-wrap: wrap; align-items: center; }
+.tag-new input { flex: 1; min-width: 160px; }
+.tag-new textarea { width: 100%; box-sizing: border-box; font: inherit; }
+.release { border-top: 1px solid var(--line); padding: 10px 0; }
+.release:first-of-type { border-top: 0; }
+.release-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.release-head h2 { margin: 0; font-size: var(--fs-16); text-transform: none; letter-spacing: 0; color: var(--ink); }
+.release-notes { margin-top: 6px; overflow-wrap: anywhere; }
+
 /* Settings › Email me: how often, and which kinds of item. */
 .mail-prefs { margin: 8px 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .mail-prefs fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px 8px; margin: 0; display: grid; gap: 4px; }
