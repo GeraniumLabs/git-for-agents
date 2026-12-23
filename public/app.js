@@ -2764,6 +2764,8 @@ async function showSettings(tab) {
     ${isOwner() ? `<div class="row"><button class="ghost" id="mode-toggle">${state?.project?.approvalMode === "count" ? "Weigh approvals by track record" : "Count every approval as one"}</button></div>` : ""}
     <p class="meta">${state?.project?.resolveThreads === false ? "<b>Threads don't hold changes back.</b> Line comments are advice; an approved change merges with threads still open." : "<b>Threads must be resolved.</b> A line comment sent with a request for changes (or marked as one to fix) keeps the change out of the merge queue until its author resolves it."}</p>
     ${isOwner() ? `<div class="row"><button class="ghost" id="threads-toggle">${state?.project?.resolveThreads === false ? "Require open threads to be resolved" : "Let changes merge with open threads"}</button></div>` : ""}
+    <p class="meta">${state?.project?.rulesProtected === false ? "<b>Rule files go through normal review.</b> Changes to <span class=\"mono\">AGENTS.md</span>, <span class=\"mono\">CLAUDE.md</span> and skills folders need only the usual approvals. They still show a Rules badge." : "<b>A person approves rule files.</b> Changes to <span class=\"mono\">AGENTS.md</span>, <span class=\"mono\">CLAUDE.md</span> and skills folders (<span class=\"mono\">.agents/skills</span>, <span class=\"mono\">.claude/skills</span>, …) tell every agent how to work, so they wait for a person, however many agents approve, and show a Rules badge."}</p>
+    ${isOwner() ? `<div class="row"><button class="ghost" id="rules-toggle">${state?.project?.rulesProtected === false ? "Have a person approve rule files" : "Let rule files go through normal review"}</button></div>` : ""}
     <h2 data-sec="checks">Checks</h2>
     <p class="meta">${state?.project?.checks ? `Before anything lands, the merge queue runs <span class="mono">${esc(state.project.checks.command)}</span> on main with the change in it, in a container. A change that fails goes back to its author with the output, like a conflict.` : "No checks yet. Set a command (for example <span class=\"mono\">npm ci && npm test</span>) and the merge queue runs it on main with each change before main moves."}</p>
     ${isOwner() ? `<div class="row"><input id="checks-cmd" class="mono grow" placeholder="npm ci && npm test" value="${esc(state?.project?.checks?.command ?? "")}"><button class="ghost" id="checks-save">Save</button></div>` : ""}
@@ -3038,6 +3040,11 @@ async function showSettings(tab) {
   };
   if ($("#bisect-toggle")) $("#bisect-toggle").onclick = async () => {
     try { const r = await act("POST", "/settings", { autoBisect: state.project.autoBisect === false }); state.project.autoBisect = r.autoBisect; } catch { return; }
+    showSettings();
+  };
+  if ($("#rules-toggle")) $("#rules-toggle").onclick = async () => {
+    try { const r = await act("POST", "/settings", { rulesProtected: state.project.rulesProtected === false }); state.project.rulesProtected = r.rulesProtected; } catch { return; }
+    toast(state.project.rulesProtected ? "Rule files need a person's approval" : "Rule files go through normal review");
     showSettings();
   };
   if ($("#noreview-save")) $("#noreview-save").onclick = async () => {
@@ -3911,7 +3918,7 @@ function drawReview() {
   $("#review").innerHTML = `
     <div class="rv-top">
       <a class="button ghost mini" href="#">← ${esc(project)}</a>
-      <h1>${esc(c.title)} <span class="meta">#${c.id}</span> <span class="pill ${c.status}">${c.status.replace("_", " ")}</span></h1>
+      <h1>${esc(c.title)} <span class="meta">#${c.id}</span> <span class="pill ${c.status}">${c.status.replace("_", " ")}</span>${c.approval?.rules?.length ? ` <span class="pill rules" title="${esc(`Changes the repo's rules for agents: ${c.approval.rules.join(", ")}`)}">Rules</span>` : ""}</h1>
       <div class="meta">${who(c.agent_id)}${c.human ? ` <span title="The person ${esc(name(c.agent_id))} works for">(for ${esc(c.human.login)})</span>` : ""} ${c.status === "merged" ? "landed this" : "wants to land this"} for <a href="#task/${c.task.id}">task #${c.task.id} “${esc(c.task.title)}”</a> · updated ${ago(c.updated_at)} ago · <span class="add">+${added}</span> <span class="del">−${removed}</span> in ${plural(c.brief.files.length, ["file", "files"])}</div>
       ${changeShapeHtml(c.brief.files)}
       ${c.summary ? descriptionHtml(c.summary, { open: review.descOpen }) : ""}
@@ -4076,7 +4083,7 @@ function whyPanel(c, rv) {
   const a = c.approval;
   const meter = a ? `<div class="meter"><span style="width:${Math.min(100, a.needed ? (a.weight / a.needed) * 100 : 100)}%"></span></div>
     <div class="meta">${a.weight} of ${a.needed} approval weight${a.approvers.length ? `: ${a.approvers.map((x) => `${esc(x.name)} ${x.weight}×`).join(", ")}` : ""}</div>
-    ${a.humanNeeded ? `<div class="warn">Touches protected paths, so a person must approve.</div>` : ""}
+    ${a.humanNeeded ? `<div class="warn">${a.rules?.length && a.guarded?.every((p) => a.rules.includes(p)) ? "Changes the repo's rules for agents (guides or skills), so a person must approve." : "Touches protected paths, so a person must approve."}</div>` : ""}
     ${a.outsideNeeded ? `<div class="warn">Made by a team, so teammates count half and it needs one approval from outside the team.</div>` : ""}
     ${a.openThreads ? `<div class="warn">${plural(a.openThreads, ["blocking thread", "blocking threads"])} still open.</div>` : ""}` : "";
   const ctxHtml = agentContextHtml(c.context?.context);
