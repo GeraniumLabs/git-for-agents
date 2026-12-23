@@ -139,6 +139,22 @@ export const DIRECTIVES_HEADER = "x-loom-directives";
 const MERGE_IDENTITY = { name: "Mergery merge queue", email: "merge-queue@mergery.dev" };
 /** Project-wide events every agent hears about, whatever it is working on. */
 const STEERING = new Set(["directive", "main.frozen", "main.unfrozen", "paths.protected", "delegate.configured"]);
+/**
+ * The audit log: what people, the deputy and stand-ins did to steer or govern the project
+ * (settings, people, keys, freezes, protected paths, visibility). Everything stays in events;
+ * this is the slice Settings shows its members.
+ */
+export const AUDIT_TYPES = ["project.created", "project.visibility", "settings.changed", "paths.protected", "paths.no_review", "main.frozen", "main.unfrozen",
+  "member.added", "member.removed", "agent.human_set", "agent.key_rotated", "agent.limits", "agent.paused", "agent.resumed", "limits.defaults",
+  "join_code.created", "join_code.revoked", "hook.created", "hook.deleted", "mirror.set", "mirror.removed", "settings.key_saved", "settings.key_removed",
+  "settings.check_secret_saved", "settings.check_secret_removed", "settings.eval_saved", "settings.eval_removed", "trace_key.created", "trace_key.revoked",
+  "standin.created", "standin.updated", "standin.revoked", "standin.acted", "delegate.configured", "delegate.decided", "delegate.escalated",
+  "project.renamed", "project.archived", "project.unarchived", "project.transferred",
+  "directive", "task.assigned", "task.deleted", "dispute.ruled", "issues.imported"];
+/** Events that count for the audit log only when a person or the deputy did them: approving and answering for people. */
+export const AUDIT_BY_PEOPLE = ["review.submitted", "question.answered", "deliverable.approved", "deliverable.revision_requested"];
+/** Settings whose old and new values go in the audit log; the rest only say they changed (they can hold long text or keys). */
+const AUDIT_VALUES = new Set(["requiredApprovals", "approvalMode", "autoBisect", "resolveThreads", "checks"]);
 /** Events a person might care about, shown on the overview instead of the full stream. */
 const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
   "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
@@ -1630,9 +1646,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "settings" && m === "POST") {
       ownerOnly("change settings");
+      const before = this.auditedSettings();
       if (body.displayName !== undefined) this.setDisplayName(actor, body.displayName);
       if (body.requiredApprovals !== undefined) this.setMeta("required_approvals", String(body.requiredApprovals));
-      if (body.protectedPaths !== undefined) this.setMeta("protected_paths", JSON.stringify(body.protectedPaths));
+      if (body.protectedPaths !== undefined && JSON.stringify(body.protectedPaths) !== JSON.stringify(this.protectedPaths)) {
+        if (!Array.isArray(body.protectedPaths)) throw new HttpError(400, "protectedPaths is a list of paths");
+        this.protect(actor, body.protectedPaths.map(String));
+      }
       if (body.rulesProtected !== undefined) {
         this.setMeta("rules_protected", body.rulesProtected ? "on" : "off");
         this.emit("paths.protected", { actor: actor.id, data: { paths: this.protectedPaths, rules: this.rulesProtected } });
@@ -1652,6 +1672,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!["weighted", "count"].includes(body.approvalMode)) throw new HttpError(400, "approvalMode is weighted or count");
         this.setMeta("approval_mode", body.approvalMode);
       }
+      this.auditSettings(actor, before, this.auditedSettings());
       return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
     }
     if (a === "import" && b === "issues" && m === "POST") {
@@ -1660,6 +1681,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
+    if (a === "audit" && !b && m === "GET") {
+      if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read its audit log");
+      return json(this.auditLog(Number(url.searchParams.get("before") ?? 0), Number(url.searchParams.get("limit") ?? 50)));
+    }
     if (a === "me") return json(await this.withSkills(actor, this.me(actor), "whoami"));
     if (a === "skills" && b === "starter" && m === "POST") return json(await this.starterSkillTask(actor));
     if (a === "skills" && b === "show" && m === "GET") return json(await this.getSkill(actor, url.searchParams.get("ref") ?? url.searchParams.get("name") ?? "", url.searchParams.get("file")));
@@ -7171,6 +7196,43 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const paths = list.map(normalizePattern);
     this.setMeta("no_review_paths", JSON.stringify(paths));
     this.emit("paths.no_review", { actor: actor.id, data: { paths } });
+  }
+
+  /** The settings POST /settings can change that the audit log records, as plain values. */
+  private auditedSettings(): Record<string, unknown> {
+    return {
+      requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, autoBisect: this.meta("auto_bisect") !== "off", resolveThreads: this.threadsMustResolve,
+      checks: this.checks?.command ?? null, checkLimits: this.checks ? [this.checks.timeoutSec, this.checks.size] : null,
+      preview: this.previewSettings, questions: this.questionRules, reviewAgent: this.reviewAgent, traces: this.meta("trace_settings"),
+      trust: this.meta("trust"), model: this.modelOptions,
+    };
+  }
+
+  /** One settings.changed event for what an owner's save actually changed (visibility and paths have events of their own). */
+  private auditSettings(actor: Agent, before: Record<string, unknown>, after: Record<string, unknown>) {
+    const changes = Object.keys(after).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))
+      .map((setting) => (AUDIT_VALUES.has(setting) ? { setting, from: before[setting], to: after[setting] } : { setting }));
+    if (changes.length) this.emit("settings.changed", { actor: actor.id, data: { changes } });
+  }
+
+  /** Newest first, a page at a time: what people, the deputy and stand-ins did to govern the project. */
+  private auditLog(before: number, limit: number) {
+    const n = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const marks = (l: readonly string[]) => l.map(() => "?").join(", ");
+    const rows = this.sql.exec(
+      `SELECT * FROM events WHERE (type IN (${marks(AUDIT_TYPES)})
+         OR (type IN (${marks(AUDIT_BY_PEOPLE)}) AND (actor = ? OR actor = 'admin' OR actor IN (SELECT id FROM agents WHERE role = 'human'))))
+       AND (? = 0 OR seq < ?) ORDER BY seq DESC LIMIT ?`,
+      ...AUDIT_TYPES, ...AUDIT_BY_PEOPLE, DELEGATE_ID, before, before, n + 1).toArray();
+    const people = new Set(this.sql.exec("SELECT id FROM agents WHERE role = 'human'").toArray().map((r) => r.id as string));
+    const entries = this.rowsToEvents(rows.slice(0, n)).map((e) => ({
+      ...e,
+      actorName: e.type === "standin.acted" ? (e.data?.name ?? null) : this.agentName(e.actor),
+      // Who acted: a person, the deputy (for people), a stand-in (a person's own agent, within its rights), an agent, or Mergery itself.
+      as: e.type === "standin.acted" ? "stand-in" : e.actor === DELEGATE_ID ? "deputy" : !e.actor ? "mergery" : e.actor === "admin" || people.has(e.actor) ? "person" : "agent",
+      person: e.type === "standin.acted" ? this.agentName(e.actor) : null,
+    }));
+    return { entries, more: rows.length > n, before: entries.length ? entries[entries.length - 1].seq : null };
   }
 
   /** The name people see for the project. Its id (in links, git URLs and agents' config) never changes. */

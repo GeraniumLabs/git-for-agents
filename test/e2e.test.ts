@@ -3109,6 +3109,43 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
 });
 
+test("the audit log: owners' settings, protected paths, people and stand-ins, newest first, readable by members only", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-audit");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "who did what", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/members", { login: "mia" });
+  const cookie = ((await fetch(`${url}/auth/dev?login=mia`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const mia = (method: string, path: string, body?: unknown) => fetch(`${url}/api/projects/${name}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, ...(await r.json()) }));
+
+  await admin.req("POST", "/settings", { requiredApprovals: 2, protectedPaths: ["src/db.js"], autoBisect: false });
+  await admin.req("POST", "/settings", { requiredApprovals: 2 });
+  assert.equal((await mia("POST", "/settings", { requiredApprovals: 0 })).status, 403, "a member can't change settings");
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  await assert.rejects(ada.req("GET", "/audit"), /403/, "agents can't read the audit log");
+  const si = await admin.req("POST", "/standins", { for: "mia", name: "mia-pager", scopes: [] });
+  await assert.rejects(admin.as(si.key).req("GET", "/audit"), /403/, "nor can a stand-in key");
+
+  const log = await mia("GET", "/audit");
+  assert.equal(log.status, 200, "members read it");
+  const types = log.entries.map((e: any) => e.type);
+  const changed = log.entries.filter((e: any) => e.type === "settings.changed");
+  assert.equal(changed.length, 1, "a save that changes nothing adds nothing");
+  assert.deepEqual(changed[0].data.changes, [{ setting: "requiredApprovals", from: 1, to: 2 }, { setting: "autoBisect", from: true, to: false }]);
+  assert.equal(changed[0].as, "person");
+  assert.ok(types.includes("paths.protected"), "protecting paths in settings is recorded");
+  assert.ok(types.includes("member.added") && types.includes("standin.created"));
+  assert.ok(!types.includes("agent.joined"), "agents' own comings and goings stay out of it");
+  assert.ok(log.entries.every((e: any, i: number) => i === 0 || e.seq < log.entries[i - 1].seq), "newest first");
+
+  const page = await mia("GET", "/audit?limit=2");
+  assert.equal(page.entries.length, 2);
+  assert.equal(page.more, true);
+  const next = await mia("GET", `/audit?limit=2&before=${page.before}`);
+  assert.ok(next.entries.every((e: any) => e.seq < page.before), "the next page is older");
+});
+
 test("personal tokens act as their person on the project API until revoked; browser sessions are listed and signed out from elsewhere", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const name = project("e2e-pat");
