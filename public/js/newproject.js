@@ -1,5 +1,5 @@
 import { $, PLACEMENTS, S, act, ago, api, ask, esc, isOwner, site, slugParam, toast, track } from "./core.js";
-import { loadUser, showSignIn } from "./signin.js";
+import { showSignIn } from "./signin.js";
 
 // ── new projects ────────────────────────────────────────────────────────
 // ── optional session traces: a person's hook uploads their agent's sessions ──
@@ -309,21 +309,3 @@ export async function showNewProject(draft = null, org = "", importUrl = "") {
   if (!$("#detail").open) $("#detail").showModal();
   if (draft?.resume) $("#np-create").click();
 }
-$("#np-open").onclick = () => showNewProject();
-// Back from granting GitHub access for an import: reopen the form where it was.
-if (new URLSearchParams(location.search).get("new") === "1") {
-  let draft = null;
-  try { draft = JSON.parse(sessionStorage.getItem("loom-np-draft") ?? "null"); sessionStorage.removeItem("loom-np-draft"); } catch {}
-  const rest = new URLSearchParams(location.search);
-  rest.delete("new");
-  history.replaceState(null, "", `${location.pathname}${rest.size ? `?${rest}` : ""}${location.hash}`);
-  loadUser().then(() => showNewProject(draft));
-}
-// Back from Stripe Checkout: the webhook may land a moment after the person does.
-if (new URLSearchParams(location.search).get("billing") === "done") {
-  const q = new URLSearchParams(location.search); q.delete("billing");
-  history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`);
-  track("checkout_complete"); // queued until boot() starts analytics
-  setTimeout(() => toast("Thanks: you're on Mergery Pro"), 500);
-}
-try { const t = sessionStorage.getItem("loom-toast"); if (t) { sessionStorage.removeItem("loom-toast"); setTimeout(() => toast(t), 500); } } catch {}

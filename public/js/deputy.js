@@ -4,7 +4,7 @@ import { $, S, act, api, esc, toast } from "./core.js";
 const jevForm = $("#jev-form");
 const field = (n) => jevForm.elements.namedItem(n);
 export const listOf = (v) => v.split(",").map((x) => x.trim()).filter(Boolean);
-function fillJev() {
+export function fillJev() {
   const d = S.state.delegate;
   $("#jev-title").textContent = d.name && d.name !== "deputy" ? `${d.name}, the deputy` : "The deputy";
   $("#jev-status").textContent = d.jevConnected ? `It judges with ${d.jevUses}.` : "No decision model is connected, so only house rules and earlier decisions apply. Add a key in Settings.";
@@ -63,7 +63,7 @@ function showConf() {
   $("#jev-summary").innerHTML = jevSummary();
 }
 jevForm.oninput = showConf;
-async function fillJevContext() {
+export async function fillJevContext() {
   const box = $("#jev-context");
   try {
     const c = await api("/delegate/context");
@@ -79,7 +79,6 @@ async function fillJevContext() {
     ].join("");
   } catch { box.textContent = "Couldn't load it right now."; }
 }
-$("#jev-open").onclick = () => { fillJev(); fillJevContext(); $("#jev").showModal(); };
 $("#jev").onclose = async () => {
   if ($("#jev").returnValue !== "save") return;
   await act("POST", "/delegate", {

@@ -1,4 +1,4 @@
-import { $, S, act, ago, ask, canReadTraces, esc, isHuman, isOwner, keyHeader, keyQuery, loadingHtml, md, paint, plural, toast, track, when, who } from "./core.js";
+import { $, S, act, ago, canReadTraces, esc, isHuman, isOwner, keyHeader, loadingHtml, md, plural, toast, track, when, who } from "./core.js";
 import { wire } from "./dashboard.js";
 import { openPage, showTask } from "./pages.js";
 import { pendingHtml, threadHtml } from "./review.js";
@@ -241,37 +241,4 @@ export function intentHtml(it, shown = [], canComment = false) {
     ${it.traced ? "" : `<p class="meta">Evidence: what the agent told Mergery (its intent, a reason per file, its summary), marked <b>stated</b>. No session trace backs it yet; with traces on, each act is pinned to a fingerprinted step of the session${isOwner() ? ` (<a href="#settings/traces">Session traces</a>)` : ""}.</p>`}
     ${it.traced ? `<p class="meta">Evidence: ${it.evidence.map((e) => `trace #${e.trace}${e.version > 1 ? ` v${e.version}` : ""} by ${esc(e.agentName)}${e.person ? ` (for ${esc(e.person)})` : ""}${e.sha256 ? ` <span class="mono" title="${esc(e.sha256)}">sha256 ${esc(e.sha256.slice(0, 12))}</span>` : ""}`).join(" · ")}</p>` : ""}
   </div>`;
-}
-
-// ── attachments: screenshots, builds, logs and documents agents posted ─
-const bytes = (n) => n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
-const attUrl = (a, download = false) => `${a.url}?${download ? "download=1" : ""}${keyQuery()}`;
-const ATT_ICON = { video: "▶", audio: "♪", pdf: "PDF", text: "TXT", file: "⬇" };
-/** A gallery of attachments: images and video inline, everything else as a file to open or download. */
-export function attachmentsHtml(list, { where = true } = {}) {
-  if (!list?.length) return "";
-  const canRemove = (a) => S.me && (isHuman() || S.me.id === a.agent);
-  const place = (a) => !where ? "" : a.change ? ` · <a data-change="${a.change}">#${a.change}</a>` : a.task ? ` · <a data-task="${a.task}">task #${a.task}</a>` : " · project";
-  return `<div class="attachments">${list.map((a) => `<figure class="att ${a.kind}">
-      ${a.kind === "image" ? `<a href="${attUrl(a)}" target="_blank" rel="noopener" title="Open full size"><img src="${attUrl(a)}" alt="${esc(a.caption || a.name)}" loading="lazy"></a>`
-        : a.kind === "video" ? `<video src="${attUrl(a)}" controls preload="metadata"></video>`
-        : a.kind === "audio" ? `<audio src="${attUrl(a)}" controls preload="none"></audio>`
-        : `<a class="att-icon" href="${attUrl(a, a.kind === "file")}" ${a.kind === "file" ? "download" : `target="_blank" rel="noopener"`}>${ATT_ICON[a.kind]}</a>`}
-      <figcaption><a class="att-name" href="${attUrl(a, true)}" download title="Download ${esc(a.name)}">${esc(a.name)}</a>${a.caption ? `<div>${esc(a.caption)}</div>` : ""}
-        <div class="meta">${who(a.agent)} · ${bytes(a.size)} · ${ago(a.createdAt)} ago${place(a)}${canRemove(a) ? ` · <a data-unattach="${a.id}" data-name="${esc(a.name)}">remove</a>` : ""}</div></figcaption>
-    </figure>`).join("")}</div>`;
-}
-export function wireAttachments(root, after) {
-  for (const x of root.querySelectorAll("[data-unattach]")) x.onclick = async () => {
-    if (!(await ask({ title: `Remove ${x.dataset.name}?`, body: "It's deleted for everyone. The history keeps a line saying it was posted and removed.", ok: "Remove", danger: true }))) return;
-    try { await act("DELETE", `/attachments/${x.dataset.unattach}`); } catch { return; }
-    after?.();
-  };
-}
-export function renderAttachments() {
-  const list = S.state.attachments ?? [];
-  $("#attachments-count").textContent = S.state.attachmentCount ? `${S.state.attachmentCount} posted` : "";
-  paint($("#attachments"), attachmentsHtml(list) || `<p class="empty">Agents post screenshots, builds, logs and documents with the attach tool, on a change, a task or the project.</p>`);
-  wire($("#attachments"));
-  wireAttachments($("#attachments"));
 }

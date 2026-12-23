@@ -1,5 +1,7 @@
-import { $, esc } from "./core.js";
-import { showAsk } from "./ask.js";
+import { $, esc, page } from "./core.js";
+
+// Pages whose code loads the first time they open (page() in core.js).
+const showAsk = (...a) => page("ask").then((m) => m.showAsk(...a));
 
 // ── help: what each part of the page is for ─────────────────────────────
 const HELP = {

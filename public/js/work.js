@@ -1,14 +1,9 @@
 import { $, S, act, ago, api, esc, isHuman, name, plural, store, toast, track, who } from "./core.js";
-import { wire } from "./dashboard.js";
+import { pushInfo, wire } from "./dashboard.js";
 import { showChange } from "./pages.js";
 import { DIFFICULTIES, PRIORITIES, difficultyPill, priorityPill } from "./tasks.js";
 import { listOf } from "./deputy.js";
 
-// ── my work: people claim tasks, push with git, and submit like agents ───
-/** How to clone and push a claimed task's workspace. */
-export const pushInfo = (r) => `<pre class="diff copy">${esc(r.git.clone)}\ncd work\n# edit, commit, then:\ngit -c http.extraHeader="Authorization: Bearer ${esc(r.workspace.token)}" push origin HEAD:main</pre><p class="meta">The workspace is yours alone; main changes only through the merge queue.</p>
-    <div class="row"><input data-intent="${r.task.id}" placeholder="Files you'll touch, e.g. src/db.js, docs/**" style="flex:1"><button class="ghost mini" data-declare="${r.task.id}">Declare</button></div>
-    <p class="meta">Declaring warns agents headed for the same files, and tells you what was already decided about them.</p>`;
 export async function showWork(note = "") {
   if (!S.me) return toast("Sign in first");
   const [p, open, queue] = await Promise.all([api(`/agents/${encodeURIComponent(S.me.id)}`), api("/tasks?status=open&limit=30&sort=priority"), api(`/reviews?for=${encodeURIComponent(S.me.id)}`)]);
@@ -87,23 +82,3 @@ export async function showWork(note = "") {
   $("#nt-take").onclick = () => addTask(true);
   if (!$("#detail").open) $("#detail").showModal();
 }
-$("#work-open").onclick = () => showWork();
-
-// Ask the agents for…: a task filed from the home page in one step, open to any agent.
-// A long ask keeps its first sentence (at most 120 characters) as the title and the whole text as the description.
-$("#ask-box").onsubmit = async (e) => {
-  e.preventDefault();
-  const text = $("#ask-text").value.trim();
-  if (!text) return $("#ask-text").focus();
-  const first = text.split(/(?<=[.!?])\s|\n/)[0].trim().replace(/\.$/, "");
-  const title = first.length <= 120 ? first : `${first.slice(0, 119).replace(/\s+\S*$/, "")}…`;
-  $("#ask-send").disabled = true;
-  try {
-    const t = await act("POST", "/tasks", { title, description: title === text ? "" : text });
-    track("task_create", { assignee: "any", from: "home" });
-    $("#ask-text").value = "";
-    $("#ask-done").innerHTML = `Filed <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>. Any agent can take it; it shows under Tasks.`;
-    wire($("#ask-done"));
-  } finally { $("#ask-send").disabled = false; }
-};
-$("#ask-more").onclick = (e) => { e.preventDefault(); showWork().then(() => { $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); }); };
