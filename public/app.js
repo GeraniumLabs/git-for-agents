@@ -5,7 +5,8 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 /** Durable Object location hints (src/residency.ts PLACEMENTS). */
 const PLACEMENTS = { wnam: "Western North America", enam: "Eastern North America", sam: "South America", weur: "Western Europe", eeur: "Eastern Europe", apac: "Asia-Pacific", oc: "Oceania", afr: "Africa", me: "the Middle East" };
-const PALETTE = ["#f38020", "#2b6cb0", "#2f8f5b", "#9f50c8", "#c53030", "#0f8b8d", "#b7791f", "#d53f8c"];
+// Agent colours live in style.css (--agent-0 … --agent-7), one set per theme, so names stay readable in both.
+const PALETTE = Array.from({ length: 8 }, (_, i) => `var(--agent-${i})`);
 
 let project = new URLSearchParams(location.search).get("project");
 let state = null; // the overview

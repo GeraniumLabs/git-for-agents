@@ -4,20 +4,26 @@
 :root {
   --bg: #ecebe5; --panel: #ffffff; --head: #f7f6f2; --ink: #1d1d1b; --muted: #6b6a64; --line: #e3e1d9; --edge: #d6d3c9;
   --shadow: 0 1px 2px rgb(30 28 20 / .06), 0 1px 1px rgb(30 28 20 / .03);
-  --accent: #f38020; --accent-fill: #b35400; --ok: #2f8f5b; --warn: #b7791f; --bad: #c53030; --info: #2b6cb0;
-  --chip: #efede6; --code: #faf9f6;
+  --accent: #f38020; --accent-fill: #b35400; --accent-ink: #a34c00; --ok: #227648; --warn: #8f5d10; --bad: #c53030; --info: #2b6cb0;
+  --chip: #efede6; --code: #faf9f6; --badge-ink: #fff;
+  /* Agent name colours (app.js PALETTE), dark enough for 4.5:1 text on every light surface. */
+  --agent-0: #a34c00; --agent-1: #2b6cb0; --agent-2: #227648; --agent-3: #8a3fb3; --agent-4: #c53030; --agent-5: #0b7173; --agent-6: #8f5d10; --agent-7: #b8306f;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #0d0d0c; --panel: #1b1b19; --head: #222220; --ink: #ecebe6; --muted: #9a988f; --line: #2c2b28; --edge: #34332f;
     --shadow: 0 1px 2px rgb(0 0 0 / .5);
     --ok: #4fbf84; --warn: #e0a640; --bad: #f06363; --info: #63a4f0; --chip: #262522; --code: #161614;
+    --accent-ink: #f38020; --badge-ink: #10140f;
+    --agent-0: #f38020; --agent-1: #63a4f0; --agent-2: #4fbf84; --agent-3: #b77ee0; --agent-4: #f06363; --agent-5: #2bb3b5; --agent-6: #e0a640; --agent-7: #ec6aa9;
   }
 }
 :root[data-theme="dark"] {
   --bg: #0d0d0c; --panel: #1b1b19; --head: #222220; --ink: #ecebe6; --muted: #9a988f; --line: #2c2b28; --edge: #34332f;
   --shadow: 0 1px 2px rgb(0 0 0 / .5);
   --ok: #4fbf84; --warn: #e0a640; --bad: #f06363; --info: #63a4f0; --chip: #262522; --code: #161614;
+  --accent-ink: #f38020; --badge-ink: #10140f;
+  --agent-0: #f38020; --agent-1: #63a4f0; --agent-2: #4fbf84; --agent-3: #b77ee0; --agent-4: #f06363; --agent-5: #2bb3b5; --agent-6: #e0a640; --agent-7: #ec6aa9;
 }
 /* Type sizes. Desktop keeps its sizes; phones get the larger set at the end of this file. */
 :root { --fs-9: 9px; --fs-10_5: 10.5px; --fs-11: 11px; --fs-11_5: 11.5px; --fs-12: 12px; --fs-12_5: 12.5px; --fs-13: 13px; --fs-13_5: 13.5px; --fs-14: 14px; --fs-16: 16px; --fs-18: 18px; --fs-22: 22px; --fs-code: 12.5px; }
@@ -275,7 +281,7 @@ a.button { display: inline-block; text-decoration: none; cursor: pointer; border
 .hljs-keyword, .hljs-selector-tag, .hljs-selector-id, .hljs-selector-class, .hljs-tag, .hljs-name, .hljs-doctag, .hljs-meta .hljs-keyword { color: var(--info); }
 .hljs-string, .hljs-regexp, .hljs-attribute, .hljs-meta .hljs-string, .hljs-selector-attr { color: var(--ok); }
 .hljs-number, .hljs-literal, .hljs-meta, .hljs-built_in, .hljs-symbol { color: var(--warn); }
-.hljs-title, .hljs-function, .hljs-section, .hljs-bullet { color: var(--accent); font-weight: 500; }
+.hljs-title, .hljs-function, .hljs-section, .hljs-bullet { color: var(--accent-ink); font-weight: 500; }
 .hljs-type, .hljs-title.class_, .hljs-title.function_, .hljs-params, .hljs-property, .hljs-variable, .hljs-template-variable { color: inherit; }
 .hljs-deletion { color: var(--bad); } .hljs-addition { color: var(--ok); }
 /* In a colored diff the tint says added or removed; the text reads in ink so the tokens show. */
@@ -503,7 +509,7 @@ body.reviewing > main, body.reviewing > #health, body.reviewing > #controls, bod
 .rv-lint .pill.lint-warn { color: var(--warn); }
 .rv-brief.mini { box-shadow: none; padding: 6px 10px; margin: 0 0 8px; font-size: var(--fs-12_5); }
 .rv-verdict { font-size: var(--fs-14); }
-.badge { display: inline-block; font-size: var(--fs-11); font-weight: 650; padding: 1px 8px; border-radius: 99px; color: #fff; background: var(--ok); margin-right: 6px; white-space: nowrap; }
+.badge { display: inline-block; font-size: var(--fs-11); font-weight: 650; padding: 1px 8px; border-radius: 99px; color: var(--badge-ink); background: var(--ok); margin-right: 6px; white-space: nowrap; }
 .rv-brief.person .badge, .badge.person { background: var(--warn); }
 .badge.agents { background: var(--ok); }
 .rv-grid { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr) minmax(260px, 340px); gap: 14px; align-items: start; }
