@@ -416,13 +416,13 @@ function connect() {
       Object.assign(names, state.names);
       if (first) { lastSeq = state.lastSeq; for (const e of [...state.notable].reverse()) recent.push(e); }
       render();
-    } else if (msg.kind === "event") onEvent(msg.event, ws);
+    } else if (msg.kind === "event") onEvent(msg.event);
   };
 }
 
-// With hundreds of agents events arrive constantly: refresh the overview at most once a second.
-let refreshTimer = null;
-function onEvent(e, ws) {
+// The overview isn't asked for here: having asked once on connect, the page gets it pushed
+// by the project, computed once a second for every open page however many events arrive.
+function onEvent(e) {
   if (e.seq <= lastSeq) return;
   lastSeq = e.seq;
   if (e.type === "agent.joined" && e.actor) names[e.actor] = e.data?.name ?? names[e.actor];
@@ -431,7 +431,6 @@ function onEvent(e, ws) {
   if (showAll || isNotable(e)) addEvent(e, true);
   reviewEvent(e);
   deliverableEvent(e);
-  if (!refreshTimer) refreshTimer = setTimeout(() => { refreshTimer = null; ws.send("overview"); }, 1000);
 }
 
 /**
