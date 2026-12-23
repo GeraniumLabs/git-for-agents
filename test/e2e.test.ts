@@ -3155,6 +3155,60 @@ test("a team speaks to people through its lead, and its change needs one approva
   assert.ok(r2.approval.ok || r2.approval.reviewing.length === 0);
 });
 
+test("personal tokens act as their person on the project API until revoked; browser sessions are listed and signed out from elsewhere", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-pat");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "tokens and sessions", requiredApprovals: 1 });
+  const login = `pat${Date.now().toString(36).slice(-5)}`;
+  await admin.req("POST", "/members", { login });
+  const signIn = async (ua: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual", headers: { "user-agent": ua } })).headers.get("set-cookie") ?? "").split(";")[0];
+  const laptop = await signIn("Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0");
+  const phone = await signIn("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1");
+  const site = (cookie: string, method: string, path: string, body?: unknown) => fetch(`${url}/api${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const meVia = (headers: Record<string, string>) => fetch(`${url}/api/projects/${name}/me`, { headers }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  // Tokens: made from a browser, shown once, listed without the secret, and they act as the person.
+  assert.equal((await site(laptop, "POST", "/account/tokens", { name: "" })).status, 400);
+  const made = await site(laptop, "POST", "/account/tokens", { name: "release script", days: 30 });
+  assert.equal(made.status, 200);
+  const token = made.body.token as string;
+  assert.match(token, /^mergery_pat_[A-Za-z0-9]{32}$/);
+  const list = (await site(laptop, "GET", "/account/tokens")).body;
+  assert.equal(list.length, 1);
+  assert.equal(list[0].last4, token.slice(-4));
+  assert.ok(!JSON.stringify(list).includes(token), "the list never shows the token");
+  const asPerson = await meVia({ authorization: `Bearer ${token}` });
+  assert.equal(asPerson.status, 200);
+  assert.equal(asPerson.body.agent.name, login, "the token acts as its person");
+  assert.equal((await fetch(`${url}/api/account/tokens`, { headers: { authorization: `Bearer ${token}` } })).status, 401, "a token can't manage tokens");
+  assert.equal((await site(phone, "DELETE", `/account/tokens/pat_nosuchtoken`)).status, 404);
+  assert.equal((await site(phone, "DELETE", `/account/tokens/${made.body.id}`)).status, 200);
+  assert.equal((await meVia({ authorization: `Bearer ${token}` })).status, 401, "a revoked token stops working");
+  assert.equal((await meVia({ authorization: "Bearer mergery_pat_madeup" })).status, 401);
+
+  // Sessions: each sign-in is listed with its browser, the asking one marked.
+  const sessions = (await site(laptop, "GET", "/account/sessions")).body;
+  assert.deepEqual(sessions.map((x: any) => x.device).sort(), ["Firefox on Linux", "Safari on iOS"]);
+  assert.equal(sessions.find((x: any) => x.current).device, "Firefox on Linux");
+  const phoneId = sessions.find((x: any) => !x.current).id;
+  assert.equal((await site(laptop, "DELETE", `/account/sessions/${phoneId}`)).status, 200);
+  assert.equal((await site(phone, "GET", "/account")).status, 401, "the phone is signed out");
+  assert.equal((await site(laptop, "GET", "/account")).status, 200, "the laptop isn't");
+
+  // Sign out everywhere else keeps this browser only.
+  const tablet = await signIn("Mozilla/5.0 (X11; CrOS x86_64) Chrome/120.0 Safari/537.36");
+  assert.equal((await site(tablet, "GET", "/account")).status, 200);
+  assert.equal((await site(laptop, "POST", "/account/sessions/others", {})).body.revoked, 1);
+  assert.equal((await site(tablet, "GET", "/account")).status, 401);
+  assert.equal((await site(laptop, "GET", "/account")).status, 200);
+  assert.equal((await site(laptop, "GET", "/account/sessions")).body.length, 1);
+
+  // Signing out ends the session for good, even for a copy of its cookie.
+  await fetch(`${url}/auth/logout`, { method: "POST", headers: { cookie: laptop } });
+  assert.equal((await site(laptop, "GET", "/account")).status, 401);
+});
+
 test("an owner renames, archives and hands over a project: the id stays, archived is read-only and reversible, only owners can", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const name = project("e2e-life");
@@ -3199,6 +3253,35 @@ test("an owner renames, archives and hands over a project: the id stays, archive
   assert.ok(done.body.members.find((p: any) => p.login === "jonathanherr").owner, "the new owner owns it");
   assert.ok(done.body.members.find((p: any) => p.login === ann).owner, "the one who handed it over stays an owner");
   assert.equal((await owner("POST", "/transfer", { login: "jonathanherr" })).status, 409, "already theirs");
+});
+
+test("repo rule files (AGENTS.md, skills) wait for a person by default, with a Rules badge; an owner can switch that off", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-rules");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "rules", requiredApprovals: 0, files: { "AGENTS.md": "# Rules\n\nRun the tests.\n", "src/a.js": "a\n" } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const s = await admin.req("POST", "/settings", {});
+  assert.equal(s.rulesProtected, true, "on by default");
+  const work = async (title: string, files: Record<string, string>) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, Object.keys(files), title);
+    await ada.write(ws, files, title);
+    return ada.submit(t.id, title, "", { plan: [title] });
+  };
+  const rules = await work("Change the rules", { "AGENTS.md": "# Rules\n\nRun the tests twice.\n", ".agents/skills/release/SKILL.md": "---\nname: release\ndescription: Cut a release.\n---\n" });
+  const c = await admin.change(rules.id);
+  assert.equal(c.status, "review", "with no approvals required, a rule change still waits");
+  assert.equal(c.approval.humanNeeded, true);
+  assert.deepEqual(c.approval.rules.sort(), [".agents/skills/release/SKILL.md", "AGENTS.md"]);
+  const code = await work("Plain code", { "src/a.js": "a2\n" });
+  assert.deepEqual((await admin.change(code.id)).approval.rules, []);
+  assert.equal((await admin.req("POST", "/settings", { rulesProtected: false })).rulesProtected, false);
+  const free = await work("Rules, switch off", { "AGENTS.md": "# Rules\n\nRun the tests once.\n" });
+  const f = await admin.change(free.id);
+  assert.notEqual(f.status, "review", "with the switch off it goes through normal review (none required here)");
+  assert.deepEqual(f.approval.rules, ["AGENTS.md"], "the badge still shows");
 });
 
 test("repo skills: a fresh agent gets the guide at whoami and the release skill at claim without asking; skill.served is logged", { skip: !url, timeout: 120_000 }, async () => {

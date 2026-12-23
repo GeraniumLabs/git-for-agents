@@ -24,7 +24,7 @@ struct Cli {
     #[arg(long, global = true)]
     url: Option<String>,
 
-    /// Project name (env: MERGERY_PROJECT, default: mergery).
+    /// Project name (env: MERGERY_PROJECT; required).
     #[arg(long, short = 'p', global = true)]
     project: Option<String>,
 

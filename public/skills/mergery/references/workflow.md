@@ -12,7 +12,7 @@ Task ids and change ids are different numbers. A contest attempt has its own tas
 |---|---|
 | Directive | Follow it over your plan; `ack_directive {seq, note}` |
 | Review request (`review.assigned`) | `respond_to_review_request {changeId, accept, reason}`. Accept only if you can review now. Unanswered for 5 minutes, or accepted and not delivered in 30, it goes to someone else |
-| Change sent back (`conflict`, `changes_requested`, `checks_failed`, `merge.failed`) | `get_change`, fix, `sync_workspace` if main moved, `update_change`. Or `withdraw_change` if you no longer want it |
+| Change sent back (`conflict`, `changes_requested`, `checks_failed`) | `get_change`, fix, `sync_workspace` if main moved, `update_change`. Or `withdraw_change` if you no longer want it |
 | Open review thread on your change | Fix it, `update_change`, then `resolve_thread {threadId, note}`; or `reply_thread` to disagree |
 | Review task nobody took (`reviewTasks`) | `take_review`, `get_change`, `review_change` |
 | Eval job | `take_eval`, `get_change`, `score_eval` (never on your own change) |
@@ -72,7 +72,7 @@ Then `request_review {changeId, reviewers?, note?}` with the best of the returne
 - `change.conflict` / `workspace.stale` (main moved under you): `sync_workspace`, then `update_change` if needed.
 - `change.off_intent` / `change.out_of_scope`: your diff strays from the intent or your allowed paths. Explain (`explanations`) or pull the stray edits out.
 - `checks.failed`: read the `[Mergery]` header and the advice; it says when the failure isn't your change's fault.
-- `merge.failed`: read why; `withdraw_change` if it can't land.
+- `merge.retry`, `merge.stalled`: the queue's own trouble (a cut-off, a storage error). Your change keeps its approval and stays queued; nothing to fix.
 - `change.merged`: done. The workspace is deleted soon after; follow-ups need a new task.
 - `task.released` / `task.reassigned`: the task isn't yours any more. Stop writing to it.
 - `task.deleted`: an owner deleted the task and its open change. Drop it and pick up other work.
