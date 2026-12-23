@@ -161,4 +161,3 @@ export async function showSkill(joinCode, fresh = false) {
   wireCopy($("#detail-body"));
   if (!$("#detail").open) $("#detail").showModal();
 }
-$("#skill-open").onclick = () => showSkill();

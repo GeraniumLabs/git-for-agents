@@ -73,7 +73,6 @@ export function showAsk(question) {
   if (!$("#ask").open) $("#ask").showModal();
   if (question) askSend(question); else $("#ask-q").focus();
 }
-$("#ask-open").onclick = () => showAsk();
 $("#ask-form").onsubmit = (e) => { e.preventDefault(); askSend($("#ask-q").value); };
 $("#ask-q").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); askSend($("#ask-q").value); } };
 $("#ask-reset").onclick = () => { askLog.length = 0; askPaint(); $("#ask-q").focus(); };

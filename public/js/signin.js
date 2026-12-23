@@ -1,7 +1,9 @@
-import { $, S, api, esc, githubUrl, isHuman, isSample, keyName, store, toast, track } from "./core.js";
+import { $, S, api, esc, githubUrl, isHuman, isSample, keyName, page, store, toast, track } from "./core.js";
 import { render, routeAgent } from "./dashboard.js";
 import { route } from "./pages.js";
-import { showNewProject } from "./newproject.js";
+
+// Pages whose code loads the first time they open (page() in core.js).
+const showNewProject = (...a) => page("newproject").then((m) => m.showNewProject(...a));
 
 export async function loadUser() {
   try { S.auth = await fetch("/auth/me", { cache: "no-store" }).then((r) => r.json()); S.user = S.auth.user; } catch { S.user = null; }

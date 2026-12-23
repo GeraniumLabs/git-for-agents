@@ -1,16 +1,26 @@
-import { $, S, loadingHtml } from "./core.js";
+import { $, S, loadingHtml, page } from "./core.js";
 import { markSubnav } from "./signin.js";
 import { showTab } from "./dashboard.js";
-import { showSessions, showSkills } from "./traces.js";
-import { loadCode } from "./code.js";
-import { showAccount, showOrg } from "./account.js";
-import { showSettings } from "./settings.js";
-import { loadReview, readyApprove, showReviewEntry } from "./review.js";
-import { showIncident, showReport, showScorecards } from "./insights.js";
-import { showTasks } from "./tasks.js";
-import { showChanges } from "./changes.js";
-import { showTeam, showTeams } from "./teams.js";
-import { loadContest, loadTask } from "./task.js";
+
+// Pages whose code loads the first time they open (page() in core.js).
+const loadCode = (...a) => page("code").then((m) => m.loadCode(...a));
+const loadContest = (...a) => page("task").then((m) => m.loadContest(...a));
+const loadReview = (...a) => page("review").then((m) => m.loadReview(...a));
+const loadTask = (...a) => page("task").then((m) => m.loadTask(...a));
+const readyApprove = (...a) => page("review").then((m) => m.readyApprove(...a));
+const showAccount = (...a) => page("account").then((m) => m.showAccount(...a));
+const showChanges = (...a) => page("changes").then((m) => m.showChanges(...a));
+const showIncident = (...a) => page("insights").then((m) => m.showIncident(...a));
+const showOrg = (...a) => page("account").then((m) => m.showOrg(...a));
+const showReport = (...a) => page("insights").then((m) => m.showReport(...a));
+const showReviewEntry = (...a) => page("review").then((m) => m.showReviewEntry(...a));
+const showScorecards = (...a) => page("insights").then((m) => m.showScorecards(...a));
+const showSessions = (...a) => page("traces").then((m) => m.showSessions(...a));
+const showSettings = (...a) => page("settings").then((m) => m.showSettings(...a));
+const showSkills = (...a) => page("traces").then((m) => m.showSkills(...a));
+const showTasks = (...a) => page("tasks").then((m) => m.showTasks(...a));
+const showTeam = (...a) => page("teams").then((m) => m.showTeam(...a));
+const showTeams = (...a) => page("teams").then((m) => m.showTeams(...a));
 
 // Settings and the task list have links of their own: #settings, #settings/<section>, #tasks, #tasks/<stage>. Opening
 // one adds a history entry, so Back closes it; moving between sections or stages updates the link in place.

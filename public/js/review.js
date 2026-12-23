@@ -1,7 +1,7 @@
 import { $, S, act, ago, api, canReadTraces, changeShapeHtml, descriptionHtml, esc, isHuman, keyQuery, md, name, plural, slugParam, store, toast, track, who } from "./core.js";
-import { personAskHtml, requestState, wire } from "./dashboard.js";
+import { attachmentsHtml, personAskHtml, requestState, wire, wireAttachments } from "./dashboard.js";
 import { setTitle } from "./pages.js";
-import { actId, actsForFile, attachmentsHtml, fileIntentHtml, intentHtml, showTraces, stepLabel, traceFetch, wireAttachments } from "./traces.js";
+import { actId, actsForFile, fileIntentHtml, intentHtml, showTraces, stepLabel, traceFetch } from "./traces.js";
 import { HL, codeLines, colorPatch, historyHtml, lineHtml, mark, showClone, showCode } from "./code.js";
 import { askBox } from "./insights.js";
 

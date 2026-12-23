@@ -1,27 +1,25 @@
 // Mergery dashboard. People don't watch agents here: the page is about the work,
 // what needs a person, and what is stuck. Agents are found by search.
 
-import { $, S, esc, isSample, keyHeader, keyName, names, projectLink, recent, sampleChange, store } from "./js/core.js";
+import { $, S, esc, isSample, keyHeader, keyName, loadedPage, names, page, projectLink, recent, sampleChange, store, toast, track } from "./js/core.js";
 import { loadUser, markSubnav, renderMe, showSignIn, signIn, signingIn, startImport } from "./js/signin.js";
 import { addEvent, isNotable, render, showAll, showTab } from "./js/dashboard.js";
 import { route, routeDialogs, setTitle } from "./js/pages.js";
-import { showNewJoinCode } from "./js/connect.js";
-import { showNewProject } from "./js/newproject.js";
-import { noProjectChrome, refreshInbox, renderProjectsHome, showInbox, showInvite } from "./js/account.js";
-import { reviewEvent } from "./js/review.js";
-import { deliverableEvent } from "./js/task.js";
-import "./js/traces.js";
-import "./js/agent.js";
-import "./js/code.js";
-import "./js/settings.js";
-import "./js/work.js";
-import "./js/insights.js";
-import "./js/tasks.js";
-import "./js/changes.js";
-import "./js/teams.js";
-import "./js/deputy.js";
 import "./js/help.js";
-import "./js/ask.js";
+
+// Pages whose code loads the first time they open (page() in core.js).
+const deliverableEvent = (...a) => loadedPage("task")?.then((m) => m.deliverableEvent(...a));
+const noProjectChrome = (...a) => page("account").then((m) => m.noProjectChrome(...a));
+const refreshInbox = (...a) => page("account").then((m) => m.refreshInbox(...a));
+const renderProjectsHome = (...a) => page("account").then((m) => m.renderProjectsHome(...a));
+const reviewEvent = (...a) => loadedPage("review")?.then((m) => m.reviewEvent(...a));
+const showAsk = (...a) => page("ask").then((m) => m.showAsk(...a));
+const showInbox = (...a) => page("account").then((m) => m.showInbox(...a));
+const showInvite = (...a) => page("account").then((m) => m.showInvite(...a));
+const showNewJoinCode = (...a) => page("connect").then((m) => m.showNewJoinCode(...a));
+const showNewProject = (...a) => page("newproject").then((m) => m.showNewProject(...a));
+const showSkill = (...a) => page("connect").then((m) => m.showSkill(...a));
+const showWork = (...a) => page("work").then((m) => m.showWork(...a));
 
 // ── light / dark / follow the system ─────────────────────────────────────
 const THEMES = { auto: ["◐", "Theme: follows your system"], light: ["☀", "Theme: light"], dark: ["☾", "Theme: dark"] };
@@ -196,6 +194,31 @@ $("#charts-toggle").onclick = (e) => {
   e.currentTarget.setAttribute("aria-expanded", String(open));
   e.currentTarget.textContent = `${open ? "Hide" : "Show"} contributions and flow`;
 };
+$("#skill-open").onclick = () => showSkill();
+$("#np-open").onclick = () => showNewProject();
+// Back from granting GitHub access for an import: reopen the form where it was.
+if (new URLSearchParams(location.search).get("new") === "1") {
+  let draft = null;
+  try { draft = JSON.parse(sessionStorage.getItem("loom-np-draft") ?? "null"); sessionStorage.removeItem("loom-np-draft"); } catch {}
+  const rest = new URLSearchParams(location.search);
+  rest.delete("new");
+  history.replaceState(null, "", `${location.pathname}${rest.size ? `?${rest}` : ""}${location.hash}`);
+  loadUser().then(() => showNewProject(draft));
+}
+// Back from Stripe Checkout: the webhook may land a moment after the person does.
+if (new URLSearchParams(location.search).get("billing") === "done") {
+  const q = new URLSearchParams(location.search); q.delete("billing");
+  history.replaceState(null, "", `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`);
+  track("checkout_complete"); // queued until boot() starts analytics
+  setTimeout(() => toast("Thanks: you're on Mergery Pro"), 500);
+}
+try { const t = sessionStorage.getItem("loom-toast"); if (t) { sessionStorage.removeItem("loom-toast"); setTimeout(() => toast(t), 500); } } catch {}
+$("#inbox-open").onclick = () => { if (location.hash === "#inbox") showInbox(); else location.hash = "inbox"; };
+window.addEventListener("hashchange", () => { if (location.hash === "#inbox") showInbox(); });
+$("#detail").addEventListener("close", () => { if (location.hash === "#inbox") history.replaceState(null, "", `${location.pathname}${location.search}`); });
+$("#work-open").onclick = () => showWork();
+$("#jev-open").onclick = () => page("deputy").then((m) => { m.fillJev(); m.fillJevContext(); $("#jev").showModal(); });
+$("#ask-open").onclick = () => showAsk();
 
 // Skip to content: past the header to whatever is on screen, the change or code page or the dashboard.
 $("#skip-link").onclick = (e) => {

@@ -326,3 +326,24 @@ export function openDetail(html) {
   if (!$("#detail").open) $("#detail").showModal();
 }
 export const projectLink = (n) => `<a href="/?project=${encodeURIComponent(n)}">${esc(n)}</a>`;
+
+// ── pages: each page's code loads the first time it opens ──────────────
+const pages = {};
+/**
+ * A page's module (public/js/<name>.js), imported the first time it's needed. A deploy can replace the
+ * files under a page that's open; if a module won't load, the page reloads once to pick up the new version.
+ */
+export function page(name) {
+  return (pages[name] ??= import(`./${name}.js`).catch((e) => {
+    delete pages[name];
+    let last = 0;
+    try { last = Number(sessionStorage.getItem("loom-reloaded") ?? 0); } catch {}
+    if (Date.now() - last > 60_000) {
+      try { sessionStorage.setItem("loom-reloaded", String(Date.now())); } catch {}
+      location.reload();
+    } else toast("Part of Mergery didn't load. Check your connection and try again.");
+    throw e;
+  }));
+}
+/** A page's module if it has been asked for, else undefined: for events only an open page cares about. */
+export const loadedPage = (name) => pages[name];

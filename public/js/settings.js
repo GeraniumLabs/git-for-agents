@@ -77,13 +77,6 @@ async function loadAudit(before) {
   more.hidden = !r.more;
   more.onclick = async () => { more.disabled = true; await loadAudit(r.before); more.disabled = false; };
 }
-const SETTING_NAMES = { requiredApprovals: "required approvals", approvalMode: "how approvals count", autoBisect: "automatic bisect", resolveThreads: "resolving threads before merge", checks: "the check command", checkLimits: "the checks' time limit or machine", preview: "previews", questions: "the rules for questions", reviewAgent: "the review agent", traces: "session trace settings", trust: "Trust", model: "the decision model options" };
-export function settingChange(c) {
-  const label = SETTING_NAMES[c.setting] ?? c.setting;
-  if (!("to" in c)) return label;
-  const v = (x) => (x === true ? "on" : x === false ? "off" : x === null || x === "" ? "none" : `<span class="mono">${esc(String(x))}</span>`);
-  return `${label} from ${v(c.from)} to ${v(c.to)}`;
-}
 
 /** A webhook that posts only what needs a person: the Slack or Discord section's, not a runner's. */
 const chatHook = (h) => h.events.length === 1 && h.events[0] === "attention";

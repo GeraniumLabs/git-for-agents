@@ -1,7 +1,6 @@
 import { $, S, act, ago, api, ask, esc, isHuman, isOwner, keyHeader, keyQuery, md, name, names, plural, toast, track, unflatten, when, who } from "./core.js";
-import { describe, signInToAct, wire } from "./dashboard.js";
+import { attachmentsHtml, describe, signInToAct, wire, wireAttachments } from "./dashboard.js";
 import { setTitle } from "./pages.js";
-import { attachmentsHtml, wireAttachments } from "./traces.js";
 import { HL } from "./code.js";
 import { diffView } from "./review.js";
 import { DIFFICULTIES, PRIORITIES, difficultyPill, priorityPill, taskStatus } from "./tasks.js";

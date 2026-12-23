@@ -17,9 +17,6 @@ export async function refreshInbox() {
   if ($("#detail").open && location.hash === "#inbox") drawInbox();
   if ($("#projects-home")) drawProjectsHome();
 }
-$("#inbox-open").onclick = () => { if (location.hash === "#inbox") showInbox(); else location.hash = "inbox"; };
-window.addEventListener("hashchange", () => { if (location.hash === "#inbox") showInbox(); });
-$("#detail").addEventListener("close", () => { if (location.hash === "#inbox") history.replaceState(null, "", `${location.pathname}${location.search}`); });
 
 export async function showInbox() {
   if (!S.user) return showSignIn("Sign in with GitHub to see what needs you across your projects.");

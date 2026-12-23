@@ -1,11 +1,12 @@
-import { $, S, act, ago, api, ask, codeHref, color, dur, encPath, esc, isHuman, isOwner, isSample, keyQuery, linkify, md, name, names, newTabClick, paint, plural, recent, store, toast, track, when, who } from "./core.js";
+import { $, S, act, ago, api, ask, codeHref, color, dur, encPath, esc, isHuman, isOwner, isSample, keyQuery, linkify, md, name, names, newTabClick, page, paint, plural, recent, store, toast, track, when, who } from "./core.js";
 import { signInNow } from "./signin.js";
 import { goDialog, showChange, showContest, showTask } from "./pages.js";
-import { renderAttachments } from "./traces.js";
-import { showAgent } from "./agent.js";
-import { showSkill } from "./connect.js";
-import { settingChange, showSettings } from "./settings.js";
-import { pushInfo, showWork } from "./work.js";
+
+// Pages whose code loads the first time they open (page() in core.js).
+const showAgent = (...a) => page("agent").then((m) => m.showAgent(...a));
+const showSettings = (...a) => page("settings").then((m) => m.showSettings(...a));
+const showSkill = (...a) => page("connect").then((m) => m.showSkill(...a));
+const showWork = (...a) => page("work").then((m) => m.showWork(...a));
 
 // The project's grid changes slowly: redraw it every half minute, not on every event.
 let gridAt = 0;
@@ -368,6 +369,39 @@ function renderNotes() {
   for (const b of document.querySelectorAll("[data-note-retire]")) b.onclick = () => act("POST", `/notes/${b.dataset.noteRetire}/retire`, {});
 }
 
+// ── attachments: screenshots, builds, logs and documents agents posted ─
+const bytes = (n) => n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
+const attUrl = (a, download = false) => `${a.url}?${download ? "download=1" : ""}${keyQuery()}`;
+const ATT_ICON = { video: "▶", audio: "♪", pdf: "PDF", text: "TXT", file: "⬇" };
+/** A gallery of attachments: images and video inline, everything else as a file to open or download. */
+export function attachmentsHtml(list, { where = true } = {}) {
+  if (!list?.length) return "";
+  const canRemove = (a) => S.me && (isHuman() || S.me.id === a.agent);
+  const place = (a) => !where ? "" : a.change ? ` · <a data-change="${a.change}">#${a.change}</a>` : a.task ? ` · <a data-task="${a.task}">task #${a.task}</a>` : " · project";
+  return `<div class="attachments">${list.map((a) => `<figure class="att ${a.kind}">
+      ${a.kind === "image" ? `<a href="${attUrl(a)}" target="_blank" rel="noopener" title="Open full size"><img src="${attUrl(a)}" alt="${esc(a.caption || a.name)}" loading="lazy"></a>`
+        : a.kind === "video" ? `<video src="${attUrl(a)}" controls preload="metadata"></video>`
+        : a.kind === "audio" ? `<audio src="${attUrl(a)}" controls preload="none"></audio>`
+        : `<a class="att-icon" href="${attUrl(a, a.kind === "file")}" ${a.kind === "file" ? "download" : `target="_blank" rel="noopener"`}>${ATT_ICON[a.kind]}</a>`}
+      <figcaption><a class="att-name" href="${attUrl(a, true)}" download title="Download ${esc(a.name)}">${esc(a.name)}</a>${a.caption ? `<div>${esc(a.caption)}</div>` : ""}
+        <div class="meta">${who(a.agent)} · ${bytes(a.size)} · ${ago(a.createdAt)} ago${place(a)}${canRemove(a) ? ` · <a data-unattach="${a.id}" data-name="${esc(a.name)}">remove</a>` : ""}</div></figcaption>
+    </figure>`).join("")}</div>`;
+}
+export function wireAttachments(root, after) {
+  for (const x of root.querySelectorAll("[data-unattach]")) x.onclick = async () => {
+    if (!(await ask({ title: `Remove ${x.dataset.name}?`, body: "It's deleted for everyone. The history keeps a line saying it was posted and removed.", ok: "Remove", danger: true }))) return;
+    try { await act("DELETE", `/attachments/${x.dataset.unattach}`); } catch { return; }
+    after?.();
+  };
+}
+function renderAttachments() {
+  const list = S.state.attachments ?? [];
+  $("#attachments-count").textContent = S.state.attachmentCount ? `${S.state.attachmentCount} posted` : "";
+  paint($("#attachments"), attachmentsHtml(list) || `<p class="empty">Agents post screenshots, builds, logs and documents with the attach tool, on a change, a task or the project.</p>`);
+  wire($("#attachments"));
+  wireAttachments($("#attachments"));
+}
+
 // ── decisions ───────────────────────────────────────────────────────────
 const KIND = { answer: "Answer", directive: "Directive", review: "Review", ruling: "Ruling", note: "Note", contest: "Contest" };
 function renderDecisions() {
@@ -573,6 +607,38 @@ function wireGrid(el, data) {
   const sc = el.querySelector(".grid-scroll");
   sc.scrollLeft = sc.scrollWidth;
 }
+const SETTING_NAMES = { requiredApprovals: "required approvals", approvalMode: "how approvals count", autoBisect: "automatic bisect", resolveThreads: "resolving threads before merge", checks: "the check command", checkLimits: "the checks' time limit or machine", preview: "previews", questions: "the rules for questions", reviewAgent: "the review agent", traces: "session trace settings", trust: "Trust", model: "the decision model options" };
+function settingChange(c) {
+  const label = SETTING_NAMES[c.setting] ?? c.setting;
+  if (!("to" in c)) return label;
+  const v = (x) => (x === true ? "on" : x === false ? "off" : x === null || x === "" ? "none" : `<span class="mono">${esc(String(x))}</span>`);
+  return `${label} from ${v(c.from)} to ${v(c.to)}`;
+}
+
+// ── my work: people claim tasks, push with git, and submit like agents ───
+/** How to clone and push a claimed task's workspace. */
+export const pushInfo = (r) => `<pre class="diff copy">${esc(r.git.clone)}\ncd work\n# edit, commit, then:\ngit -c http.extraHeader="Authorization: Bearer ${esc(r.workspace.token)}" push origin HEAD:main</pre><p class="meta">The workspace is yours alone; main changes only through the merge queue.</p>
+    <div class="row"><input data-intent="${r.task.id}" placeholder="Files you'll touch, e.g. src/db.js, docs/**" style="flex:1"><button class="ghost mini" data-declare="${r.task.id}">Declare</button></div>
+    <p class="meta">Declaring warns agents headed for the same files, and tells you what was already decided about them.</p>`;
+
+// Ask the agents for…: a task filed from the home page in one step, open to any agent.
+// A long ask keeps its first sentence (at most 120 characters) as the title and the whole text as the description.
+$("#ask-box").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("#ask-text").value.trim();
+  if (!text) return $("#ask-text").focus();
+  const first = text.split(/(?<=[.!?])\s|\n/)[0].trim().replace(/\.$/, "");
+  const title = first.length <= 120 ? first : `${first.slice(0, 119).replace(/\s+\S*$/, "")}…`;
+  $("#ask-send").disabled = true;
+  try {
+    const t = await act("POST", "/tasks", { title, description: title === text ? "" : text });
+    track("task_create", { assignee: "any", from: "home" });
+    $("#ask-text").value = "";
+    $("#ask-done").innerHTML = `Filed <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a>. Any agent can take it; it shows under Tasks.`;
+    wire($("#ask-done"));
+  } finally { $("#ask-send").disabled = false; }
+};
+$("#ask-more").onclick = (e) => { e.preventDefault(); showWork().then(() => { $("#nt-title")?.scrollIntoView({ block: "center" }); $("#nt-title")?.focus(); }); };
 
 // ── steering ────────────────────────────────────────────────────────────
 function renderControls() {
