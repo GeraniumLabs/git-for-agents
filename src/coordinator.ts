@@ -3,6 +3,7 @@
 // tracks what every agent intends to touch, runs review, and serializes merges
 // into main through a queue. Main is only ever written by this object.
 
+import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
 import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileConflict, type FileChange, type Remote, type TagObject, type TagUpdate } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
@@ -3615,7 +3616,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now());
   }
 
+  /** Backs the alarm off when a deadline stays due alarm after alarm (src/alarmbreaker.ts). */
+  private breaker = newBreaker();
+
   async alarm() {
+    const alarmStarted = Date.now();
     const nextDeadline = Math.min(this.sweepReviewRequests() ?? Infinity, this.sweepQuestions() ?? Infinity, this.sweepAgentReviews() ?? Infinity, this.sweepAgentEvals() ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
     this.sweepTeamHealth();
@@ -3680,8 +3685,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
-    const next = Math.min(mirrorAgain ?? Infinity, retry ?? Infinity, deadline ?? Infinity, asked ?? Infinity, this.agentReviewDue() ?? Infinity, this.agentEvalDue() ?? Infinity, nextRelease(this.holdings(), Date.now()) ?? Infinity, done != null ? done + WORKSPACE_GRACE_MS : Infinity);
-    if (next < Infinity) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 100));
+    const { at, trip } = nextAlarm(this.breaker, {
+      mirror: mirrorAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
+      agentReview: this.agentReviewDue(), agentEval: this.agentEvalDue(),
+      quietTask: nextRelease(this.holdings(), Date.now()), workspaceSweep: done != null ? done + WORKSPACE_GRACE_MS : null,
+    }, alarmStarted);
+    if (trip) console.error(`alarm loop: the ${trip} deadline stayed due for ${this.breaker.streak} quick alarms in a row; backing off`);
+    if (at != null) await this.ctx.storage.setAlarm(at);
   }
 
   /**
