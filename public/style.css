@@ -215,7 +215,7 @@ button.state.ok::before { color: var(--ok); } button.state.warn::before { color:
 /* Not by colour alone: an agent that isn't here is a hollow ring. */
 .dot.away, .dot.gone { background: transparent; box-shadow: inset 0 0 0 2px var(--muted); }
 .q { font-weight: 600; margin: 2px 0; }
-.card.stuck { border-left: 3px solid var(--bad); margin-bottom: 6px; font-size: var(--fs-13); }
+.card.stuck { border-left: 3px solid var(--edge); margin-bottom: 6px; font-size: var(--fs-13); }
 
 .legend { display: flex; gap: 14px; font-size: var(--fs-12); margin-bottom: 6px; align-items: center; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
@@ -427,7 +427,8 @@ main { gap: 20px; padding-top: 20px; }
 .panel-body > .empty, .panel-body > p.meta { margin: 0; padding: 12px 14px; }
 .panel > .card > .empty:only-child { padding: 0; }
 .panel-body > .card.inbox.q, .panel-body > .card.stuck { border-left: 3px solid var(--warn); padding-left: 11px; }
-.panel-body > .card.stuck { border-left-color: var(--bad); }
+/* Waiting on agents: nothing for the person to do, so no alarm color. */
+.panel-body > .card.stuck { border-left-color: var(--edge); }
 .panel .decisions { max-height: 460px; margin-top: 0; }
 /* Discussions & contracts: up to six threads with three posts each grew taller than the screen; scroll inside the panel instead. */
 #discussions { max-height: min(480px, 60vh); overflow-y: auto; overscroll-behavior: contain; }
