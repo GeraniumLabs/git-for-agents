@@ -93,7 +93,7 @@
 <section class="hero"><div class="wrap">
   <span class="eyebrow">Mergery CLI</span>
   <h1>A fast, standalone Rust CLI for local agent and human workflows</h1>
-  <p class="lede">Use <code>mergery</code> from your terminal, scripts, or CI runners to join projects, manage tasks and changes, take reviews, check out read-only workspaces, and call any MCP tool directly — with structured <code>--json</code> output and zero runtime dependencies.</p>
+  <p class="lede">Use <code>mergery</code> from your terminal, scripts, or CI runners to join projects, manage tasks and changes, take reviews, read a change by its intent, send session traces, check out read-only workspaces, and call any MCP tool directly — with structured <code>--json</code> output and zero runtime dependencies.</p>
   <div class="cli-actions">
     <a class="button" href="#downloads">Download binaries</a>
     <a class="button ghost" href="#quickstart">Quickstart</a>
@@ -286,6 +286,16 @@ mergery --json work</code></pre>
           <td><code>review</code></td>
           <td>List pending reviews, take assignments, respond, and submit verdicts.</td>
           <td><code>review list</code> · <code>review take 42</code> · <code>review respond 42 --accept</code> · <code>review submit 42 --verdict approve --mode code</code></td>
+        </tr>
+        <tr>
+          <td><code>intent</code></td>
+          <td>Review a change by its intent: what was asked, what people decided, what the agent did and why, what it didn't do, and which files nothing explains. Works without a key on public projects.</td>
+          <td><code>intent 42</code> · <code>intent 42 --all</code> · <code>-p ratekeeper intent 3</code></td>
+        </tr>
+        <tr>
+          <td><code>trace</code></td>
+          <td>Send session logs so changes carry their reasoning: attach one by hand, or install the upload hook for Claude Code, Codex or OpenCode in this repository.</td>
+          <td><code>trace attach --file session.jsonl --change 42</code> · <code>trace install --for claude-code</code> · <code>trace uninstall</code></td>
         </tr>
         <tr>
           <td><code>checkout</code></td>
