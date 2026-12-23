@@ -1852,6 +1852,75 @@ test("a change with no trace still has an Intent: the agent's plan, its reasons 
   assert.deepEqual((await admin.req("GET", `/changes/${ch.id}/intent`)).unexplained, []);
 });
 
+test("one setting collects traces over OpenTelemetry: a session streams in, becomes the change's trace at submit, and isn't asked again", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-otel");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "otel", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { traces: { askAll: true } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bob = admin.as((await admin.addAgent("bob", "builder")).key);
+  const base = `${url}/api/projects/${name}`;
+
+  const setup = await ada.req("GET", "/traces/otel-env?for=claude-code");
+  assert.equal(setup.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, `${base}/otlp/v1/logs`);
+  assert.equal(setup.collecting, true);
+  assert.match((await ada.req("GET", "/traces/otel-env?for=codex")).toml, /\[otel\]/);
+
+  const kv = (key: string, v: unknown) => ({ key, value: { stringValue: String(v) } });
+  let seq = 0;
+  const rec = (session: string, name: string, attrs: Record<string, unknown>) => ({ timeUnixNano: String(Date.now() * 1e6 + seq * 1e6), body: { stringValue: `claude_code.${name}` },
+    attributes: [kv("session.id", session), kv("event.name", name), kv("event.sequence", ++seq), ...Object.entries(attrs).map(([k, v]) => kv(k, v))] });
+  const send = (key: string, records: unknown[], type = "application/json") => fetch(`${base}/otlp/v1/logs`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": type },
+    body: JSON.stringify({ resourceLogs: [{ resource: { attributes: [kv("service.name", "claude-code")] }, scopeLogs: [{ logRecords: records }] }] }) });
+  assert.equal((await send(ada.key, [], "application/x-protobuf")).status, 415, "JSON only, and the error says how to set it");
+  assert.equal((await fetch(`${base}/otlp/v1/traces`, { method: "POST", headers: { authorization: `Bearer ${ada.key}`, "content-type": "application/json" }, body: "{}" })).status, 200, "other signals are accepted and dropped");
+
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  const r = await send(ada.key, [
+    rec("s-otel", "user_prompt", { prompt: "Trim titles before saving" }),
+    rec("s-otel", "assistant_response", { response: "Trimming in db.js covers every caller." }),
+    rec("s-otel", "tool_result", { tool_name: "Edit", success: "true", tool_input: JSON.stringify({ file_path: "/w/src/db.js", old_string: "a", new_string: "b" }) }),
+    rec("s-otel", "tool_result", { tool_name: "mcp_tool", success: "true", tool_parameters: JSON.stringify({ mcp_server_name: "mergery", mcp_tool_name: "write_files" }), tool_input: JSON.stringify({ taskId: t.id }) }),
+  ]);
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { partialSuccess: {} });
+  assert.equal((await admin.req("GET", "/traces")).traces.length, 1, "reading traces turns held events into the trace");
+
+  const ch = await ada.submit(t.id, t.title, "Trim", {});
+  assert.equal(ch.traceAsk, undefined, "an agent that streams its session isn't asked to attach it");
+  const traces = (await admin.req("GET", `/traces?change=${ch.id}`)).traces;
+  assert.equal(traces.length, 1, "linked to the change its session named");
+  assert.equal(traces[0].runner, "claude code otel");
+  const it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(it.traced, true);
+  const edit = it.agent.find((a: any) => a.kind === "edit" && a.trace);
+  assert.match(edit.why, /covers every caller/);
+  assert.deepEqual(it.person.map((p: any) => p.text), ["Trim titles before saving"]);
+
+  // More of the same session arrives later: the next read adds a version with it.
+  await send(ada.key, [rec("s-otel", "user_prompt", { prompt: "Also handle tabs" }), rec("s-otel", "tool_result", { tool_name: "Edit", success: "true", tool_input: JSON.stringify({ file_path: "/w/src/db.js" }) })]);
+  await admin.req("GET", `/changes/${ch.id}/intent`);
+  const all = (await admin.req("GET", `/traces?change=${ch.id}&history=1`)).traces;
+  assert.deepEqual(all.map((x: any) => x.version).sort(), [1, 2]);
+
+  // An agent that doesn't stream is still asked, because the project collects traces.
+  const t2 = await bob.createTask("Readme", "");
+  const ws2 = (await bob.claim(t2.id)).workspace.name;
+  await bob.write(ws2, { "README.md": (await bob.read("README.md", ws2)) + "\nmore\n" }, "readme");
+  assert.match((await bob.submit(t2.id, t2.title, "Readme", {})).traceAsk ?? "", /collects session traces/);
+
+  // A person's trace key streams too, filed under their agent.
+  const jo = admin.as((await admin.req("POST", "/agents", { name: "jo", role: "human" })).key);
+  assert.equal((await send(jo.key, [rec("s-jo", "user_prompt", { prompt: "hi" })])).status, 403, "people stream with a trace key, not their own");
+  const k = await jo.req("POST", "/trace-keys", { kind: "codex", agent: "Codex" });
+  assert.equal((await send(k.key, [rec("s-jo", "user_prompt", { prompt: "hi" })])).status, 200);
+  assert.ok((await admin.req("GET", "/traces")).traces.some((x: any) => x.agentName === "Codex"));
+});
+
 test("session traces are opt-in: a person's trace key installs the hook, uploads as their agent, and can do nothing else", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");

@@ -28,7 +28,7 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { AttachmentError, bytesOf, checkSize, cleanName, kindOf, serveHeaders, sha256 as digestOf, typeOf } from "./attachments";
-import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, statedIntent, intentToOtlp, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts, gunzip, gzip, parseTrace, redact, detectSource, intentOf, statedIntent, intentToOtlp, otlpLogLines, mentionsOf, otelSetup, sha256Hex, toOtlp, traceKeys, traceLimits, type Step, type TraceSource } from "./traces";
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { searchWords } from "./search";
@@ -549,6 +549,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS trace_upload_links (
         token_hash TEXT PRIMARY KEY, agent_id TEXT NOT NULL, agent_name TEXT NOT NULL, params TEXT,
         created_at INTEGER, expires_at INTEGER, uses INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS otlp_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, under_id TEXT, trace_key TEXT, agent_name TEXT,
+        session TEXT NOT NULL, kind TEXT, ts INTEGER, seq INTEGER, line TEXT NOT NULL, created_at INTEGER);
+      CREATE TABLE IF NOT EXISTS otlp_mentions (
+        agent_id TEXT NOT NULL, session TEXT NOT NULL, task_id INTEGER NOT NULL, PRIMARY KEY (agent_id, session, task_id));
       CREATE TABLE IF NOT EXISTS trace_keys (
         id TEXT PRIMARY KEY, person TEXT NOT NULL, agent_name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
         created_at INTEGER, last_used INTEGER, revoked_at INTEGER);
@@ -1183,7 +1188,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // A trace is usually JSON Lines, so only a plain application/json body is a JSON request.
       || (a === "traces" && !b && m === "POST" && !/^application\/json\b/i.test(req.headers.get("content-type") ?? ""))
       // An upload link always takes the log file as it is.
-      || (a === "traces" && b === "upload" && !!c && m === "POST");
+      || (a === "traces" && b === "upload" && !!c && m === "POST")
+      // OpenTelemetry exporters post OTLP, possibly gzipped: read it ourselves.
+      || (a === "otlp" && m === "POST");
     const body = (m === "POST" || m === "PUT") && !rawUpload ? await req.json<any>().catch(() => ({})) : {};
     // Where links in webhooks point; the Durable Object only learns its origin from requests.
     if (url.hostname !== "do" && this.meta("project") && this.meta("origin") !== url.origin) this.setMeta("origin", url.origin);
@@ -1488,7 +1495,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (this.tracesPublic) {
         if (a === "changes" && b && c === "intent") return d === "otlp" ? json(await this.changeIntentOtlp(Number(b))) : json(await this.changeIntent(Number(b)));
         if (a === "traces" && !b) return json(await this.listTraces(url.searchParams));
-        if (a === "traces" && b && b !== "settings") {
+        if (a === "traces" && b && b !== "settings" && b !== "otel-env") {
           if (c === "raw") return await this.serveTrace(Number(b));
           if (c === "otlp") return json(await this.traceOtlp(Number(b)));
           if (c === "verify") return json(await this.verifyTrace(Number(b)));
@@ -1517,7 +1524,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
     // A trace key uploads session traces and nothing else.
     if (actor.traceKey) {
-      if (!(a === "traces" && !b && m === "POST")) throw new HttpError(403, "a trace key can only upload session traces (POST /traces)");
+      if (a === "otlp" && m === "POST") return json(await this.receiveOtlp(actor, req, b, c));
+      if (!(a === "traces" && !b && m === "POST")) throw new HttpError(403, "a trace key can only upload session traces (POST /traces or OpenTelemetry at /otlp)");
       return json(await this.uploadTrace(actor, req, rawUpload ? Object.fromEntries(url.searchParams) : body, rawUpload));
     }
 
@@ -1718,6 +1726,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (!b && m === "POST") return json(await this.createTraceKey(actor, body));
       if (b && m === "DELETE") return json(this.revokeTraceKey(actor, b));
     }
+    // What to set so an agent streams its sessions here: anyone in the project may ask, since it holds no key.
+    if (a === "traces" && b === "otel-env" && !c && m === "GET") return json(this.otelEnv(actor, url));
     if (a === "traces" && m === "GET") {
       this.assertCanReadTraces(actor);
       if (b === "settings") { ownerOnly("see trace settings"); return json(this.traceSettings); }
@@ -1840,6 +1850,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "attachments" && b && !c && m === "DELETE") return json(await this.removeAttachment(actor, Number(b)));
     if (a === "traces" && !b && m === "POST") return json(await this.uploadTrace(actor, req, rawUpload ? Object.fromEntries(url.searchParams) : body, rawUpload));
     if (a === "traces" && b === "upload-link" && !c && m === "POST") return json(await this.traceUploadLink(actor, body, url));
+    if (a === "otlp" && m === "POST") return json(await this.receiveOtlp(actor, req, b, c));
     if (a === "traces" && b && !c && m === "DELETE") return json(await this.removeTrace(actor, Number(b)));
     if (a === "notes" && b && c === "votes" && m === "POST") return json(this.rateNote(actor, Number(b), body));
     if (a === "notes" && b && c === "retire" && m === "POST") return json(this.retireNote(actor, Number(b)));
@@ -2801,6 +2812,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const contest = this.openContest(body.taskId);
     if (contest) this.contestEntered(contest.id as number);
     // Who already knows this code, so the author can ask them to review it.
+    // A session streaming over OpenTelemetry becomes its trace now, linked to this change, before anyone reviews it.
+    await this.flushOtlpFor();
+    this.linkStreamedTraces(id);
     const traceAsk = this.traceAsk(actor, id);
     const hint = summaryHint(body.summary);
     const explainHint = this.unexplainedHint(id);
@@ -2853,6 +2867,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.queueEvals(id);
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
+    await this.flushOtlpFor();
+    this.linkStreamedTraces(id);
     const hint = body.summary != null ? summaryHint(body.summary) : null;
     const explainHint = this.unexplainedHint(id);
     return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
@@ -7656,6 +7672,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    *  makes decisions should leave its reasoning), otherwise only the agents of a person who asked theirs. */
   private traceAsk(actor: Agent, changeId: number): string | null {
     if (actor.traceKey || actor.role === "human" || actor.standin) return null;
+    if (this.streamsTraces(actor)) return null;
     const askAll = this.traceSettings.askAll;
     if (askAll ? this.hookedFor(actor.under?.id) : !this.asksForTraces(actor.under?.id)) return null;
     if (this.sql.exec(`SELECT 1 FROM traces WHERE ${LIVE_TRACE} AND agent_id = ? AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) LIMIT 1`, actor.id, changeId, changeId).toArray().length) return null;
@@ -10220,6 +10237,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private async listTraces(q: URLSearchParams) {
+    await this.flushOtlpFor();
     await this.pruneTraces();
     const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
     const change = q.get("change"), task = q.get("task"), agent = q.get("agent");
@@ -10405,14 +10423,21 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let changeId: number | null = body.change !== undefined && body.change !== null && body.change !== "" ? Number(body.change) : null;
     let taskId: number | null = body.task !== undefined && body.task !== null && body.task !== "" ? Number(body.task) : null;
     let links: number[] = [];
-    if (changeId !== null) {
+    // A session's own Mergery calls said which changes it worked on (OpenTelemetry sessions): those, as long as they exist.
+    const named = Array.isArray(body.links) ? [...new Set((body.links as unknown[]).map(Number).filter((n) => Number.isInteger(n) && this.sql.exec("SELECT 1 FROM changes WHERE id = ?", n).toArray().length))] : [];
+    if (changeId === null && named.length) {
+      links = named.sort((x, y) => x - y);
+      changeId = links[links.length - 1];
+      taskId = this.change(changeId).task_id as number;
+    } else if (changeId !== null) {
       const ch = this.change(changeId);
       if (taskId !== null && taskId !== ch.task_id) throw new HttpError(400, `change #${changeId} is for task #${ch.task_id}, not #${taskId}`);
       taskId = ch.task_id as number;
       links = [changeId];
     } else {
       if (taskId !== null) this.task(taskId);
-      links = this.changesDuring(actor.id, parsed.startedAt, parsed.endedAt, actor.traceKey ? actor.under?.id : undefined);
+      // A key's OpenTelemetry stream may carry no agent name: the key's own agents' changes count too.
+      links = this.changesDuring(actor.id, parsed.startedAt, parsed.endedAt, actor.traceKey ? actor.under?.id : body.runner === "otel" ? actor.id : undefined);
       if (taskId !== null) links = links.filter((id) => (this.change(id).task_id as number) === taskId);
       changeId = links.length ? links[links.length - 1] : null;
       if (changeId !== null && taskId === null) taskId = this.change(changeId).task_id as number;
@@ -10444,6 +10469,94 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const view = this.traceView(this.traceRow(id));
     this.emit("trace.added", { actor: actor.id, task: taskId, change: changeId, data: { id, source, steps: view.steps, redactions: red.count, version, sha256: sha, ...(earlier ? { supersedes: earlier.id } : {}) } });
     return { ...view, supersedes: earlier?.id ?? null, appended: !!earlier && append, ...this.traceWarning(view) };
+  }
+
+  // ── OpenTelemetry: agents stream their sessions while they work ──────────
+
+  /**
+   * POST /otlp/v1/logs from Claude Code or Codex. Each event becomes a step line held per session; the held lines
+   * become (a new version of) the session's trace when the agent submits or updates a change, when someone opens a
+   * change's Intent, or once a session's oldest held line is five minutes old. /v1/traces and /v1/metrics are
+   * accepted and dropped, so an exporter set up for every signal doesn't keep retrying.
+   */
+  private async receiveOtlp(actor: Agent, req: Request, version: string | undefined, signal: string | undefined) {
+    if (version !== "v1" || !signal) { await req.arrayBuffer().catch(() => null); throw new HttpError(404, "OpenTelemetry goes to /otlp/v1/logs"); }
+    if (actor.role === "human" && !actor.traceKey && actor.id !== "admin") throw new HttpError(403, "people send traces with a trace key (Connect an agent › Session traces), so they're filed under their agent");
+    if (signal !== "logs") { await req.arrayBuffer().catch(() => null); return { partialSuccess: {} }; }
+    const type = req.headers.get("content-type") ?? "";
+    if (/protobuf/i.test(type)) await req.arrayBuffer().catch(() => null);
+    if (/protobuf/i.test(type)) throw new HttpError(415, "Mergery reads OTLP as JSON: set OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json (Claude Code) or protocol = \"json\" (Codex)");
+    const declared = Number(req.headers.get("content-length") ?? "0");
+    if (declared > MAX_TRACE_BYTES) throw new HttpError(413, `an OpenTelemetry batch is at most ${MAX_TRACE_BYTES / 1024 / 1024} MB`);
+    let raw: ArrayBuffer = await req.arrayBuffer();
+    if (/gzip/i.test(req.headers.get("content-encoding") ?? "")) raw = await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    let doc: unknown;
+    try { doc = JSON.parse(new TextDecoder().decode(raw)); } catch { throw new HttpError(400, "send OTLP/JSON (an ExportLogsServiceRequest)"); }
+    const lines = otlpLogLines(doc);
+    const now = Date.now();
+    for (const l of lines) {
+      this.sql.exec("INSERT INTO otlp_events (agent_id, under_id, trace_key, agent_name, session, kind, ts, seq, line, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        actor.id, actor.under?.id ?? null, actor.traceKey ?? null, actor.name, l.session.slice(0, 200), l.agent, l.ts, l.seq, l.line, now);
+    }
+    // Sessions that have waited long enough, or grown large, become traces now; the rest wait for the next batch.
+    const due = this.sql.exec("SELECT agent_id, session FROM otlp_events GROUP BY agent_id, session HAVING MIN(created_at) < ? OR COUNT(*) >= 400", now - 5 * 60_000).toArray();
+    for (const d of due) await this.flushOtlp(d.agent_id as string, d.session as string).catch((e) => console.error("otlp flush", e));
+    return { partialSuccess: {} };
+  }
+
+  /** Every held OpenTelemetry session (of these agents, or all), into traces. Never throws: a trace is evidence, not a gate. */
+  private async flushOtlpFor(agentIds?: string[]) {
+    const rows = this.sql.exec("SELECT DISTINCT agent_id, session FROM otlp_events").toArray()
+      .filter((r) => !agentIds || agentIds.includes(r.agent_id as string));
+    for (const r of rows) await this.flushOtlp(r.agent_id as string, r.session as string).catch((e) => console.error("otlp flush", e));
+  }
+
+  private async flushOtlp(agentId: string, session: string) {
+    const rows = this.sql.exec("SELECT id, under_id, trace_key, agent_name, kind, line FROM otlp_events WHERE agent_id = ? AND session = ? ORDER BY ts, seq, id", agentId, session).toArray();
+    if (!rows.length) return;
+    const last = rows[rows.length - 1].id as number;
+    const text = rows.map((r) => r.line as string).join("\n");
+    // The tasks and changes the session's Mergery calls named, as the changes it worked on.
+    const m = mentionsOf(text);
+    const links = [...m.changes, ...(m.tasks.length ? this.sql.exec(`SELECT id FROM changes WHERE task_id IN (${m.tasks.map(() => "?").join(",")})`, ...m.tasks).toArray().map((x) => x.id as number) : [])];
+    const first = rows[0];
+    const actor: Agent = { id: agentId, name: (first.agent_name as string) ?? agentId, role: "builder", ...(first.under_id ? { under: { id: first.under_id as string, name: "" } } : {}), ...(first.trace_key ? { traceKey: first.trace_key as string } : {}) };
+    const earlier = this.sql.exec(`SELECT id FROM traces WHERE agent_id = ? AND session_id = ? AND ${LIVE_TRACE} LIMIT 1`, agentId, session).toArray().length > 0;
+    // Remembered, so a change submitted after this flush still finds the session that worked on its task.
+    const tasks = new Set([...m.tasks, ...(m.changes.length ? this.sql.exec(`SELECT task_id FROM changes WHERE id IN (${m.changes.map(() => "?").join(",")})`, ...m.changes).toArray().map((x) => x.task_id as number) : [])]);
+    for (const t of tasks) if (Number.isInteger(t)) this.sql.exec("INSERT OR IGNORE INTO otlp_mentions (agent_id, session, task_id) VALUES (?, ?, ?)", agentId, session, t);
+    await this.uploadTrace(actor, new Request("https://do/otlp"), { text, session, source: "steps", runner: first.kind === "codex" ? "codex otel" : first.kind === "claude-code" ? "claude code otel" : "otel", append: earlier, ...(links.length ? { links } : {}) }, false);
+    this.sql.exec("DELETE FROM otlp_events WHERE agent_id = ? AND session = ? AND id <= ?", agentId, session, last);
+  }
+
+  /** A change just submitted or updated: the streamed sessions that named its task are its traces too. */
+  private linkStreamedTraces(changeId: number) {
+    const task = this.change(changeId).task_id as number;
+    for (const m of this.sql.exec("SELECT agent_id, session FROM otlp_mentions WHERE task_id = ?", task).toArray()) {
+      const t = this.sql.exec(`SELECT id, links, change_id FROM traces WHERE agent_id = ? AND session_id = ? AND ${LIVE_TRACE} ORDER BY id DESC LIMIT 1`, m.agent_id, m.session).toArray()[0];
+      if (!t) continue;
+      const links: number[] = JSON.parse((t.links as string) ?? "[]");
+      if (links.includes(changeId)) continue;
+      this.sql.exec("UPDATE traces SET links = ?, change_id = COALESCE(change_id, ?), task_id = COALESCE(task_id, ?) WHERE id = ?", JSON.stringify([...links, changeId].sort((x, y) => x - y)), changeId, task, t.id);
+    }
+  }
+
+  /** Whether an agent (or another agent of its key or person) sends its sessions over OpenTelemetry, so asking it to attach one would be twice. */
+  private streamsTraces(actor: Agent): boolean {
+    const ids = [actor.id, actor.under?.id].filter(Boolean) as string[];
+    const q = `(agent_id IN (${ids.map(() => "?").join(",")}) OR agent_id IN (SELECT id FROM agents WHERE via IN (${ids.map(() => "?").join(",")})))`;
+    return !!this.sql.exec(`SELECT 1 FROM otlp_events WHERE ${q} LIMIT 1`, ...ids, ...ids).toArray().length
+      || !!this.sql.exec(`SELECT 1 FROM traces WHERE runner LIKE '%otel' AND created_at > ? AND ${q} LIMIT 1`, Date.now() - 7 * 86_400_000, ...ids, ...ids).toArray().length;
+  }
+
+  /** GET /traces/otel-env?for=claude-code|codex: what to set so an agent streams its sessions here. The key stays a placeholder. */
+  private otelEnv(actor: Agent, url: URL) {
+    const agent = url.searchParams.get("for") === "codex" ? "codex" : "claude-code";
+    const name = url.searchParams.get("name")?.trim() || undefined;
+    const key = url.searchParams.get("key")?.trim() || "$MERGERY_KEY";
+    if (name && name.length > 40) throw new HttpError(400, "an agent name is 40 characters at most");
+    return { ...otelSetup(url.origin, this.project, agent, key, name), collecting: this.traceSettings.askAll,
+      note: agent === "codex" ? "Add this to ~/.codex/config.toml (Codex reads no variable for the key, so put it in place of $MERGERY_KEY)." : "Set these where Claude Code starts: your shell profile, the env block of ~/.claude/settings.json, or a hosted environment's variables. With a literal key in place of $MERGERY_KEY in a file, keep the file private." };
   }
 
   /**
@@ -10526,6 +10639,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * fingerprinted trace.
    */
   private async changeIntent(id: number) {
+    await this.flushOtlpFor();
     const ch = this.change(id);
     const task = this.task(ch.task_id);
     const files: unknown = typeof ch.files === "string" ? JSON.parse(ch.files) : ch.files;

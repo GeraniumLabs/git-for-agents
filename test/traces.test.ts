@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, otlpSpanId, parseTrace, promptOf, redact, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
+import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, mentionsOf, otelSetup, otlpLogLines, otlpSpanId, parseTrace, promptOf, redact, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -349,4 +349,69 @@ test("stated intent: the agent's plan, a reason per file and its summary, with n
   const traced = statedIntent({ intents: [], explained: { "src/db.js": "why" }, paths: ["src/db.js"], summary: null, changeId: 7, submittedAt: 30, traced: ["/w/src/db.js"] });
   assert.deepEqual(traced.map((a) => a.what), ["Submitted change #7"]);
   assert.equal(traced[0].bookkeeping, true, "a submit with no summary only keeps the books");
+});
+
+/** An OTLP/JSON logs request as Claude Code sends it: event name in the body and in event.name, values as typed AnyValues. */
+const kv = (key: string, v: unknown) => ({ key, value: typeof v === "number" ? { intValue: String(v) } : typeof v === "boolean" ? { boolValue: v } : { stringValue: String(v) } });
+const ccRecord = (name: string, ms: number, seq: number, attrs: Record<string, unknown>) => ({
+  timeUnixNano: String(ms * 1e6), observedTimeUnixNano: String(ms * 1e6), body: { stringValue: `claude_code.${name}` },
+  attributes: [kv("session.id", "sess-1"), kv("event.name", name), kv("event.sequence", seq), ...Object.entries(attrs).map(([k, v]) => kv(k, v))],
+});
+const ccLogs = (records: unknown[]) => ({ resourceLogs: [{ resource: { attributes: [kv("service.name", "claude-code"), kv("service.version", "2.1.355")] }, scopeLogs: [{ scope: { name: "com.anthropic.claude_code.events" }, logRecords: records }] }] });
+
+test("OpenTelemetry logs from Claude Code become steps the Intent view reads", () => {
+  const t0 = Date.parse("2026-12-23T03:00:00Z");
+  const doc = ccLogs([
+    // As captured from Claude Code 2.1.355 (attributes trimmed).
+    ccRecord("user_prompt", t0, 29, { prompt: "Trim titles before saving", prompt_length: "25", "prompt.id": "p1" }),
+    ccRecord("api_request", t0 + 500, 30, { model: "claude-opus-5-5", input_tokens: 1200, output_tokens: 80, cost_usd: 0.01 }),
+    ccRecord("assistant_response", t0 + 1000, 31, { response: "Trimming in db.js covers every caller.", model: "claude-opus-5-5" }),
+    ccRecord("tool_result", t0 + 2000, 32, { tool_name: "Edit", success: "true", tool_input: JSON.stringify({ file_path: "/w/src/db.js", old_string: "a", new_string: "b" }) }),
+    ccRecord("tool_result", t0 + 3000, 33, { tool_name: "mcp_tool", success: "true", tool_parameters: JSON.stringify({ mcp_server_name: "mergery", mcp_tool_name: "submit_change" }), tool_input: JSON.stringify({ taskId: 7, summary: "Trim" }) }),
+    ccRecord("tool_result", t0 + 4000, 34, { tool_name: "Bash", success: "false", error: "exit 1", tool_input: JSON.stringify({ command: "npm test" }) }),
+    ccRecord("plugin_loaded", t0, 1, { plugin: "x" }),
+  ]);
+  const lines = otlpLogLines(doc);
+  assert.deepEqual(lines.map((l) => JSON.parse(l.line).kind), ["prompt", "message", "tool_call", "tool_call", "tool_call", "error"]);
+  assert.ok(lines.every((l) => l.session === "sess-1" && l.agent === "claude-code"));
+  const text = lines.map((l) => l.line).join("\n");
+  const parsed = parseTrace(text, "steps");
+  assert.equal(parsed.sessionId, "sess-1");
+  assert.equal(parsed.tokensIn, 1200, "usage rides on the batch's last line");
+  assert.equal(parsed.steps.find((x) => x.tool === "mcp__mergery__submit_change")?.loomCall, "submit_change");
+  const it = intentOf(parsed.steps, { paths: ["src/db.js"], taskId: 7 });
+  assert.equal(it.asks[0].text, "Trim titles before saving");
+  assert.equal(it.acts[0].kind, "edit");
+  assert.match(it.acts[0].why ?? "", /covers every caller/);
+  assert.deepEqual(mentionsOf(text), { tasks: [7], changes: [] });
+  // Without OTEL_LOG_USER_PROMPTS the prompt is redacted: the step says how to turn it on.
+  const quiet = otlpLogLines(ccLogs([ccRecord("user_prompt", t0, 1, { prompt: "<REDACTED>" })]));
+  assert.match(JSON.parse(quiet[0].line).text, /OTEL_LOG_USER_PROMPTS=1/);
+});
+
+test("OpenTelemetry logs from Codex: conversation.id, arguments and output", () => {
+  const rec = (name: string, ms: number, attrs: Record<string, unknown>) => ({ timeUnixNano: String(ms * 1e6), attributes: [kv("event.name", `codex.${name}`), kv("conversation.id", "conv-9"), ...Object.entries(attrs).map(([k, v]) => kv(k, v))] });
+  const lines = otlpLogLines({ resourceLogs: [{ resource: { attributes: [kv("service.name", "codex_cli_rs")] }, scopeLogs: [{ logRecords: [
+    rec("user_prompt", 1000, { prompt: "Fix the flaky test" }),
+    rec("tool_result", 2000, { tool_name: "apply_patch", arguments: JSON.stringify({ input: "*** Begin Patch\n*** Update File: test/a.test.ts\n" }), output: "Done", success: "true", mcp_server: "" }),
+    rec("tool_result", 3000, { tool_name: "update_change", arguments: JSON.stringify({ changeId: 12 }), output: "{}", success: "true", mcp_server: "mergery" }),
+    rec("agent_response", 4000, { response: "Fixed: the test waited on a real timer." }),
+  ] }] }] });
+  assert.ok(lines.every((l) => l.agent === "codex" && l.session === "conv-9"));
+  assert.deepEqual(lines.map((l) => [JSON.parse(l.line).kind, JSON.parse(l.line).tool ?? null]), [
+    ["prompt", null], ["tool_call", "apply_patch"], ["tool_result", "apply_patch"], ["tool_call", "mcp__mergery__update_change"], ["tool_result", "mcp__mergery__update_change"], ["message", null]]);
+  assert.deepEqual(mentionsOf(lines.map((l) => l.line).join("\n")).changes, [12]);
+});
+
+test("otelSetup: environment variables for Claude Code, an [otel] block for Codex", () => {
+  const cc = otelSetup("https://mergery.dev", "acme", "claude-code", "$MERGERY_KEY") as any;
+  assert.equal(cc.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, "https://mergery.dev/api/projects/acme/otlp/v1/logs");
+  assert.equal(cc.env.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL, "http/json");
+  assert.equal(cc.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS, "Authorization=Bearer $MERGERY_KEY");
+  assert.match(cc.shell, /^export CLAUDE_CODE_ENABLE_TELEMETRY="1"$/m);
+  const named = otelSetup("https://mergery.dev", "acme", "claude-code", "k", "builder-2") as any;
+  assert.equal(named.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS, "Authorization=Bearer k,X-Loom-Agent=builder-2");
+  const cx = otelSetup("https://mergery.dev", "acme", "codex", "k") as any;
+  assert.match(cx.toml, /^\[otel\]\nlog_user_prompt = true\n/);
+  assert.match(cx.toml, /endpoint = "https:\/\/mergery\.dev\/api\/projects\/acme\/otlp\/v1\/logs", protocol = "json", headers = \{ "Authorization" = "Bearer k" \}/);
 });

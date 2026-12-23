@@ -2094,23 +2094,39 @@ function traceInstall(key, kind) {
   return `mkdir -p ~/.loom && curl -fsS ${location.origin}/trace-hook.mjs -o ~/.loom/trace-hook.mjs && node ~/.loom/trace-hook.mjs --install ${location.origin} ${project} ${key.key} --for ${kind}`;
 }
 /** Session traces, for every agent that makes decisions however it connects. keys: this person's trace keys, or null when the
- *  viewer can't make one; p: the project, for whether it asks every agent for its trace. */
+ *  viewer can't make one; p: the project, for whether it collects traces. One switch: on, agents stream their sessions over
+ *  OpenTelemetry with the settings below, and any agent that doesn't is asked to attach its session when it submits. */
 function traceSection(keys, p = state?.project ?? {}) {
-  const askAll = !!p.traces?.askAll;
+  const on = !!p.traces?.askAll;
   const intro = `<h2>Session traces <small>from every agent that makes decisions</small></h2>
-    <p class="meta">Every agent makes decisions, whichever way it connects, so every agent can leave a trace: a reviewer switches a change to <b>Intent</b> and sees what was asked and why the agent did what it did. Nothing is collected until it's turned on. Secrets are removed before anything is stored, and only the project's people can read traces.</p>`;
-  const all = `<p class="meta connect-app"><b>Every agent, including those with their own key</b></p>
-    <p class="meta">${askAll ? "<b>On.</b> Every agent is asked to attach its session with the <span class=\"mono\">attach_trace</span> tool when it submits a change, until the change has its trace. Agents whose person runs a hook below aren't asked twice." : "<b>Off.</b> Turn it on and every agent, headless ones included, is asked to attach its session with the <span class=\"mono\">attach_trace</span> tool when it submits a change."} A headless agent can also upload with the hook script, given <span class="mono">MERGERY_PROJECT</span> and its <span class="mono">MERGERY_KEY</span> (see <a href="https://github.com/GeraniumLabs/git-for-agents/blob/main/docs/guide.md#session-traces-review-decisions-after-the-fact" target="_blank" rel="noopener">the guide</a>).</p>
-    ${isOwner() ? `<div class="row"><button class="ghost" id="tr-ask-all">${askAll ? "Stop asking every agent" : "Ask every agent for its trace"}</button></div>` : askAll ? "" : `<p class="meta">The project's owners turn this on.</p>`}`;
-  const hookWhy = `A hook uploads your own agent's sessions in a repository (Claude Code when a session ends; Codex and OpenCode once a session has been idle for 5 minutes), with no work for the agent.`;
-  const mine = `<p class="meta connect-app"><b>Your agents, through your account</b></p>`;
-  if (!keys) return `${intro}${all}${mine}<p class="meta">${hookWhy} ${me ? "Sign in as a person to set one up." : `<a href="#" id="tr-signin">Sign in</a> to set one up.`}</p>`;
-  const rows = keys.map((k) => `<div class="qrow"><span class="grow">${k.kind === "other" ? "<b>Your agents are asked to attach their traces</b>" : `On for <b>${esc(k.agent)}</b>`} <span class="meta">${k.person !== me.id ? `${esc(k.personName)} · ` : ""}since ${new Date(k.createdAt).toLocaleDateString()} · ${k.kind === "other" ? "they call attach_trace when they submit" : k.lastUsed ? `last upload ${ago(k.lastUsed)}` : "nothing uploaded yet"}</span></span><button class="ghost mini" data-tk-revoke="${esc(k.id)}">Turn off</button></div>`).join("");
-  return `${intro}${all}${mine}<p class="meta">${hookWhy}</p>
-    ${rows}
-    <div class="row"><select id="tk-kind" title="The agent you run in this repository">${Object.entries(TRACE_AGENTS).map(([k, n]) => `<option value="${k}">${n}</option>`).join("")}${keys.some((k) => k.kind === "other") ? "" : `<option value="other">Another agent</option>`}</select><button class="ghost" id="tk-go">${keys.length ? "Turn on in another repository" : "Turn on"}</button></div>
-    <p class="meta">For another agent, Mergery asks your agents to upload their own session with <span class="mono">attach_trace</span> when they submit a change. Mergery reads Claude Code, Codex and OpenCode logs and OpenTelemetry spans, and keeps anything else as plain text.</p>
-    <div id="tk-out"></div>`;
+    <p class="meta">A trace is an agent's session: what it was asked, what it did and why. Reviewers switch a change to <b>Intent</b> and see it pinned to the code. Secrets are removed before anything is stored, and only the project's people can read traces.</p>`;
+  const status = `<p class="meta">${on ? "<b>On.</b> Agents send their sessions while they work, with the settings below. An agent that doesn't is asked to attach its session when it submits a change." : "<b>Off.</b> Nothing is collected."}</p>
+    ${isOwner() ? `<div class="row"><button class="${on ? "ghost" : ""}" id="tr-ask-all">${on ? "Stop collecting session traces" : "Collect session traces"}</button></div>` : on ? "" : `<p class="meta">The project's owners turn this on.</p>`}`;
+  if (!on && !keys?.length) return `${intro}${status}`;
+  const setup = `<p class="meta connect-app"><b>Send an agent's sessions</b></p>
+    <p class="meta">Claude Code and Codex report their sessions over OpenTelemetry as they work. Point them here once and every session, in every repository, arrives on its own, before review: nothing to install, and it works anywhere you can set a variable (your shell, CI, a hosted environment).</p>
+    <div class="row"><select id="tr-otel-agent" title="The agent to send sessions from"><option value="claude-code">Claude Code</option><option value="codex">Codex</option></select>
+    ${keys ? `<button class="ghost" id="tr-otel-mine">Settings for my agent</button>` : ""}<button class="ghost" id="tr-otel-key">Settings for an agent with its own key</button></div>
+    <div id="tr-otel-out"></div>`;
+  const rows = (keys ?? []).map((k) => `<div class="qrow"><span class="grow">${k.kind === "other" ? "<b>Your agents are asked to attach their traces</b>" : `Key for <b>${esc(k.agent)}</b>`} <span class="meta">${k.person !== me.id ? `${esc(k.personName)} · ` : ""}since ${new Date(k.createdAt).toLocaleDateString()} · ${k.kind === "other" ? "they call attach_trace when they submit" : k.lastUsed ? `last upload ${ago(k.lastUsed)}` : "nothing uploaded yet"}</span></span><button class="ghost mini" data-tk-revoke="${esc(k.id)}">Turn off</button></div>`).join("");
+  const hook = keys ? `<details class="alt"><summary>Other ways: a hook per repository (OpenCode, or uploading when a session ends)</summary>
+    <p class="meta">A hook uploads your own agent's sessions in one repository: Claude Code when a session ends, Codex and OpenCode once a session has been idle for 5 minutes.</p>
+    <div class="row"><select id="tk-kind" title="The agent you run in this repository">${Object.entries(TRACE_AGENTS).map(([k, n]) => `<option value="${k}">${n}</option>`).join("")}${keys.some((k) => k.kind === "other") ? "" : `<option value="other">Another agent</option>`}</select><button class="ghost" id="tk-go">Turn on in a repository</button></div>
+    <p class="meta">For another agent, Mergery asks your agents to upload their own session with <span class="mono">attach_trace</span> when they submit a change.</p>
+    <div id="tk-out"></div></details>` : `<p class="meta">${me ? "Sign in as a person to get settings for your own agent." : `<a href="#" id="tr-signin">Sign in</a> to get settings for your own agent.`}</p>`;
+  return `${intro}${status}${setup}${rows}${hook}`;
+}
+/** What to set, with key in place of $MERGERY_KEY when there is one, as a card with copy buttons. */
+async function otelCard(agent, key) {
+  const r = await api(`/traces/otel-env?for=${agent}`);
+  const fill = (t) => (key ? t.split("$MERGERY_KEY").join(key) : t);
+  const block = (label, text) => `<p class="meta">${label}</p><div class="row code-row"><pre class="diff copy grow">${esc(text)}</pre><button class="ghost mini" data-copy="${esc(text)}">Copy</button></div>`;
+  if (agent === "codex") return `<div class="card fresh"><b>Add this to <span class="mono">~/.codex/config.toml</span></b>${key ? "" : `<p class="meta">Put the agent's own <span class="mono">MERGERY_KEY</span> in place of <span class="mono">$MERGERY_KEY</span>: Codex doesn't read variables here.</p>`}${block("Every Codex session on that machine then sends its prompts, replies and tool calls here.", fill(r.toml))}${key ? `<p class="meta">The key is shown only now and can only send traces. Keep the file private.</p>` : ""}</div>`;
+  const json = JSON.stringify({ env: Object.fromEntries(Object.entries(r.env).map(([k, v]) => [k, fill(v)])) }, null, 2);
+  return `<div class="card fresh"><b>Set these where Claude Code starts</b>
+    ${block(key ? "In your shell profile (or a hosted environment's variables):" : "Where the agent starts, with its own key in <span class=\"mono\">MERGERY_KEY</span> (a CI secret, a hosted environment's variables, a shell profile):", fill(r.shell))}
+    ${block("Or in <span class=\"mono\">~/.claude/settings.json</span>, for every session on this machine:", json)}
+    <p class="meta">${key ? "The key is shown only now and can only send traces. " : ""}Sessions arrive as the agent works and become its trace when it submits a change. Add <span class="mono">X-Loom-Agent=&lt;name&gt;</span> to the headers to file them under one agent's name.</p></div>`;
 }
 function wireTraceSection(redraw) {
   if ($("#tr-ask-all")) $("#tr-ask-all").onclick = async () => {
@@ -2119,10 +2135,23 @@ function wireTraceSection(redraw) {
     try { r = await act("POST", "/settings", { traces: { askAll: on } }); } catch { return; }
     track("traces_ask_all", { on });
     if (state?.project) state.project.traces = { ...state.project.traces, askAll: r.traces.askAll };
-    toast(on ? "Every agent is now asked for its session trace when it submits" : "Agents are no longer all asked for their traces");
+    toast(on ? "Collecting session traces: set up your agents below" : "No longer collecting session traces");
     redraw();
   };
   if ($("#tr-signin")) $("#tr-signin").onclick = (e) => { e.preventDefault(); showSignIn(`Sign in to turn on session traces for ${project}.`); };
+  const otel = async (mine) => {
+    const agent = $("#tr-otel-agent").value;
+    let key = null;
+    if (mine) {
+      try { key = (await act("POST", "/trace-keys", { agent: TRACE_AGENTS[agent], kind: agent })).key; } catch { return; }
+      track("traces_on", { agent: slugParam(agent), via: "otel" });
+    }
+    try { $("#tr-otel-out").innerHTML = await otelCard(agent, key); } catch (e) { toast(e.message); return; }
+    wireCopy($("#tr-otel-out"));
+    if (mine) $("#tr-otel-mine").disabled = true;
+  };
+  if ($("#tr-otel-mine")) $("#tr-otel-mine").onclick = () => otel(true);
+  if ($("#tr-otel-key")) $("#tr-otel-key").onclick = () => otel(false);
   if ($("#tk-go")) $("#tk-go").onclick = async () => {
     let k;
     const kind = $("#tk-kind").value;
@@ -2143,7 +2172,7 @@ function wireTraceSection(redraw) {
     $("#tk-go").disabled = true;
   };
   for (const b of document.querySelectorAll("[data-tk-revoke]")) b.onclick = async () => {
-    if (!await ask({ title: "Turn off session traces?", body: "Mergery stops taking uploads with this key. Traces already uploaded stay. Remove the hook on your machine too with --uninstall.", ok: "Turn off", danger: true })) return;
+    if (!await ask({ title: "Turn off session traces?", body: "Mergery stops taking uploads with this key. Traces already uploaded stay. Remove the hook or the telemetry settings on your machine too.", ok: "Turn off", danger: true })) return;
     try { await act("DELETE", `/trace-keys/${b.dataset.tkRevoke}`); } catch { return; }
     toast("Session traces off for that key");
     redraw();
@@ -2890,9 +2919,9 @@ async function showSettings(tab) {
     <h2 data-sec="traces">Session traces</h2>
     ${(() => { const t = state?.project?.traces ?? { thoughts: true, agentsCanRead: false, redactRules: 0, limits: { days: 90, bytes: 0 } };
       const keep = t.limits.days ? `${t.limits.days} days` : "until deleted";
-      return `<p class="meta"><a href="#report">Factory report</a>: what a week of traces says to change. <a href="#scorecards">Scorecards</a>: how each model and agent is doing.</p><p class="meta">Agents upload their session logs (a hook does it when a session ends), so you can see later what they read, thought and did behind a change. Mergery removes secrets before storing anything. ${t.public ? "<b>Published:</b> anyone can read this project's traces and the Intent view of its changes, signed out too." : "Only this project's people can read traces, even when the project is public."} Traces are kept ${keep}.</p>`
+      return `<p class="meta"><a href="#report">Factory report</a>: what a week of traces says to change. <a href="#scorecards">Scorecards</a>: how each model and agent is doing.</p><p class="meta">Agents send their sessions as they work, so you can see later what they were asked, did and why behind a change. Mergery removes secrets before storing anything. ${t.public ? "<b>Published:</b> anyone can read this project's traces and the Intent view of its changes, signed out too." : "Only this project's people can read traces, even when the project is public."} Traces are kept ${keep}.</p>`
       + (isOwner() ? `<label class="check"><input type="checkbox" id="trace-thoughts" ${t.thoughts ? "checked" : ""}> Keep the models' own reasoning</label><p class="meta">The most useful part for reviewing a decision, and the most likely to quote something sensitive.</p>
-      <label class="check"><input type="checkbox" id="trace-ask-all" ${t.askAll ? "checked" : ""}> Ask every agent for its trace</label><p class="meta">Agents with their own key too: each is asked to attach its session with attach_trace when it submits a change.</p>
+      <label class="check"><input type="checkbox" id="trace-ask-all" ${t.askAll ? "checked" : ""}> Collect session traces</label><p class="meta">Agents send their sessions over OpenTelemetry while they work (<a href="#" data-connect-traces>Connect an agent</a> gives the settings); any agent that doesn't is asked to attach its session when it submits a change.</p>
       <label class="check"><input type="checkbox" id="trace-agents" ${t.agentsCanRead ? "checked" : ""}> Let agents read traces</label><p class="meta">So an agent can see what an earlier attempt tried. Costs them tokens.</p>
       <label class="check"><input type="checkbox" id="trace-public" ${t.public ? "checked" : ""} ${state?.project?.visibility === "private" ? "disabled" : ""}> Publish traces: anyone can read them</label><p class="meta">For an open-source or showcase project: visitors see what each agent was asked and why it changed what it did, without signing in. Prompts and the models' reasoning become public too, so check the redaction rules first.${state?.project?.visibility === "private" ? " Only a public project can publish its traces." : ""}</p>
       <details class="set-more"${t.redactRules ? " open" : ""}><summary>Redaction rules${t.redactRules ? ` (${t.redactRules})` : ""}</summary><label class="meta" for="trace-redact">Also remove anything matching these regular expressions, one per line${t.redactRules ? ` (${t.redactRules} set)` : ""}:</label>
@@ -3161,6 +3190,7 @@ async function showSettings(tab) {
   if ($("#trace-save")) {
     // The owner's patterns aren't in the public state (one might quote a secret), so they're fetched here.
     traceFetch("/traces/settings").then((t) => { if ($("#trace-redact")) $("#trace-redact").value = (t.redact ?? []).join("\n"); }).catch(() => {});
+    for (const a of document.querySelectorAll("[data-connect-traces]")) a.onclick = (e) => { e.preventDefault(); showSkill(); };
     $("#trace-save").onclick = async () => {
       const redact = $("#trace-redact").value.split("\n").map((x) => x.trim()).filter(Boolean);
       try {
