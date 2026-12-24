@@ -18,6 +18,7 @@ import { MERGERY_SKILL } from "./askskill";
 import { adminReport, pool, type ProjectUsage, type RegistryDump } from "./admin";
 import { READ_ONLY, SAMPLE_PROJECT, handleSample, sampleListing } from "./sample";
 import { VERSION_PREFIX, assetVersion, serveVersioned } from "./assets";
+import { type EffectMessage, type EffectReport, consumeDeadEffects, consumeEffects } from "./effects";
 import { INBOX_REFRESH_MS, inboxView, type InboxDigest } from "./inboxes";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
@@ -128,6 +129,27 @@ async function locate(env: Env, name: string): Promise<{ exists: boolean; jurisd
 async function coordinator(env: Env, name: string) {
   const ns = projectNamespace(env, (await locate(env, name)).jurisdiction);
   return ns.get(ns.idFromName(name));
+}
+
+/** The side-effect queues' names, as wrangler.toml declares them. */
+const EFFECTS_QUEUE = "loom-effects";
+const EFFECTS_DLQ = "loom-effects-dlq";
+
+/** The project's object, straight from the jurisdiction the message carries (no registry lookup). */
+function effectsObject(env: Env, m: EffectMessage) {
+  const ns = projectNamespace(env, m.jurisdiction);
+  return ns.get(ns.idFromName(m.project));
+}
+
+/** Tell the project how one of its side effects went. A 5xx means it didn't hear, so the queue tries again. */
+async function reportEffect(env: Env, m: EffectMessage, r: EffectReport) {
+  const res = await effectsObject(env, m).fetch(`https://do/effects/${m.id}`, { method: "POST", body: JSON.stringify(r) });
+  if (res.status >= 500) throw new Error(`report of ${m.kind} ${m.id} to ${m.project}: ${res.status} ${await res.text()}`);
+}
+
+async function trustEntryOf(env: Env, m: EffectMessage, local: string) {
+  const res = await effectsObject(env, m).fetch(`https://do/effects/trust-entry?local=${encodeURIComponent(local)}`);
+  return res.ok ? await res.json<{ entry: string | null; pending: boolean }>() : { entry: null, pending: true };
 }
 
 /** Hand Artifacts events to the coordinator of the project whose workspace they are about. */
@@ -887,8 +909,10 @@ export default {
     return env.ASSETS.fetch(req);
   },
 
-  /** Artifacts event subscriptions arrive on a Queue (see events.ts). */
+  /** Artifacts event subscriptions arrive on a Queue (see events.ts); side effects on their own (see effects.ts). */
   async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
+    if (batch.queue === EFFECTS_QUEUE) return consumeEffects(env, batch, (m, r) => reportEffect(env, m, r), (m) => ({ trustEntry: (local) => trustEntryOf(env, m, local) }));
+    if (batch.queue === EFFECTS_DLQ) return consumeDeadEffects(batch, (m, r) => reportEffect(env, m, r));
     for (const msg of batch.messages) {
       try {
         await deliverEvent(env, msg.body);

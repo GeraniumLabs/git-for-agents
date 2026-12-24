@@ -45,23 +45,26 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
+import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readModeSetting, type ModeSetting, type ReviewMode } from "./reviewmode";
 import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents, type Landed, type Staged } from "./coordinator/merge";
 import { endFlow, flowAfter, flowChecks, flowFold, flowIds, flowLand, flowsOn, startFlow, watchFlow } from "./coordinator/mergeflow";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
-import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertLeads, assignTeamTask, closeTeam, createTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, canReadTraces, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
 import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, carryApprovals, checkChangeIntent, interdiff, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView } from "./coordinator/events";
-import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
+import { createHook, emailPerson, emailView, hookRows, queueStandin, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { TOOL_HEADER, TOOL_USAGE_TABLE, ToolUsage, codeTool, toolName } from "./toolusage";
 import { OverviewCoalescer } from "./overview";
+import type { EffectBody, EffectReport, TrustJob } from "./effects";
+import { EFFECTS_SCHEMA, effectsStatus, onReport, queued, sendEffect, sweepEffects, trustEntry } from "./coordinator/effects";
 import { ArchiveError, archivedEventFile, archivedEvents, archiveOldEvents } from "./eventarchive";
 import { DigestPusher, digestMayLeave, dropDigest, INBOX_TABLES, inboxOf, inboxView, putDigest, type InboxDigest, type InboxItem } from "./inboxes";
 
@@ -119,7 +122,7 @@ export const AUDIT_TYPES = ["project.created", "project.visibility", "settings.c
 /** Events that count for the audit log only when a person or the deputy did them: approving and answering for people. */
 export const AUDIT_BY_PEOPLE = ["review.submitted", "question.answered", "deliverable.approved", "deliverable.revision_requested"];
 /** Settings whose old and new values go in the audit log; the rest only say they changed (they can hold long text or keys). */
-const AUDIT_VALUES = new Set(["requiredApprovals", "approvalMode", "autoBisect", "resolveThreads", "checks"]);
+const AUDIT_VALUES = new Set(["requiredApprovals", "reviewMode", "approvalMode", "autoBisect", "resolveThreads", "checks"]);
 /** Events a person might care about, shown on the overview instead of the full stream. */
 const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
   "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
@@ -407,6 +410,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ${ORG_TABLES}
       ${PERSONAL_TABLES}
       ${READ_CACHE_TABLE}
+      ${EFFECTS_SCHEMA}
       ${CODEMAP_TABLES}
       ${TOOL_USAGE_TABLE}
       ${INBOX_TABLES}
@@ -801,6 +805,66 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   get requiredApprovals(): number {
     return Number(this.meta("required_approvals") ?? "1");
+  }
+
+  // ── review modes (src/reviewmode.ts): cautious, auto, turbo; a team may set its own ──
+
+  /** The review mode that applies to a change: its team's when the team set one (and it hasn't run out), else the project's. */
+  reviewModeFor(team?: number | null): ModeSetting & { source: "project" | "team"; team: number | null; expired: boolean } {
+    if (team) {
+      const t = effectiveMode(readModeSetting(this.meta(`review_mode:team:${team}`)));
+      if (t.at && !t.expired) return { ...t, source: "team", team };
+    }
+    return { ...effectiveMode(readModeSetting(this.meta("review_mode"))), source: "project", team: null };
+  }
+  /** How many approvals a change with these files needs under its review mode. */
+  requiredFor(files: FileChange[], team?: number | null): number {
+    return approvalsNeeded(this.reviewModeFor(team).mode, this.requiredApprovals, this.skipsReview(files));
+  }
+  /** The review mode as Settings and the change page show it. */
+  reviewModeView(team?: number | null) {
+    const m = this.reviewModeFor(team);
+    return { mode: m.mode, until: m.until, by: m.by, at: m.at || null, source: m.source, team: m.team, note: describeMode(m, m.source) };
+  }
+  /** Set the project's (team null) or a team's review mode. Owners set the project's; a team's lead or a person sets a team's. */
+  async setReviewMode(actor: Agent, input: unknown, team: number | null = null): Promise<ReturnType<ProjectCoordinator["reviewModeView"]>> {
+    const key = team ? `review_mode:team:${team}` : "review_mode";
+    const before = this.reviewModeFor(team);
+    // A team that goes back to "auto" just follows the project again.
+    const clear = team && (input === null || input === "project" || (typeof input === "object" && (input as any)?.mode === "project"));
+    let next: ModeSetting | null = null;
+    if (!clear) {
+      try { next = parseModeSetting(input, actor.id); } catch (e) { throw new HttpError(400, (e as Error).message); }
+    }
+    if (next && !team && next.mode === "auto") this.sql.exec("DELETE FROM meta WHERE key = ?", key);
+    else if (next) this.setMeta(key, JSON.stringify(next));
+    else this.sql.exec("DELETE FROM meta WHERE key = ?", key);
+    const after = this.reviewModeFor(team);
+    if (before.mode !== after.mode || before.until !== after.until || before.source !== after.source) {
+      this.emit("settings.changed", { actor: actor.id, data: { changes: [{ setting: "reviewMode", from: before.mode, to: after.mode, ...(after.until ? { until: after.until } : {}), ...(team ? { team } : {}) }] } });
+    }
+    if (after.until) await this.armAlarm(after.until + 1000);
+    await this.recheckReviews(team);
+    return this.reviewModeView(team);
+  }
+  /** After a mode change: changes waiting in review that now have what they need go to the merge queue. */
+  private async recheckReviews(team: number | null) {
+    const rows = this.sql.exec(`SELECT id FROM changes WHERE status = 'review'${team ? " AND team = ?" : ""}`, ...(team ? [team] : [])).toArray();
+    for (const r of rows) await this.maybeEnqueue(r.id as number);
+  }
+  /** Turbo that ran out falls back on its own; say so once, in the audit log. Returns the next end time to wake for. */
+  sweepReviewModes(): number | null {
+    let next: number | null = null;
+    const now = Date.now();
+    for (const r of this.sql.exec("SELECT key, value FROM meta WHERE key = 'review_mode' OR key LIKE 'review_mode:team:%'").toArray()) {
+      const s = readModeSetting(r.value as string);
+      if (!s || s.mode !== "turbo" || s.until === null) continue;
+      if (s.until > now) { next = Math.min(next ?? Infinity, s.until); continue; }
+      this.sql.exec("DELETE FROM meta WHERE key = ?", r.key);
+      const team = String(r.key).startsWith("review_mode:team:") ? Number(String(r.key).slice("review_mode:team:".length)) : null;
+      this.emit("settings.changed", { actor: null, data: { changes: [{ setting: "reviewMode", from: "turbo", to: team ? "project" : "auto", expired: true, ...(team ? { team } : {}) }] } });
+    }
+    return next;
   }
 
   /** Whether open blocking review threads hold a change out of the merge queue (on unless an owner turns it off). */
@@ -1382,6 +1446,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "admin-usage" && m === "GET" && url.hostname === "do") return json(adminUsage(this));
     // From the Worker's queue handler: a push to one of this project's repos (never routed from outside).
     if (a === "artifacts-event" && m === "POST") return json(await onPush(this, body));
+    // From the Worker's effects queue handler (src/effects.ts): how a side effect went, and a Trust entry a
+    // queued retract waits for. Only the Worker's internal calls (host "do") reach these.
+    if (a === "effects" && url.hostname === "do") {
+      if (b === "trust-entry" && m === "GET") return json(trustEntry(this, url.searchParams.get("local") ?? ""));
+      if (b && /^\d+$/.test(b) && m === "POST") return json(await onReport(this, Number(b), body as EffectReport));
+    }
 
     // A preview is reached by its link alone (it carries a token), so it works in a private project too.
     if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await servePreview(this, Number(b), c ?? "", parts.slice(3).join("/"));
@@ -1415,6 +1485,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "teams" && b && c === "budget") return json(getTeamBudget(this, Number(b)));
       if (a === "teams" && b && c === "handoffs") return json(listTeamHandoffs(this, Number(b)));
       if (a === "teams" && b && c === "staffing") return json(getTeamStaffing(this, Number(b)));
+      if (a === "teams" && b && c === "review-mode") return json(this.reviewModeView(Number(b)));
       if (a === "teams" && b && !c) return json(teamView(this, Number(b)));
       if (a === "teams" && b && c === "bundle" && !d) return json(teamBundle(this, Number(b)));
       if (a === "search") return json(this.search(url.searchParams));
@@ -1634,6 +1705,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (m === "DELETE") return json(this.removeKey(actor, c));
     }
     // Main out to GitHub (or any git host): a mirror after every landing, or a push now.
+    // Side effects on the queue: whether they go through it, what waits and what failed lately.
+    if (a === "settings" && b === "effects" && m === "GET") {
+      if (actor.role !== "human") throw new HttpError(403, "only people can see the side-effect queue");
+      return json(effectsStatus(this, actor));
+    }
     if (a === "settings" && b === "mirror") {
       if (actor.role !== "human") throw new HttpError(403, "only people can see or set where main is mirrored");
       if (m === "GET") return json(this.mirrorStatus);
@@ -1675,8 +1751,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!["weighted", "count"].includes(body.approvalMode)) throw new HttpError(400, "approvalMode is weighted or count");
         this.setMeta("approval_mode", body.approvalMode);
       }
+      if (body.reviewMode !== undefined) await this.setReviewMode(actor, body.reviewMode);
       this.auditSettings(actor, before, this.auditedSettings());
-      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, gitService: gitServiceStatus(this), autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
+      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, reviewMode: this.reviewModeView(), checks: this.checks, gitService: gitServiceStatus(this), autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
     }
     if (a === "import" && b === "issues" && m === "POST") {
       ownerOnly("import issues");
@@ -1776,6 +1853,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (c === "budget") return json(setTeamBudget(this, actor, id, body));
       if (c === "handoffs") return json(addTeamHandoff(this, actor, id, body));
       if (c === "resume") return json(resumeTeam(this, actor, id));
+      if (c === "review-mode") {
+        const team = teamRow(this, id);
+        assertActive(this, team);
+        assertLeads(this, actor, team, "set the team's review mode");
+        const wanted = typeof body.mode === "string" ? body.mode : typeof body.reviewMode === "string" ? body.reviewMode : body.reviewMode ?? body;
+        const mode = typeof wanted === "string" ? wanted : wanted?.mode;
+        // Agents may make their own team stricter, never skip review: Turbo for a team is a person's call.
+        if (String(mode).toLowerCase() === "turbo" && actor.role !== "human" && actor.id !== "admin") throw new HttpError(403, "only a person can put a team in Turbo");
+        return json(await this.setReviewMode(actor, typeof wanted === "string" ? { ...body, mode: wanted } : wanted, id));
+      }
       if (c === "bundle" && d === "approve") return json(await approveTeamBundle(this, actor, id, body));
       if (c === "tasks" && d && parts[4] === "assign") return json(assignTeamTask(this, actor, id, Number(d), body));
     }
@@ -2085,7 +2172,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     assertChangeQuota(this, actor);
 
     const noReview = this.skipsReview(analysis.files);
-    const status = (this.requiredApprovals > 0 && !noReview) || this.guardedFiles(analysis.files).length || this.openContest(body.taskId) || this.meta(`person_approves:t${body.taskId}`) === "1" ? "review" : "queued";
+    const submitTeam = (this.sql.exec("SELECT team FROM tasks WHERE id = ?", body.taskId).toArray()[0]?.team as number | null) ?? null;
+    const status = this.requiredFor(analysis.files, submitTeam) > 0 || this.guardedFiles(analysis.files, submitTeam).length || this.openContest(body.taskId) || this.meta(`person_approves:t${body.taskId}`) === "1" ? "review" : "queued";
     const row = this.sql
       .exec(`INSERT INTO changes (task_id, agent_id, workspace, title, summary, head, base, base_version, status, files, undeclared, symbols, explained, created_at, updated_at, human, base_change_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
@@ -2097,7 +2185,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
     await this.saveContext(id, actor, body, analysis.patch, analysis.head, analysis.snapshot);
     await checkChangeIntent(this, id, analysis.patch);
-    this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}) } });
+    this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}), ...(status === "queued" && this.reviewModeFor(submitTeam).mode === "turbo" ? { turbo: true } : {}) } });
     this.lintNotice(id, body.taskId, actor.id, analysis.skillLint);
     // A reviewer can find the change, approve it and the queue land it while
     // the context is saved; then there's nothing left to ask for or enqueue.
@@ -2138,7 +2226,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const check = this.checkBaseChange(id, baseChangeId);
       if (!check.ok) throw new HttpError(400, check.error);
     }
-    const status = (this.requiredApprovals > 0 && !this.skipsReview(analysis.files)) || this.guardedFiles(analysis.files).length || this.openContest(ch.task_id) || personApproves(this, id) ? "review" : "queued";
+    const status = this.requiredFor(analysis.files, ch.team as number | null) > 0 || this.guardedFiles(analysis.files, ch.team as number | null).length || this.openContest(ch.task_id) || personApproves(this, id) ? "review" : "queued";
     this.adoptIntents(ch.task_id, ch.agent_id, analysis.files);
     const explained = { ...ch.explained, ...explanationsOf(body.explanations) };
     this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, skill_lint = ?, updated_at = ? WHERE id = ?",
@@ -2201,7 +2289,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.emit("contest.ready", { task: contestId, data: { title: task.title, attempts: live.map((e) => ({ change: e.change.id, agent: e.change.agent_id, agentName: this.agentName(e.change.agent_id) })), waitingOn: entries.filter((e) => !e.change && e.task.assignee).map((e) => this.agentName(e.task.assignee as string)), advice: "compare_attempts, then vote for the one that should land" } });
   }
 
-  guardedFiles(files: FileChange[]): string[] {
+  /** The files a person has to approve: protected paths and rule files, or every file when the review mode is Cautious. */
+  guardedFiles(files: FileChange[], team?: number | null): string[] {
+    if (this.reviewModeFor(team).mode === "cautious") return files.map((f) => f.path);
     const prot = this.protectedPaths;
     const rules = this.rulesProtected;
     return files.map((f) => f.path).filter((f) => prot.some((p) => matches(p, f)) || (rules && isRuleFile(f)));
@@ -2273,10 +2363,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (this.reviewAgent.enabled) void this.armAlarm(Date.now() + this.reviewAgent.afterMinutes * 60_000 + 1000);
     this.emit("review.requested", { actor: author, change: id, task: this.change(id).task_id, data: { reviewers: reviewers.map((r) => r.id) } });
     const ch = this.change(id);
-    const guarded = this.guardedFiles(ch.files);
+    const guarded = this.guardedFiles(ch.files, ch.team as number | null);
     const prot = this.protectedPaths;
-    const onlyRules = guarded.length > 0 && guarded.every((p) => isRuleFile(p) && !prot.some((g) => matches(g, p)));
-    if (guarded.length) this.emit("approval.needs_human", { change: id, task: ch.task_id, data: { paths: guarded, reason: onlyRules ? "changes the repo's rules for agents (guides or skills); a person approves those" : "touches protected paths; a human must approve" } });
+    const cautious = this.reviewModeFor(ch.team as number | null).mode === "cautious";
+    const onlyRules = !cautious && guarded.length > 0 && guarded.every((p) => isRuleFile(p) && !prot.some((g) => matches(g, p)));
+    if (guarded.length) this.emit("approval.needs_human", { change: id, task: ch.task_id, data: { paths: guarded, reason: cautious ? "the review mode is Cautious; a person approves every change" : onlyRules ? "changes the repo's rules for agents (guides or skills); a person approves those" : "touches protected paths; a human must approve" } });
   }
 
   /** Head, merge base, changed files and patch of a workspace against main. */
@@ -2482,12 +2573,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const ch = this.change(id);
     const rows = this.sql.exec("SELECT DISTINCT r.reviewer, a.role FROM reviews r LEFT JOIN agents a ON a.id = r.reviewer WHERE r.change_id = ? AND r.verdict = 'approve' AND r.head = ?", id, ch.head).toArray();
     const noReview = this.skipsReview(ch.files);
-    const needed = noReview ? 0 : this.requiredApprovals;
+    const reviewMode = this.reviewModeView(ch.team as number | null);
+    const needed = this.requiredFor(ch.files, ch.team as number | null);
     // A team's change: teammates count for half, and one approval has to come from outside the team.
     const mates = ch.team ? teamMates(this, ch.team as number) : new Set<string>();
     const { approvers, outsideNeeded } = teamApproval(rows.map((r) => ({ agent: r.reviewer as string, name: this.agentName(r.reviewer as string), human: r.role === "human" || r.reviewer === "admin", weight: this.weightOf(r.reviewer as string) })), mates, needed);
     const weight = Math.round(approvers.reduce((sum, a) => sum + a.weight, 0) * 100) / 100;
-    const guarded = this.guardedFiles(ch.files);
+    const guarded = this.guardedFiles(ch.files, ch.team as number | null);
     const humanNeeded = (guarded.length > 0 || personApproves(this, id)) && !approvers.some((a) => a.human);
     const openThreads = this.threadsMustResolve ? openBlockingThreads(this, id) : 0;
     // An agent that said it's reviewing gets to finish (until its deadline):
@@ -2499,7 +2591,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const team = ch.team ? { id: ch.team as number, name: (this.sql.exec("SELECT name FROM teams WHERE id = ?", ch.team).toArray()[0]?.name as string) ?? `#${ch.team}` } : null;
     // Rule files (guides, skills) the change touches: the Rules badge on the change page.
     const rules = (ch.files as FileChange[]).map((f) => f.path).filter(isRuleFile);
-    return { mode: this.approvalMode, needed, noReview, weight, approvers, humanNeeded, guarded, rules, openThreads, reviewing, team, outsideNeeded, ok: weight >= needed && !humanNeeded && !outsideNeeded && !openThreads && !reviewing.length };
+    return { mode: this.approvalMode, reviewMode, needed, noReview, weight, approvers, humanNeeded, guarded, rules, openThreads, reviewing, team, outsideNeeded, ok: weight >= needed && !humanNeeded && !outsideNeeded && !openThreads && !reviewing.length };
   }
 
   /** A person-readable track record and the weight it earns. */
@@ -2708,7 +2800,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   async alarm() {
     const alarmStarted = Date.now();
-    const nextDeadline = Math.min(sweepReviewRequests(this) ?? Infinity, sweepQuestions(this) ?? Infinity, sweepAgentReviews(this) ?? Infinity, sweepAgentEvals(this) ?? Infinity, this.releaseQuietTasks() ?? Infinity);
+    const nextDeadline = Math.min(this.sweepReviewModes() ?? Infinity, sweepReviewRequests(this) ?? Infinity, sweepQuestions(this) ?? Infinity, sweepAgentReviews(this) ?? Infinity, sweepAgentEvals(this) ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
     sweepTeamHealth(this);
     sweepTeamStaffing(this);
@@ -2768,6 +2860,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (this.mergingSince === passStarted) this.mergingSince = null;
     }
     const mirrorAgain = await mirrorCatchUp(this).catch((e) => { console.error("mirror catch-up", e); return null; });
+    // Side effects whose send to the Queue failed go again; finished ones older than a week are pruned.
+    const effectsAgain = await sweepEffects(this).catch((e) => { console.error("effects sweep", e); return Date.now() + 5 * 60_000; });
     // Retries wait a little; make sure someone comes back for them. A change
     // whose task waits on another task isn't due until that one merges, and
     // the merge that unblocks it picks it up in the loop above. Counting it
@@ -2780,7 +2874,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
     const { at, trip } = nextAlarm(this.breaker, {
-      mirror: mirrorAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
+      mirror: mirrorAgain, effects: effectsAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
       agentReview: agentReviewDue(this), agentEval: agentEvalDue(this),
       quietTask: nextRelease(this.holdings(), Date.now()), workspaceSweep: done != null ? done + WORKSPACE_GRACE_MS : null,
     }, alarmStarted);
@@ -2877,12 +2971,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const n = this.sql.exec("SELECT id, by, kind, text, paths FROM notes WHERE id = ?", id).toArray()[0];
         if (!n) continue;
         const note = { id, by: n.by as string, kind: n.kind as string, text: n.text as string, paths: JSON.parse((n.paths as string) || "[]") };
-        this.trust(`earlier note ${id}`, (t) => t.remember(local, note.by, this.trustNote(note)));
+        const memory = this.trustNote(note);
+        this.trust(`earlier note ${id}`, (t) => t.remember(local, note.by, memory), { op: "remember", local, agent: note.by, memory });
       } else {
         const d = this.sql.exec("SELECT question, decision, by, paths FROM decisions WHERE id = ?", id).toArray()[0];
         if (!d) continue;
         const dec = { question: d.question as string | null, decision: d.decision as string, paths: JSON.parse((d.paths as string) || "[]") };
-        this.trust(`earlier decision ${id}`, (t) => t.remember(local, (d.by as string) || "mergery", this.trustDecision(dec)));
+        const memory = this.trustDecision(dec), agent = (d.by as string) || "mergery";
+        this.trust(`earlier decision ${id}`, (t) => t.remember(local, agent, memory), { op: "remember", local, agent, memory });
       }
     }
     return waiting.length;
@@ -2959,8 +3055,20 @@ export class ProjectCoordinator extends DurableObject<Env> {
       },
     });
   }
-  trust(label: string, work: (t: TrustLink) => Promise<unknown>) {
+  /**
+   * Send a write to Trust. With the effects queue and a space already made, it goes on the queue as
+   * `job` (src/effects.ts) and the Worker makes the call; otherwise `work` runs here, in order, as
+   * before (the first write to the server's Trust makes the project's space, so that one stays here).
+   */
+  trust(label: string, work: (t: TrustLink) => Promise<unknown>, job?: TrustJob) {
     if (!this.trustOn) return;
+    const own = this.meta("trust_url"), id = this.meta("trust_space"), admin = JSON.parse(this.meta("trust_admin") ?? "null");
+    if (job && queued(this) && id && admin) {
+      if (job.op === "remember" && this.sql.exec("SELECT 1 FROM trust_links WHERE local = ?", job.local).toArray().length) return;
+      const space = { url: own ?? this.env.TRUST_URL!, own: !!own, id, admin: { ct: admin.ct, iv: admin.iv, sealed_by: admin.sealed_by } };
+      sendEffect(this, { kind: "trust", space, ...job } as EffectBody, job.op === "merged" ? `merged:${job.change}` : `${job.op}:${job.local}`);
+      return;
+    }
     const link = this.trustClient();
     this.trustChain = this.trustChain
       .then(() => work(link))
@@ -4552,7 +4660,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (e.type === "review.submitted" && e.data.verdict !== "approve") return;
     const ch = this.change(changeId);
     if (ch.status !== "review") return;
-    const guarded = this.guardedFiles(ch.files);
+    const guarded = this.guardedFiles(ch.files, ch.team as number | null);
     const reviews = this.sql.exec("SELECT r.reviewer, r.verdict, a.role FROM reviews r LEFT JOIN agents a ON a.id = r.reviewer WHERE r.change_id = ? AND r.head = ?", changeId, ch.head).toArray();
     if (reviews.some((r) => r.reviewer === DELEGATE_ID)) return;
     if (reviews.some((r) => r.verdict === "request_changes")) return;
@@ -5021,7 +5129,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const seen = new Set(JSON.parse((h.seen as string) ?? "[]"));
       const fresh = items.filter((i) => !seen.has(i.id));
       this.sql.exec("UPDATE standins SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
-      if (fresh.length) await this.deliver(h, fresh.map((i) => ({ ...i, new: true })), origin);
+      if (fresh.length) queueStandin(this, h, fresh.map((i) => ({ ...i, new: true })), origin);
     }
     for (const p of emails) await emailPerson(this, p, all, origin);
     // Stuck work needs no event to need a person, so look again in a while.
@@ -5173,7 +5281,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const waitedFor = (id: number) => (this.sql.exec("SELECT MAX(ts) AS t FROM events WHERE change_id = ? AND type = 'change.queued'", id).one().t as number) ?? now;
 
     return {
-      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: lastBisect(this), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: reviewAgentSource(this) }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, reviewMode: this.reviewModeView(), resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: lastBisect(this), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: reviewAgentSource(this) }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       health: {
         agents: { total: named.filter((a) => a.state !== "gone").length, records: agents.filter((a) => a.state !== "human" && a.state !== "gone").length, byState, releaseAfterMs: RELEASE_MS, goneAfterMs: GONE_MS },
@@ -5250,10 +5358,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       items.push({ kind: "dispute", thread: t.id, question: terms.question, parties: terms.parties, positions: terms.positions, change: terms.changeId, escalated: t.escalated, since: t.created_at });
     }
     const asked = new Set(this.sql.exec("SELECT DISTINCT change_id FROM events WHERE type = 'approval.needs_human'").toArray().map((r) => r.change_id));
-    for (const c of this.sql.exec("SELECT id, title, agent_id, files, updated_at FROM changes WHERE status = 'review'").toArray()) {
+    for (const c of this.sql.exec("SELECT id, title, agent_id, files, team, updated_at FROM changes WHERE status = 'review'").toArray()) {
       if (!asked.has(c.id)) continue;
       const files = (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path);
-      if (!this.guardedFiles(files.map((path) => ({ path } as FileChange))).length && !personApproves(this, c.id as number)) continue;
+      if (!this.guardedFiles(files.map((path) => ({ path } as FileChange)), c.team as number | null).length && !personApproves(this, c.id as number)) continue;
       const why = this.sql.exec("SELECT data FROM events WHERE type = 'delegate.escalated' AND change_id = ? ORDER BY seq DESC LIMIT 1", c.id).toArray()[0];
       items.push({ kind: "approval", change: c.id, title: c.title, agent: c.agent_id, files, escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at });
     }
@@ -5628,14 +5736,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = row.id as number;
     this.emit("decision.recorded", { actor: actor.id, task: d.task ?? null, change: d.change ?? null, data: { decision: id, kind, question: d.question, text: d.decision, paths } });
     const sent = this.trustDecision({ question: d.question, decision: d.decision, paths });
-    this.trust(`decision ${id}`, (t) => t.remember(`decision:${id}`, actor.id, sent));
+    this.trust(`decision ${id}`, (t) => t.remember(`decision:${id}`, actor.id, sent), { op: "remember", local: `decision:${id}`, agent: actor.id, memory: sent });
     return this.decisionRows("id = ?", id)[0];
   }
 
   private retireDecision(actor: Agent, id: number) {
     this.sql.exec("UPDATE decisions SET retired_at = ? WHERE id = ?", Date.now(), id);
     this.emit("decision.retired", { actor: actor.id, data: { decision: id } });
-    this.trust(`retire decision ${id}`, (t) => t.retract(`decision:${id}`, actor.id, `retired in Mergery by ${actor.name ?? actor.id}`));
+    const reason = `retired in Mergery by ${actor.name ?? actor.id}`, entry = trustEntry(this, `decision:${id}`).entry;
+    this.trust(`retire decision ${id}`, (t) => t.retract(`decision:${id}`, actor.id, reason), { op: "retract", local: `decision:${id}`, agent: actor.id, reason, entry });
     return { ok: true };
   }
 
@@ -5776,7 +5885,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = row.id as number;
     if (!quiet) this.emit("note.added", { actor: actor.id, task: body.taskId ?? null, change: body.changeId ?? null, data: { note: id, kind, text, paths } });
     const sent = this.trustNote({ id, by: actor.id, kind, text, paths }, actor.role);
-    this.trust(`note ${id}`, (t) => t.remember(`note:${id}`, actor.id, sent));
+    this.trust(`note ${id}`, (t) => t.remember(`note:${id}`, actor.id, sent), { op: "remember", local: `note:${id}`, agent: actor.id, memory: sent });
     return this.noteRows("id = ?", id)[0];
   }
 
@@ -5795,7 +5904,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (n.by !== actor.id && actor.role !== "human") throw new HttpError(403, "only its author or a person can retire a note; rate_note to dispute it");
     this.sql.exec("UPDATE notes SET retired_at = ?, retired_by = ? WHERE id = ?", Date.now(), actor.id, id);
     this.emit("note.retired", { actor: actor.id, data: { note: id } });
-    this.trust(`retire note ${id}`, (t) => t.retract(`note:${id}`, actor.id, `retired in Mergery by ${actor.name ?? actor.id}`));
+    const reason = `retired in Mergery by ${actor.name ?? actor.id}`, entry = trustEntry(this, `note:${id}`).entry;
+    this.trust(`retire note ${id}`, (t) => t.retract(`note:${id}`, actor.id, reason), { op: "retract", local: `note:${id}`, agent: actor.id, reason, entry });
     return { ok: true };
   }
 

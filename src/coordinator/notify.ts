@@ -16,6 +16,7 @@ import { DIGEST_GAP, EMAIL_KINDS, needsPerson, parseEmailKinds, wantsEmail } fro
 import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "../runners";
 import { seal, unseal } from "../secrets";
 import { itemKey, shortKey, signBody } from "../standin";
+import { sendEffect } from "./effects";
 import { reserveMinutesLeft, reservedFor } from "../teams";
 
 /** At most one "needs you" email per person this often. */
@@ -195,7 +196,7 @@ export async function notifyHooks(co: Coord) {
       const seen = new Set(JSON.parse((h.attention_seen as string) ?? "[]"));
       const newer = attention.filter((i) => !seen.has(i.id));
       co.sql.exec("UPDATE runner_hooks SET attention_seen = ? WHERE id = ?", JSON.stringify(attention.map((i) => i.id)), h.id);
-      if (newer.length) await deliverHook(co, h, "attention", { attention: newer }, origin);
+      if (newer.length) queueHook(co, h, "attention", { attention: newer }, origin);
     }
     if (events.includes("work")) {
       workNow ??= work(co, origin);
@@ -204,7 +205,7 @@ export async function notifyHooks(co: Coord) {
       const newer = items.filter((i) => !seen.has(i.id));
       // Closed items drop out of seen, so they'd go again if they come back.
       co.sql.exec("UPDATE runner_hooks SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
-      if (newer.length) { fresh = true; await deliverHook(co, h, "work", { work: newer }, origin); }
+      if (newer.length) { fresh = true; queueHook(co, h, "work", { work: newer }, origin); }
     }
     const types = events.filter((e) => e !== "work" && e !== "attention");
     if (types.length) {
@@ -213,7 +214,7 @@ export async function notifyHooks(co: Coord) {
       if (!rows.length) continue;
       co.sql.exec("UPDATE runner_hooks SET last_seq = ? WHERE id = ?", rows[rows.length - 1].seq, h.id);
       const wanted = rows.filter((e) => all || types.includes(e.type));
-      if (wanted.length) await deliverHook(co, h, "events", { events: wanted }, origin);
+      if (wanted.length) queueHook(co, h, "events", { events: wanted }, origin);
     }
   }
   // A change sent back becomes work once its author has been away a while, with no event to say so.
@@ -226,6 +227,30 @@ export function hookAttention(co: Coord, origin: string) {
   return co.attention(co.agentStates()).filter((i) => needsPerson(i)).map((i) => co.feedItem(i, viewer, origin)).map(({ id, kind, text, url, since }) => ({ id, kind, text, url, since }));
 }
 
+/** The webhook's request as deliverHook makes it, with its secret and authorization still sealed. */
+export function hookRequest(co: Coord, h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
+  const body = JSON.stringify(hookBody(h.url as string, kind, { project: co.project, dashboard: `${origin}/?project=${co.project}`, mcp: `${origin}/mcp/${co.project}`, ...what }));
+  const headers: Record<string, string> = { "content-type": "application/json", "user-agent": "loom", "x-loom-event": kind, ...(isGitHubDispatch(h.url as string) ? { accept: "application/vnd.github+json" } : {}) };
+  return { body, headers, secret: h.secret ? JSON.parse(h.secret as string) : null, auth: h.auth ? JSON.parse(h.auth as string) : null };
+}
+
+/** Send new work or events to a runner's webhook through the effects queue; its last delivery is recorded when it reports. */
+export function queueHook(co: Coord, h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
+  const req = hookRequest(co, h, kind, what, origin);
+  sendEffect(co, { kind: "webhook", target: "runner", ref: h.id as string, url: h.url as string, ...req, items: (what.work ?? what.events ?? what.attention ?? []).length, event: kind }, `hook:${h.id}`);
+}
+
+/** POST what newly needs a person to a stand-in's webhook through the effects queue, as deliver() would. */
+export function queueStandin(co: Coord, h: Record<string, SqlStorageValue>, items: any[], origin: string) {
+  const body = JSON.stringify({ project: co.project, standin: { id: h.id, name: h.name }, actsFor: co.agentName(h.person as string), dashboard: `${origin}/?project=${co.project}`, items });
+  sendEffect(co, {
+    kind: "webhook", target: "standin", ref: h.id as string, url: h.webhook as string, body,
+    headers: { "content-type": "application/json", "user-agent": "loom", "x-loom-event": "needs-person" },
+    secret: h.webhook_secret ? JSON.parse(h.webhook_secret as string) : null, auth: null, items: items.length, event: "needs-person",
+  }, `standin:${h.id}`);
+}
+
+/** Deliver now and wait for the answer: the Test button. Everything else goes through queueHook. */
 export async function deliverHook(co: Coord, h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
   const secret = h.secret ? await unseal(co.env, co.project, JSON.parse(h.secret as string)) : null;
   const auth = h.auth ? await unseal(co.env, co.project, JSON.parse(h.auth as string)) : null;
@@ -316,9 +341,11 @@ export async function emailPerson(co: Coord, p: Record<string, SqlStorageValue>,
   const digest = !!p.email_digest;
   if (p.emailed_at && Date.now() - (p.emailed_at as number) < (digest ? DIGEST_GAP : EMAIL_GAP)) return; // the next sweep sends them
   const mail = needsYouEmail(co.project, actor.name, fresh, items.length, origin, digest);
+  // The send goes through the effects queue, which tries again if it fails; counted as sent now, so the next sweep doesn't send it twice.
+  // One person's failure never stops the sweep for the rest: it's logged, and the next sweep tries again.
   try {
     const to = await addressOf(co, (p.identity as string) ?? null, p.email as string);
-    await co.mailer!.send({ from: { email: co.env.LOOM_EMAIL_FROM!, name: "Mergery" }, to, ...mail });
+    sendEffect(co, { kind: "email", to, from: co.env.LOOM_EMAIL_FROM!, mail }, `email:${actor.id}`);
     co.sql.exec("UPDATE agents SET email_seen = ?, emailed_at = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), Date.now(), actor.id);
   } catch (e: any) {
     console.error("email", String(e?.message ?? e));

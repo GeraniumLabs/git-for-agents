@@ -7,8 +7,10 @@
 
 import type { Agent } from "../coordinator";
 import type { Coord } from "./context";
-import { mainRemote, openMain, openRepo, token } from "./git";
+import { mainRemote, openMain, openRepo, remote, token } from "./git";
 import { HttpError } from "./shared";
+import { MIRROR_OUTSTANDING_MS, pending, queued, sendEffect } from "./effects";
+import type { EffectReport, MirrorPushRun } from "../effects";
 import { DivergedError, type TagObject, type TagUpdate, Workspace, pushTags, remoteTags, tagOid } from "../gitops";
 import { type MirrorConfig, type MirrorRun, mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError } from "../mirror";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "../releases";
@@ -98,7 +100,9 @@ export async function exportMain(co: Coord, actor: Agent, body: { url?: string; 
 /** The mirror keeping up: after a landing, push main if the mirror is on. Landings close together share one push. */
 export function mirrorSoon(co: Coord) {
   const c = co.mirrorConfig;
-  if (!c?.auto || co.mirrorQueued) return;
+  if (!c?.auto) return;
+  if (queued(co)) return void queueMirror(co).catch((e) => console.error("mirror", e));
+  if (co.mirrorQueued) return;
   co.mirrorQueued = true;
   const run = serialMirror(co, async () => {
     co.mirrorQueued = false;
@@ -123,6 +127,13 @@ export async function mirrorCatchUp(co: Coord): Promise<number | null> {
   const last = co.mirrorLast;
   if (!c?.auto || !head || last?.diverged || (last?.ok && last.commit === head)) { co.setMeta("mirror_catchup_tries", null); return null; }
   const tries = Number(co.meta("mirror_catchup_tries") ?? 0);
+  const later = Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(tries, 5));
+  if (queued(co)) {
+    // On the queue: one push on its way is enough; otherwise send one. The alarm looks again later either way.
+    if (!pending(co, "mirror", "mirror", Date.now() - MIRROR_OUTSTANDING_MS)) await queueMirror(co);
+    co.setMeta("mirror_catchup_tries", String(tries + 1));
+    return later;
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), MIRROR_PUSH_MS); });
   const push = serialMirror(co, async () => {
@@ -140,7 +151,41 @@ export async function mirrorCatchUp(co: Coord): Promise<number | null> {
   const now = co.mirrorLast;
   if (now?.ok && now.commit === head) { co.setMeta("mirror_catchup_tries", null); return null; }
   co.setMeta("mirror_catchup_tries", String(tries + 1));
-  return Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(tries, 5));
+  return later;
+}
+
+/**
+ * Push main out through the effects queue: the checkout and the push run in
+ * the Worker, not here. One push at a time: while one is on its way, a newer
+ * landing only marks that another is wanted, and onMirrorRun sends it. The
+ * consumer pushes main's head as it is when it runs.
+ */
+export async function queueMirror(co: Coord) {
+  const c = co.mirrorConfig;
+  if (!c?.auto) return;
+  if (pending(co, "mirror", "mirror", Date.now() - MIRROR_OUTSTANDING_MS)) { co.setMeta("mirror_again", "1"); return; }
+  co.setMeta("mirror_again", null);
+  const sealed = JSON.parse(co.meta("mirror_token") ?? "null");
+  if (!sealed) return recordMirror(co, { url: c.url, branch: c.branch, commit: co.meta("main_head"), before: null, ok: false, error: "no token is saved for the mirror; save one under Settings", by: null, at: Date.now() });
+  // A token of its own, good for the hour the queue may spend trying (the cached one may have minutes left).
+  sendEffect(co, { kind: "mirror", url: c.url, branch: c.branch, token: { ct: sealed.ct, iv: sealed.iv, sealed_by: sealed.sealed_by }, main: remote(co, co.mainRepo, await co.store.token(co.mainRepo, "read", 3600)), by: null }, "mirror");
+}
+
+/** What a queued push did: recorded as pushMain would, then the tags, then the push a later landing asked for. */
+export async function onMirrorRun(co: Coord, b: { url: string; branch: string; by: string | null }, r: EffectReport, finished: boolean) {
+  const run = (r.result ?? null) as MirrorPushRun | null;
+  const base = { url: b.url, branch: b.branch, by: b.by, at: Date.now() };
+  if (run?.ok) recordMirror(co, { ...base, commit: run.commit, before: run.before, ok: true, upToDate: run.upToDate, forced: run.forced });
+  else if (run?.diverged) recordMirror(co, { ...base, commit: run.commit, before: run.before, ok: false, diverged: true, error: divergedError(b.url, b.branch) });
+  else recordMirror(co, { ...base, commit: run?.commit ?? co.meta("main_head"), before: null, ok: false, error: run?.error ?? (r.ok ? "the push said nothing" : r.error) });
+  if (!finished) return;
+  if (run?.ok && b.url === co.mirrorConfig?.url && tagsPending(co, "mirror")) co.waitUntil(serialTags(co, () => syncTags(co, "mirror")).catch((e) => console.error("tags", e)));
+  // Landed while this one was on its way: push again, for the newer head.
+  if (co.meta("mirror_again") && !run?.diverged) await queueMirror(co);
+}
+
+function divergedError(url: string, branch: string) {
+  return `${mirrorName(url)} has commits on ${branch} that aren't on Mergery's main, so nothing was pushed. Someone pushed to the copy directly. An owner can overwrite it with Push now › Overwrite, or point the mirror at another branch`;
 }
 
 /** One push at a time, in order, so two never race to move the copy. */
@@ -164,8 +209,7 @@ export async function pushMain(co: Coord, url: string, branch: string, token: st
     return run;
   } catch (e: any) {
     if (e instanceof DivergedError) {
-      return recordMirror(co, { ...base, before: e.theirs, ok: false, diverged: true, at: Date.now(),
-        error: `${mirrorName(url)} has commits on ${branch} that aren't on Mergery's main, so nothing was pushed. Someone pushed to the copy directly. An owner can overwrite it with Push now › Overwrite, or point the mirror at another branch` });
+      return recordMirror(co, { ...base, before: e.theirs, ok: false, diverged: true, at: Date.now(), error: divergedError(url, branch) });
     }
     return recordMirror(co, { ...base, before: null, ok: false, error: pushError(url, e), at: Date.now() });
   }

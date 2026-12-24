@@ -131,6 +131,28 @@ queue = "loom-artifacts-events"
 max_batch_size = 20
 max_batch_timeout = 1
 
+# Side effects (email, webhooks, Trust writes, mirror pushes, AI reviews) leave the project's
+# object through this queue (src/effects.ts, src/coordinator/effects.ts): the Worker makes the
+# slow outside call and reports back. max_retries matches MAX_RETRIES in src/effects.ts; what
+# still fails goes to the dead-letter queue, whose handler marks the job dead. The deploy
+# workflow creates both queues when they're missing.
+[[queues.producers]]
+binding = "EFFECTS"
+queue = "loom-effects"
+
+[[queues.consumers]]
+queue = "loom-effects"
+max_batch_size = 10
+max_batch_timeout = 1
+max_retries = 5
+retry_delay = 30
+dead_letter_queue = "loom-effects-dlq"
+
+[[queues.consumers]]
+queue = "loom-effects-dlq"
+max_batch_size = 10
+max_batch_timeout = 5
+
 # Projects a first-time visitor sees after the sample project (ratekeeper,
 # src/sample.ts), which always comes first and opens by default.
 # Workers AI: Clef judges for the deputy when a project brings no key of its own.

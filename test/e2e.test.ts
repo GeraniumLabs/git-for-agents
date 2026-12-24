@@ -3726,3 +3726,64 @@ test("old events go to R2: an owner can run a pass, and the project's people lis
   await assert.rejects(admin.req("GET", "/events/archive/1-2"), /no archived events/);
   assert.ok((await admin.req("GET", "/events?after=0")).events.length > 0, "the event feed still answers");
 });
+
+test("review modes: Cautious needs a person on every change, Turbo lands on green checks but not protected paths, and teams set their own", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-modes");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "modes", requiredApprovals: 1, files: { "src/a.js": "a\n", "secret/k.md": "k\n" } });
+  await admin.req("POST", "/settings", { checks: { command: "true" } });
+  await admin.req("POST", "/protect", { paths: ["secret/"] });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const until = async (id: number, ok: (c: any) => boolean) => {
+    for (let i = 0; i < 60; i++) { const c = await admin.change(id); if (ok(c)) return c; await new Promise((r) => setTimeout(r, 500)); }
+    return admin.change(id);
+  };
+  let n = 0;
+  const work = async (title: string, files: Record<string, string>) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, Object.keys(files), title);
+    await ada.write(ws, files, title);
+    return ada.submit(t.id, title, "", { plan: [title] });
+  };
+  await assert.rejects(admin.req("POST", "/settings", { reviewMode: "yolo" }), /400/);
+  await assert.rejects(admin.req("POST", "/settings", { reviewMode: { mode: "turbo", minutes: 2000 } }), /400/);
+  await assert.rejects(ada.req("POST", "/settings", { reviewMode: "turbo" }), /403/);
+
+  const c = await admin.req("POST", "/settings", { reviewMode: "cautious" });
+  assert.equal(c.reviewMode.mode, "cautious");
+  const careful = await work("Careful", { "src/a.js": `a${++n}\n` });
+  const cd = await admin.change(careful.id);
+  assert.equal(cd.status, "review");
+  assert.equal(cd.approval.needed, 2);
+  assert.equal(cd.approval.humanNeeded, true);
+  assert.equal(cd.approval.reviewMode.mode, "cautious");
+
+  const t = await admin.req("POST", "/settings", { reviewMode: { mode: "turbo", minutes: 60 } });
+  assert.equal(t.reviewMode.mode, "turbo");
+  assert.ok(t.reviewMode.until > Date.now());
+  // Switching to Turbo lets what was waiting go: Careful touched no protected path.
+  assert.equal((await until(careful.id, (x) => x.status === "merged")).status, "merged");
+  const fast = await work("Fast", { "src/a.js": `a${++n}\n` });
+  assert.equal((await until(fast.id, (x) => x.status === "merged")).status, "merged", "turbo lands on green checks");
+  const submitted = (await admin.events(0, 0)).events.find((e: any) => e.type === "change.submitted" && e.change_id === fast.id);
+  assert.equal(submitted.data.turbo, true);
+  const guarded = await work("Secret", { "secret/k.md": "k2\n" });
+  assert.equal((await admin.change(guarded.id)).status, "review", "protected paths need a person in every mode");
+
+  // Teams: an agent lead may not put its team in Turbo, a person may; back to auto follows the project.
+  await admin.req("POST", "/settings", { reviewMode: "auto" });
+  const team = await ada.req("POST", "/teams", { name: "speed", goalTitle: "go fast" });
+  await assert.rejects(ada.req("POST", `/teams/${team.id}/review-mode`, { mode: "turbo" }), /403/);
+  const tc = await ada.req("POST", `/teams/${team.id}/review-mode`, { mode: "cautious" });
+  assert.equal(tc.source, "team");
+  assert.equal(tc.mode, "cautious");
+  const tt = await admin.req("POST", `/teams/${team.id}/review-mode`, { mode: "turbo", minutes: 30 });
+  assert.equal(tt.mode, "turbo");
+  const back = await admin.req("POST", `/teams/${team.id}/review-mode`, { mode: "project" });
+  assert.equal(back.source, "project");
+  assert.equal(back.mode, "auto");
+  const audit = (await admin.events(0, 0)).events.filter((e: any) => e.type === "settings.changed" && e.data.changes?.some((x: any) => x.setting === "reviewMode"));
+  assert.ok(audit.length >= 4);
+});
