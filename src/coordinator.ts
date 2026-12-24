@@ -8,9 +8,7 @@ import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, p
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern } from "./paths";
 import { MERGE_ATTEMPTS, MERGE_LOCK_MS, MERGE_PASS_MS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "./mergelock";
-import { makeStore, tokenSecret, type RepoStore } from "./store";
-import { loginCommands } from "./gitlogin";
-import { aliasUrl } from "./gitalias";
+import { makeStore, type RepoStore } from "./store";
 import { contextBucket, artifactsNamespace, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
 import { subscribePushes, unsubscribe, type Push } from "./events";
 import type { Env } from "./env";
@@ -18,8 +16,6 @@ import { rankReviewers, checkIntent, DEFAULT_DELEGATE, decideApproval, decideDis
 import { PRESENT_MS, sameQuestion, similarity, type Decision } from "./memory";
 import { GONE_MS, RELEASE_MS, byName, canTakeOver, nextRelease, releaseNow, type Holding } from "./presence";
 import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
-import { zip } from "./zip";
-import { FilesShapeError, normalizeFiles } from "./files";
 import { isOomKill, runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
@@ -49,6 +45,7 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
+import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, mainRemote, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
 import { aliveAt, DELEGATE_ID, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
@@ -168,8 +165,6 @@ const MERGE_BATCH = 4;
 const MIRROR_PUSH_MS = 120_000;
 /** How long a passing check run stands for the same files: long enough for retries and queue order, short enough that a dependency that moved underneath gets tested again. */
 const CHECK_PASS_TTL_MS = 24 * 3_600_000;
-/** Past this many bytes of objects, the next main checkout starts fresh instead of from the last one. */
-const SEED_BYTES = 64 * 1024 * 1024;
 /** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
 const RECONCILE_HISTORY = 50;
 /** A merge still "merging" this long after it started was cut off (the object restarted mid-merge): check main and finish it. */
@@ -201,27 +196,6 @@ export interface Agent {
   human?: { id: string; login: string } | null;
   /** Set when the request came with a trace key: it can only upload session traces. */
   traceKey?: string;
-}
-
-/**
- * The `Mergery-Submit:` trailer of a commit message (or the older
- * `Loom-Submit:`), if it has one: the title (the trailer's value, or the
- * subject), the summary (the body without trailers) and an optional
- * `Mergery-Approach:` (or `Loom-Approach:`).
- */
-export function submitTrailers(message: string): { title: string; summary: string; approach?: string } | null {
-  const lines = message.replace(/\r/g, "").trimEnd().split("\n");
-  let end = lines.length;
-  while (end > 1 && /^[A-Za-z][\w-]*:\s?.*$/.test(lines[end - 1])) end--;
-  const trailers = lines.slice(end);
-  const get = (name: string) => trailers.find((l) => l.toLowerCase().startsWith(`${name.toLowerCase()}:`))?.slice(name.length + 1).trim();
-  const submit = get("Mergery-Submit") ?? get("Loom-Submit");
-  if (submit === undefined) return null;
-  const subject = lines[0]?.trim() ?? "";
-  const title = (submit && !/^(yes|true|1)$/i.test(submit) ? submit : subject).slice(0, 200);
-  const summary = lines.slice(1, end).join("\n").trim() || subject;
-  const approach = get("Mergery-Approach") ?? get("Loom-Approach");
-  return { title: title || "Change", summary, ...(approach ? { approach } : {}) };
 }
 
 /**
@@ -624,7 +598,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return p;
   }
   /** Where the project keeps its data: "eu", "fedramp", or null for anywhere. Set once, at init. */
-  private get jurisdiction(): Jurisdiction | null {
+  get jurisdiction(): Jurisdiction | null {
     const j = this.meta("jurisdiction");
     return isJurisdiction(j) ? j : null;
   }
@@ -633,17 +607,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const p = this.meta("placement");
     return p && p in PLACEMENTS ? (p as Placement) : null;
   }
-  private get store(): RepoStore {
+  get store(): RepoStore {
     return (this.repos ??= makeStore(this.env, this.jurisdiction));
   }
-  private get readCache(): ReadCache {
+  get readCache(): ReadCache {
     return (this.reads ??= new ReadCache(this.sql));
   }
   /**
    * A repo's head commit without git in this object: one Artifacts call. The key for cached reads.
    * Null when it can't be read, and then the read just isn't cached.
    */
-  private async headOf(repo: string): Promise<string | null> {
+  async headOf(repo: string): Promise<string | null> {
     try {
       return (await this.store.log(repo, "main", 1))[0]?.hash ?? null;
     } catch (e) {
@@ -655,7 +629,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   get context(): R2Bucket {
     return contextBucket(this.env, this.jurisdiction);
   }
-  private get mainRepo(): string {
+  get mainRepo(): string {
     return this.meta("main_repo")!;
   }
   get mainVersion(): number {
@@ -1061,26 +1035,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { id: row.id as string, name: row.name as string, role: row.role as Role, paused: (row.paused ?? key.paused ?? null) as string | null, identity: null, owner: false, under: { id: key.id as string, name: key.name as string }, human: this.humanRef(this.humanOf(key.id as string)) };
   }
 
-  private remote(repo: string, token: string): Remote {
-    return { url: this.remoteUrl(repo), token };
-  }
-  private remoteUrl(repo: string): string {
-    return this.meta(`remote:${repo}`) ?? "";
-  }
   /** Short-lived tokens for Mergery's own git operations, reused while fresh. */
-  private tokens = new Map<string, { token: string; until: number }>();
-  private async token(repo: string, scope: "read" | "write"): Promise<string> {
-    const key = `${repo}:${scope}`;
-    const hit = this.tokens.get(key);
-    if (hit && hit.until > Date.now()) return hit.token;
-    const token = await this.store.token(repo, scope, 3600);
-    this.tokens.set(key, { token, until: Date.now() + 50 * 60_000 });
-    return token;
-  }
-
-  private async mainRemote(scope: "read" | "write"): Promise<Remote> {
-    return this.remote(this.mainRepo, await this.token(this.mainRepo, scope));
-  }
+  tokens = new Map<string, { token: string; until: number }>();
 
   task(id: number) {
     const t = this.sql.exec("SELECT * FROM tasks WHERE id = ?", id).toArray()[0];
@@ -1394,12 +1350,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // From the Worker for the site's admin page; never routed from outside.
     if (a === "admin-usage" && m === "GET" && url.hostname === "do") return json(adminUsage(this));
     // From the Worker's queue handler: a push to one of this project's repos (never routed from outside).
-    if (a === "artifacts-event" && m === "POST") return json(await this.onPush(body));
+    if (a === "artifacts-event" && m === "POST") return json(await onPush(this, body));
 
     // A preview is reached by its link alone (it carries a token), so it works in a private project too.
     if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await this.servePreview(Number(b), c ?? "", parts.slice(3).join("/"));
     // From the Worker's /git/<repo>.git alias: where the repository really is (never routed from outside).
-    if (a === "git-remote" && m === "GET" && url.hostname === "do") return json({ remote: this.remoteUrl(url.searchParams.get("repo") ?? "") || null });
+    if (a === "git-remote" && m === "GET" && url.hostname === "do") return json({ remote: remoteUrl(this, url.searchParams.get("repo") ?? "") || null });
     // A private project shows nothing, not even that it exists, to anyone
     // who isn't a member, an owner or one of its agents.
     if (a === "visible") return json({ visible: await this.canRead(req) });
@@ -1446,7 +1402,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "review-tasks") return json(this.reviewTasks(url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
       if (a === "reviews") return json(await this.reviewQueue(url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
       if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
-      if (a === "files") return json(await this.readFiles(url.searchParams));
+      if (a === "files") return json(await readFiles(this, url.searchParams));
       if (a === "codemap") {
         const map = await this.codeMap();
         if (b === "search") return json({ head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
@@ -1461,9 +1417,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         return json({ head: index.head, builtAt: index.builtAt, projectSkill: index.projectSkill, projectSkillPath: projectSkillPath(this.project), entries: ordered.map(skillSummary) });
       }
       if (a === "skills" && b === "usage") return json(await this.skillsUsage());
-      if (a === "archive") return await this.archive(url.searchParams);
+      if (a === "archive") return await archive(this, url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
-      if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
+      if (a === "blame") return json(await blame(this, url.searchParams.get("path") ?? ""));
       if (a === "skill") return new Response(skill(origin, this.project, this.meta("description") ?? "", await liveJoinCode(this, url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
@@ -1688,8 +1644,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("import issues");
       return json(await this.importIssues(actor, body));
     }
-    if (a === "checkout" && m === "POST") return json(await this.checkout(actor, body, origin));
-    if (a === "git-credential" && m === "POST") return json(await this.gitCredential(actor, String(body.repo ?? "")));
+    if (a === "checkout" && m === "POST") return json(await checkout(this, actor, body, origin));
+    if (a === "git-credential" && m === "POST") return json(await gitCredential(this, actor, String(body.repo ?? "")));
     if (a === "audit" && !b && m === "GET") {
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read its audit log");
       return json(this.auditLog(Number(url.searchParams.get("before") ?? 0), Number(url.searchParams.get("limit") ?? 50)));
@@ -1785,7 +1741,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "tasks" && b && c === "dependencies" && m === "POST") return json(this.setDependencies(actor, Number(b), body.dependsOn));
     if (a === "intents" && !b && m === "POST") return json(await this.declareIntent(actor, body));
     if (a === "intents" && b && m === "DELETE") return json(this.releaseIntent(actor, Number(b)));
-    if (a === "workspaces" && b && c === "commit") return json(await this.commitToWorkspace(actor, b, body));
+    if (a === "workspaces" && b && c === "commit") return json(await commitToWorkspace(this, actor, b, body));
     if (a === "changes" && !b && m === "POST") return json(await this.submitChange(actor, body));
     if (a === "changes" && b && c === "reviewers" && d === "respond" && m === "POST") return json(this.respondToReview(actor, Number(b), body));
     if (a === "changes" && b && c === "reviewers" && d === "take" && m === "POST") return json(await this.withReviewSkills(actor, Number(b), this.takeReview(actor, Number(b))));
@@ -1876,7 +1832,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         commit = src.head;
         imported = { url: from, branch: src.branch };
       } else {
-        const files = body.files != null ? this.fileWrites(body.files) : { "README.md": `# ${name}\n\n${body.description ?? ""}\n` };
+        const files = body.files != null ? fileWrites(this, body.files) : { "README.md": `# ${name}\n\n${body.description ?? ""}\n` };
         commit = await w.commitFiles(null, files, "Initial commit", MERGE_IDENTITY);
       }
       await w.push({ url: created.remote, token: created.token }, commit);
@@ -2169,7 +2125,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       return {
         task: this.task(taskId),
         workspace: null,
-        main: { name: this.mainRepo, remote: this.remoteUrl(this.mainRepo), token: null, note: "read-only: only the merge queue writes main" },
+        main: { name: this.mainRepo, remote: remoteUrl(this, this.mainRepo), token: null, note: "read-only: only the merge queue writes main" },
         git: null,
         context: null,
         memory: await this.taskMemory(taskId, actor.id),
@@ -2210,11 +2166,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     void this.armAlarm(Date.now() + RELEASE_MS + 1000);
     return {
       task: this.task(taskId),
-      workspace: { name: ws, remote: this.remoteUrl(ws), token: wsToken },
-      main: { name: this.mainRepo, remote: this.remoteUrl(this.mainRepo), token: mainToken, note: "read-only: only the merge queue writes main" },
+      workspace: { name: ws, remote: remoteUrl(this, ws), token: wsToken },
+      main: { name: this.mainRepo, remote: remoteUrl(this, this.mainRepo), token: mainToken, note: "read-only: only the merge queue writes main" },
       git: {
-        clone: `git -c http.extraHeader="Authorization: Bearer ${wsToken}" clone ${this.remoteUrl(ws)} work`,
-        pullMain: `git -c http.extraHeader="Authorization: Bearer ${mainToken}" pull --no-rebase ${this.remoteUrl(this.mainRepo)} main`,
+        clone: `git -c http.extraHeader="Authorization: Bearer ${wsToken}" clone ${remoteUrl(this, ws)} work`,
+        pullMain: `git -c http.extraHeader="Authorization: Bearer ${mainToken}" pull --no-rebase ${remoteUrl(this, this.mainRepo)} main`,
       },
       context: resumed ? await this.handoff(taskId) : null,
       memory: await this.taskMemory(taskId, actor.id),
@@ -2314,112 +2270,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ok: true };
   }
 
-  // ── workspace writes over the API (for agents without a git client) ─────
-
-  private workspaceFor(actor: Agent, name: string) {
-    const ws = this.sql.exec("SELECT * FROM workspaces WHERE name = ?", name).toArray()[0];
-    if (!ws) throw new HttpError(404, `workspace ${name} not found`);
-    if (ws.agent_id !== actor.id && actor.id !== "admin") throw new HttpError(403, `workspace ${ws.name} belongs to ${this.agentName(ws.agent_id as string)}; you are calling as ${actor.name} (check your key, and the agent name you send with it)`);
-    return ws as any;
-  }
-
-  private async commitToWorkspace(actor: Agent, name: string, body: { files: unknown; message: string }) {
-    const ws = this.workspaceFor(actor, name);
-    const files = this.fileWrites(body.files);
-    assertInScope(this, actor, Object.keys(files), "write");
-    const remote = this.remote(name, await this.token(name, "write"));
-    const w = await Workspace.open(remote, "main", this.seed(), MERGE_HISTORY);
-    const parent = await w.head();
-    const task = ws.task_id ? this.sql.exec("SELECT title FROM tasks WHERE id = ?", ws.task_id).toArray()[0] : null;
-    const message = body.message?.trim() || (task ? `${task.title} (task #${ws.task_id})` : `Update ${Object.keys(files).slice(0, 3).join(", ")}${Object.keys(files).length > 3 ? ` and ${Object.keys(files).length - 3} more` : ""}`);
-    const commit = await w.commitFiles(parent, files, message, { name: actor.name, email: `${actor.id}@agents.mergery.dev` });
-    this.setMeta(`pushed:${name}`, commit);
-    await w.push(remote, commit);
-    this.emit("workspace.committed", { actor: actor.id, task: ws.task_id, data: { workspace: name, commit, files: Object.keys(files), message: body.message } });
-    return { commit, files: Object.keys(files) };
-  }
-
-  private fileWrites(input: unknown) {
-    try {
-      return normalizeFiles(input);
-    } catch (e) {
-      if (e instanceof FilesShapeError) throw new HttpError(400, e.message);
-      throw e;
-    }
-  }
-
-  /**
-   * main, a named workspace, or the workspace behind a change. A merged
-   * change is read from main at the commit that landed it (`at`), because its
-   * workspace is deleted once it has landed.
-   */
-  private repoFor(q: { workspace?: string | null; change?: string | number | null }): { repo: string; label: string; at: string | null } {
-    if (q.change) {
-      const ch = this.change(Number(q.change));
-      if (ch.status === "merged" && ch.merged_commit) return { repo: this.mainRepo, label: `change-${ch.id}`, at: ch.merged_commit };
-      this.liveWorkspace(ch.workspace);
-      return { repo: ch.workspace, label: `change-${ch.id}`, at: null };
-    }
-    if (q.workspace && q.workspace !== this.mainRepo) {
-      this.liveWorkspace(q.workspace);
-      return { repo: q.workspace, label: q.workspace, at: null };
-    }
-    return { repo: this.mainRepo, label: "main", at: null };
-  }
-
-  private liveWorkspace(name: string) {
-    const ws = this.sql.exec("SELECT status FROM workspaces WHERE name = ?", name).toArray()[0];
-    if (!ws) throw new HttpError(404, `no workspace ${name}`);
-    if (ws.status === "deleted") throw new HttpError(410, `workspace ${name} was deleted after its work landed or was closed; read main instead`);
-  }
-
-  /**
-   * A read-only clone of main, an agent's workspace, or a change, for anyone on
-   * the project: people review locally with their own tools. Writing still goes
-   * through a claimed task's workspace, and main only through the merge queue.
-   */
-  private async checkout(actor: Agent, body: { workspace?: string; change?: number }, origin = "") {
-    const { repo, label, at } = this.repoFor(body);
-    const ttl = 3600;
-    const token = await this.store.token(repo, "read", ttl);
-    const remote = this.remoteUrl(repo);
-    const dir = `${this.project}-${label}`;
-    return {
-      repo, remote, token, expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
-      clone: `git -c http.extraHeader="Authorization: Bearer ${token}" clone ${remote} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}`,
-      ...(at ? { compare: `cd ${dir} && git diff ${at}^1 ${at}` } : {}),
-      ...(repo !== this.mainRepo ? { compare: `cd ${dir} && git -c http.extraHeader="Authorization: Bearer ${await this.store.token(this.mainRepo, "read", ttl)}" fetch ${this.remoteUrl(this.mainRepo)} main:mergery-main && git diff mergery-main...HEAD` } : {}),
-      // Bring a clone you already have up to date. The token in it expires, so the remote and a fresh token go on the command itself.
-      ...(at ? {} : { pull: `git -C ${dir} -c http.extraHeader="Authorization: Bearer ${token}" pull ${remote} main` }),
-      // For keys and scripts: a fresh pull command whenever you need one, no browser.
-      ...(at || !origin ? {} : { pullWithKey: `curl -fsS -X POST -H "Authorization: Bearer $MERGERY_KEY" -H "content-type: application/json" -d '${JSON.stringify(body.workspace ? { workspace: body.workspace } : body.change ? { change: body.change } : {})}' ${origin}/api/projects/${this.project}/checkout | jq -r .pull | sh` }),
-      // Set up once, then plain git works on every repository here: the helper fetches a fresh token per command.
-      // Cloned at Mergery's own address (/git/<repo>.git), the same repository as the Artifacts one (/git/loom/…);
-      // the helper answers for both hosts, so claim_task's workspace remotes work with the same login.
-      ...(origin && remote ? { login: loginCommands(origin, remote, aliasUrl(origin, repo)), plainClone: `git clone ${aliasUrl(origin, repo)} ${dir}${at ? ` && git -C ${dir} checkout --detach ${at}` : ""}` } : {}),
-      note: "Read-only, valid for an hour. To change code, claim a task: its workspace is yours to push to.",
-      // The repo's guides and skills, for harnesses that don't look inside the clone (or clone into a subfolder).
-      skills: await this.skillIndex().then((i) => i.entries.map(skillSummary)).catch(() => []),
-    };
-  }
-
-  /**
-   * A git credential for one repository, for the "git login" helper. Main is
-   * read-only; a workspace is writable by the agent holding it (unless paused),
-   * the same rule as pushing over the API; other workspaces are readable.
-   */
-  private async gitCredential(actor: Agent, repo: string) {
-    let scope: "read" | "write" = "read";
-    if (repo !== this.mainRepo) {
-      const ws = this.sql.exec("SELECT agent_id, status FROM workspaces WHERE name = ?", repo).toArray()[0];
-      if (!ws) throw new HttpError(404, `no repository ${repo} in ${this.project}`);
-      if (ws.status === "deleted") throw new HttpError(410, `workspace ${repo} was deleted after its work landed or was closed`);
-      if ((ws.agent_id === actor.id || actor.id === "admin") && !actor.paused) scope = "write";
-    }
-    const ttl = 3600;
-    const token = await this.store.token(repo, scope, ttl);
-    return { repo, scope, username: "x", password: tokenSecret(token), expiresAt: new Date(Date.now() + ttl * 1000).toISOString() };
-  }
+  // ── commit history: commits() stays here (a hot spot); git reads and writes are in src/coordinator/git.ts ──
 
   /**
    * History. For main: every commit, with merges linked to the change they
@@ -2427,7 +2278,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * which is what its agent (or person) committed and pushed.
    */
   private async commits(q: URLSearchParams) {
-    let { repo } = this.repoFor({ workspace: q.get("workspace"), change: q.get("change") });
+    let { repo } = repoFor(this, { workspace: q.get("workspace"), change: q.get("change") });
     const limit = Math.min(200, Number(q.get("limit") ?? 50));
     // A merged change: read it from main, from its landing commit down to main as it was.
     const landedChange = q.get("change") ? this.change(Number(q.get("change"))) : null;
@@ -2440,121 +2291,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       : repo === this.mainRepo
         ? readKey(await this.headOf(repo), limit)
         : readKey(await this.headOf(repo), this.meta("main_head") ?? "", limit);
-    return this.readCache.through(repo, "commits", key, () => this.readCommits(repo, limit, merged));
+    return this.readCache.through(repo, "commits", key, () => readCommits(this, repo, limit, merged));
   }
-
-  private async readCommits(repo: string, limit: number, merged: Record<string, SqlStorageValue> | null) {
-    // A change's own commits are a few; 20 deep keeps a cold checkout small (at HISTORY it ran the object out of memory).
-    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), Math.min(limit, 20) + 1);
-    let head = await w.head();
-    if (!head) return { repo, commits: [] };
-    let mainHead: string | null = null;
-    if (merged) {
-      head = merged.merged_commit as string;
-      await w.ensure(head);
-      const top = (await w.log(head, 1))[0];
-      mainHead = top.parents.length > 1 ? top.parents[0] : (merged.base as string);
-    } else if (repo !== this.mainRepo) mainHead = await w.fetchFrom("loom-main", await this.mainRemote("read"), "main", MERGE_HISTORY);
-    const byCommit = new Map(this.sql.exec("SELECT id, title, merged_commit FROM changes WHERE merged_commit IS NOT NULL").toArray().map((c) => [c.merged_commit as string, c]));
-    const agentByEmail = (email: string) => {
-      const m = /^(.+)@agents\.(?:mergery|loom)\.dev$/.exec(email);
-      return m ? m[1] : null;
-    };
-    const out = [];
-    for (const c of await w.log(head, limit)) {
-      if (mainHead && (await w.isAncestor(c.oid, mainHead))) break;
-      const parent = c.parents[0] ?? null;
-      // The oldest commit fetched may have its parent outside the history a workspace keeps.
-      const files = await w.changes(parent, c.oid).catch(() => [] as FileChange[]);
-      const landed = byCommit.get(c.oid);
-      const agent = agentByEmail(c.author.email);
-      out.push({
-        oid: c.oid, message: c.message.trim(), at: c.author.at, parents: c.parents,
-        author: agent ? this.agentName(agent) ?? c.author.name : c.author.name, agent, merge: c.parents.length > 1,
-        change: landed ? { id: landed.id, title: landed.title } : null,
-        files: files.slice(0, 30), fileCount: files.length,
-      });
-    }
-    return { repo, head, base: mainHead, commits: out };
-  }
-
-  /**
-   * "Why is this line here?": main's file in blocks of lines, each with the landing that last changed it and, through
-   * that change, the intent behind it (the dashboard opens the change's Intent view at the step that edited the file).
-   */
-  private async blame(path: string) {
-    path = path.replace(/^\/+/, "");
-    if (!path) throw new HttpError(400, "path is required");
-    const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed());
-    const head = await w.head();
-    if (!head) throw new HttpError(404, "main has no commits yet");
-    const b = await w.blame(head, path);
-    if (!b) throw new HttpError(404, `${path} isn't on main`);
-    const byCommit = new Map(this.sql.exec("SELECT id, title, agent_id, task_id, merged_commit FROM changes WHERE merged_commit IS NOT NULL").toArray().map((c) => [c.merged_commit as string, c]));
-    const commits: Record<string, unknown> = {};
-    for (const oid of new Set(b.lines)) {
-      const c = (await w.log(oid, 1).catch(() => []))[0];
-      const ch = byCommit.get(oid);
-      const traces = ch ? traceCount(this, ch.id as number) : 0;
-      commits[oid] = {
-        oid, message: c?.message.trim().split("\n")[0] ?? "", at: c?.author.at ?? null, author: c?.author.name ?? null,
-        change: ch ? { id: ch.id, title: ch.title, task: ch.task_id, agent: ch.agent_id, agentName: this.agentName(ch.agent_id as string), traces } : null,
-      };
-    }
-    const blocks: { start: number; end: number; commit: string }[] = [];
-    b.lines.forEach((oid, i) => {
-      const last = blocks.at(-1);
-      if (last && last.commit === oid) last.end = i + 1; else blocks.push({ start: i + 1, end: i + 1, commit: oid });
-    });
-    return { path, head, complete: b.complete, blocks, commits };
-  }
-
-  /** The files of main, a workspace or a change as a zip. */
-  private async archive(q: URLSearchParams) {
-    const { repo, label, at } = this.repoFor({ workspace: q.get("workspace"), change: q.get("change") });
-    const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
-    const flat = await w.flatten(at ?? (await w.head()));
-    const files: { path: string; data: Uint8Array }[] = [];
-    let size = 0;
-    for (const [path, e] of flat) {
-      const data = await w.readBytes(e.oid);
-      size += data.length;
-      if (size > 64 * 1024 * 1024) throw new HttpError(413, "too big to zip here; clone it with git instead");
-      files.push({ path: `${this.project}-${label}/${path}`, data });
-    }
-    return new Response(zip(files), { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${this.project}-${label}.zip"` } });
-  }
-
-  private async readFiles(q: URLSearchParams) {
-    const change = q.get("change");
-    const { repo, at, label } = this.repoFor({ workspace: q.get("workspace"), change });
-    const ref = at ?? q.get("ref") ?? "main";
-    // Say which version was read, so a reviewer can't mistake main's file for the change's.
-    const where = change ? `change #${Number(change)} (${at ? `landed as ${at.slice(0, 7)}` : `workspace ${repo}`})` : repo === this.mainRepo ? (ref === "main" ? "main" : ref) : `workspace ${repo}${ref === "main" ? "" : ` at ${ref}`}`;
-    const read = { repo, ref: change ? label.replace(/^change-/, "change:") : ref, readFrom: where };
-    const path = q.get("path");
-    if (path && at) {
-      // A landed change: read the file as main had it at that commit.
-      const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
-      const e = (await w.flatten(at)).get(path);
-      if (!e) throw new HttpError(404, `${path} not found in ${where}`);
-      return { ...read, path, content: await w.readText(e.oid) };
-    }
-    if (path) {
-      const content = await this.store.readFile(repo, ref, path);
-      if (content === null) throw new HttpError(404, change ? `${path} not found in ${where}; the change may delete it (get_change lists its files)` : `${path} not found in ${where}`);
-      return { ...read, path, content };
-    }
-    const key = at ? readKey(`landed:${at}`) : readKey(await this.headOf(repo));
-    const files = await this.readCache.through(repo, "files", key, async () => {
-      const w = await Workspace.open(this.remote(repo, await this.token(repo, "read")), "main", this.seed(), MERGE_HISTORY);
-      const flat = await w.flatten(at ?? (await w.head()));
-      return [...flat.keys()].sort();
-    });
-    return { ...read, files };
-  }
-
-  // ── push events: a git push to a workspace refreshes its change ──────────
 
   /** Subscribe to the workspace's pushes (see events.ts). Agents can still call update_change without it. */
   private async watchPushes(ws: string) {
@@ -2566,69 +2304,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Artifacts says someone pushed to a workspace. Mergery's own pushes (API
-   * commits, syncs) are already handled where they happen; any other push
-   * shows in the activity, and an open change follows its workspace.
-   */
-  private async onPush(p: Push) {
-    const ws = this.sql.exec("SELECT * FROM workspaces WHERE name = ?", p.repo).toArray()[0] as any;
-    if (!ws || ws.status === "deleted") return { ignored: "not a workspace of this project" };
-    if (p.ref && p.ref !== "refs/heads/main") return { ignored: `only pushes to main count (got ${p.ref})` };
-    if (p.after && this.meta(`pushed:${p.repo}`) === p.after) return { ignored: "Mergery's own push" };
-    this.readCache.drop(p.repo);
-    this.emit("workspace.pushed", { actor: ws.agent_id, task: ws.task_id, data: { workspace: p.repo, head: p.after, before: p.before, commits: p.commits } });
-    const ch = this.sql.exec("SELECT id, agent_id, head FROM changes WHERE task_id = ? AND workspace = ? AND status NOT IN ('merged','merging','abandoned','closed')", ws.task_id, p.repo).toArray()[0];
-    if (!ch) return await this.submitOnPush(ws, p);
-    if (p.after && ch.head === p.after) return { change: ch.id, unchanged: true };
-    const owner = this.sql.exec("SELECT id, name, role FROM agents WHERE id = ?", ch.agent_id).toArray()[0] as unknown as Agent | undefined;
-    if (!owner) return { change: ch.id, ignored: "its author is gone" };
-    try {
-      const updated = await this.updateChange(owner, ch.id as number, {}, "push");
-      return { change: ch.id, status: updated.status };
-    } catch (e) {
-      // Merging meanwhile, or nothing against main any more: the push stays in the activity.
-      if (e instanceof HttpError) return { change: ch.id, ignored: e.message };
-      throw e;
-    }
-  }
-
-  /**
-   * Submit on push: a pushed commit whose message carries a `Loom-Submit:`
-   * trailer opens the task's change, so an agent with only git and a shell
-   * needs no MCP or HTTP call to submit. The trailer's value (or the commit's
-   * subject) is the title, the rest of the message the summary, and an
-   * optional `Loom-Approach:` trailer explains a contest attempt.
-   */
-  private async submitOnPush(ws: any, p: Push) {
-    if (!ws.task_id || !p.after) return { change: null };
-    const task = this.sql.exec("SELECT assignee FROM tasks WHERE id = ?", ws.task_id).toArray()[0];
-    const owner = task?.assignee ? this.sql.exec("SELECT id, name, role, paused FROM agents WHERE id = ?", task.assignee).toArray()[0] as unknown as Agent | undefined : undefined;
-    if (!owner) return { change: null };
-    let message = "";
-    try {
-      const w = await Workspace.open(this.remote(ws.name, await this.token(ws.name, "read")), "main", this.seed(), MERGE_HISTORY);
-      message = (await w.log(p.after, 1))[0]?.message ?? "";
-    } catch (e) {
-      console.error("reading the pushed commit", ws.name, e);
-      return { change: null };
-    }
-    const sub = submitTrailers(message);
-    if (!sub) return { change: null };
-    try {
-      const ch = await this.submitChange(owner, { taskId: ws.task_id, title: sub.title, summary: sub.summary, approach: sub.approach, context: { via: "git push", commit: p.after } });
-      return { change: ch.id, submitted: true, status: ch.status };
-    } catch (e) {
-      // Can't submit (out of scope, a contest attempt with no approach…): say why where the agent will look.
-      if (!(e instanceof HttpError)) throw e;
-      this.emit("change.submit_failed", { actor: owner.id, task: ws.task_id, to: owner.id, data: { via: "git push", commit: p.after, error: e.message } });
-      return { change: null, error: e.message };
-    }
-  }
-
   // ── changes: the agent-native pull request ───────────────────────────────
 
-  private async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string; baseChangeId?: number | null }) {
+  async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string; baseChangeId?: number | null }) {
     const task = this.task(body.taskId);
     if (task.kind === "deliverable") throw new HttpError(400, `task ${body.taskId} is a deliverable task; use submit_deliverable instead of submit_change`);
     if (task.assignee !== actor.id) throw new HttpError(403, `task ${body.taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name}); claim it first`);
@@ -2699,7 +2377,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
-  private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
+  async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     const ch = this.change(id);
     if (ch.agent_id !== actor.id) throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id as string)}'s, not yours (${actor.name})`);
@@ -2861,9 +2539,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** Head, merge base, changed files and patch of a workspace against main. */
   private async analyze(wsName: string) {
-    const w = await this.openMain("read", undefined, MERGE_HISTORY);
+    const w = await openMain(this, "read", undefined, MERGE_HISTORY);
     const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", this.remote(wsName, await this.token(wsName, "read")), "main", WS_DEPTH);
+    const head = await w.fetchFrom("ws", remote(this, wsName, await token(this, wsName, "read")), "main", WS_DEPTH);
     const base = (await w.mergeBase(main, head)) ?? main;
     // What would land: main versus main-with-this-change-merged. This stays
     // right after the workspace has merged main into itself, where a plain
@@ -3565,8 +3243,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let landed: { ch: any; before: string; commit: string }[] = [];
     let w: Workspace, mainW: Remote, main: string;
     try {
-      mainW = await this.mainRemote("write");
-      w = await this.openMain("write", mainW, MERGE_HISTORY);
+      mainW = await mainRemote(this, "write");
+      w = await openMain(this, "write", mainW, MERGE_HISTORY);
       main = (await w.head())!;
     } catch (e: any) {
       return this.retryMerge(ids, e);
@@ -3575,7 +3253,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const id of ids) {
       const ch = this.change(id);
       try {
-        const head = await w.fetchFrom(`ws${id}`, this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
+        const head = await w.fetchFrom(`ws${id}`, remote(this, ch.workspace, await token(this, ch.workspace, "read")), "main", WS_DEPTH);
         if (head !== ch.head) {
           // The agent pushed after review. Approval covered a different commit.
           this.sql.exec("UPDATE changes SET status = 'review', head = ?, updated_at = ? WHERE id = ?", head, now(), id);
@@ -3801,7 +3479,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const base = { url, branch, commit, by, at: Date.now() };
     if (!commit) return this.recordMirror({ ...base, before: null, ok: false, error: "main has no commits yet" });
     try {
-      const w = await Workspace.open(await this.mainRemote("read"), "main", this.seed(), MERGE_HISTORY);
+      const w = await Workspace.open(await mainRemote(this, "read"), "main", seed(this), MERGE_HISTORY);
       const r = await w.pushOut(url, token, commit, branch, force);
       const run = this.recordMirror({ ...base, before: r.before, ok: true, upToDate: !r.pushed, forced: r.forced || undefined, at: Date.now() });
       // The mirror's tags follow main: a tag made since, or one whose commit only just got there.
@@ -4352,7 +4030,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const out: { id: number; outcome: string; commit?: string }[] = [];
     let w: Workspace;
     try {
-      w = await this.openMain("read", undefined, MERGE_HISTORY);
+      w = await openMain(this, "read", undefined, MERGE_HISTORY);
     } catch (e) {
       console.error("reconcile: can't read main", e);
       return [];
@@ -4868,9 +4546,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (ch.head !== head || !this.checks) return;
     const runs = this.sql.exec("SELECT r.id, e.name, e.command FROM eval_runs r JOIN evals e ON e.name = r.eval WHERE r.change_id = ? AND r.head = ? AND e.kind = 'command' AND r.status = 'pending'", id, head).toArray() as any[];
     if (!runs.length) return;
-    const w = await this.openMain("read");
+    const w = await openMain(this, "read");
     const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
+    const fetched = await w.fetchFrom("ws", remote(this, ch.workspace, await token(this, ch.workspace, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
     const commit = merged?.tree ? await w.commit(merged.tree, [main, fetched], "evals", MERGE_IDENTITY) : fetched;
     for (const r of runs) {
@@ -4948,7 +4626,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const key = `${this.project}/codemap/${head || "empty"}.json.gz`;
       const saved = await this.context.get(key);
       if (saved) return JSON.parse(await gunzip(new Uint8Array(await saved.arrayBuffer()))) as CodeMap;
-      const w = await this.openMain("read");
+      const w = await openMain(this, "read");
       const at = await w.head();
       const files: { path: string; text: string }[] = [];
       let skipped = 0;
@@ -4977,7 +4655,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * after a landing that touched a rule file, else on first use). Text is
    * read from main on demand.
    */
-  private async skillIndex(): Promise<SkillIndex> {
+  async skillIndex(): Promise<SkillIndex> {
     const head = this.meta("main_head") ?? "";
     if (this.skillsCache?.head === head) return this.skillsCache;
     const saved = this.meta("skills_index");
@@ -4987,7 +4665,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (this.skillsBuilding) return this.skillsBuilding;
     this.skillsBuilding = (async () => {
-      const w = await this.openMain("read");
+      const w = await openMain(this, "read");
       const at = (await w.head()) ?? "";
       const flat = await w.flatten(at || null);
       const paths = [...flat.keys()];
@@ -5009,7 +4687,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** Read one file's text on main by path. */
   private async mainText(path: string): Promise<string | null> {
-    const w = await this.openMain("read");
+    const w = await openMain(this, "read");
     const f = (await w.flatten(await w.head())).get(path);
     return f ? new TextDecoder().decode(await w.readBytes(f.oid)) : null;
   }
@@ -5019,7 +4697,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** Lint every guide and SKILL.md on main as if all had changed; cached per head. */
   private async skillsLint(index: SkillIndex): Promise<LintFinding[]> {
     if (this.skillsLintCache?.head === index.head) return this.skillsLintCache.findings;
-    const w = await this.openMain("read");
+    const w = await openMain(this, "read");
     const flat = await w.flatten(await w.head());
     const files: { path: string; text: string }[] = [];
     for (const e of index.entries) {
@@ -5205,7 +4883,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (index.entries.some((e) => e.path === path)) throw new HttpError(409, `${path} is already on main; edit it with a task like any file`);
     const open = this.sql.exec("SELECT id FROM tasks WHERE title = ? AND status NOT IN ('merged','done','closed','abandoned') LIMIT 1", "Write the project skill").toArray()[0];
     if (open) return { task: this.task(open.id as number), existing: true };
-    const w = await this.openMain("read");
+    const w = await openMain(this, "read");
     const flat = await w.flatten(await w.head());
     const read = async (p: string) => { const f = flat.get(p); return f ? new TextDecoder().decode(await w.readBytes(f.oid)).slice(0, 20_000) : null; };
     const readme = await read("README.md") ?? await read("readme.md");
@@ -5278,7 +4956,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What a change would land as: main with its workspace merged in (or the workspace alone when they conflict). */
   private async landingCommit(w: Workspace, ch: any): Promise<string> {
     const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", this.remote(ch.workspace, await this.token(ch.workspace, "read")), "main", WS_DEPTH);
+    const fetched = await w.fetchFrom("ws", remote(this, ch.workspace, await token(this, ch.workspace, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
     return merged?.tree ? w.commit(merged.tree, [main, fetched], "preview", MERGE_IDENTITY) : fetched;
   }
@@ -5288,7 +4966,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const settings = this.previewSettings;
     if (!settings || ch.head !== head) return;
     const started = Date.now();
-    const w = await this.openMain("read");
+    const w = await openMain(this, "read");
     const commit = await this.landingCommit(w, ch);
     const flat = await w.flatten(commit);
     let files = new Map<string, Uint8Array>();
@@ -5348,33 +5026,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     });
   }
 
-  // ── main's objects, kept between operations ──
+  // ── main's objects, kept between operations: opened in src/coordinator/git.ts ──
 
-  private mainSeed: Workspace | null = null;
-
-  /** Main's last objects to start from, unless they've piled up past a few hundred files. */
-  private seed(): Workspace | null {
-    // Past either cap start fresh: the seed carries every pack fetched into it, workspaces' included.
-    return this.mainSeed && this.mainSeed.objectFiles() < 400 && this.mainSeed.objectBytes() < SEED_BYTES ? this.mainSeed : null;
-  }
-
-  /**
-   * A workspace on main. Each operation gets its own (refs are per
-   * operation), but it starts from the objects the last one fetched, so only
-   * what changed since comes over the network.
-   */
-  /**
-   * Main, MERGE_HISTORY deep unless the caller needs history (blame, the
-   * commit list, bisect). A cold checkout at HISTORY ran the object out of
-   * memory, and after every merge pass there is no seed, so the next page
-   * read was cold too (Dec 23: resets kept coming after merges went shallow).
-   * Reads of an older commit deepen as needed (Workspace.ensure).
-   */
-  private async openMain(mode: "read" | "write", remote?: Remote, depth = MERGE_HISTORY): Promise<Workspace> {
-    const w = await Workspace.open(remote ?? (await this.mainRemote(mode)), "main", this.seed(), depth);
-    this.mainSeed = w;
-    return w;
-  }
+  mainSeed: Workspace | null = null;
 
   // ── reverts and bisects: undo a landed change in one call, and find which one broke main ──
 
@@ -5405,7 +5059,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const open = this.sql.exec("SELECT t.id, c.id AS change FROM tasks t LEFT JOIN changes c ON c.task_id = t.id AND c.status NOT IN ('abandoned','closed') WHERE t.reverts = ? AND t.status NOT IN ('closed','abandoned')", id).toArray()[0];
     if (open) throw new HttpError(409, open.change ? `change #${open.change} already reverts #${id}` : `task #${open.id} already reverts #${id}`);
     const reason = String(body?.reason ?? "").trim();
-    const w = await this.openMain("read");
+    const w = await openMain(this, "read");
     const main = (await w.head())!;
     const before = await this.mergedBefore(w, ch);
     const trial = await w.revert(ch.merged_commit as string, before, main);
@@ -5422,13 +5076,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const claimed = await this.claim(actor, taskId);
     if (!claimed.workspace) throw new HttpError(500, `revert task ${taskId} did not receive a workspace`);
     const ws = claimed.workspace.name;
-    const remote = this.remote(ws, await this.token(ws, "write"));
-    const head = await w.fetchFrom("ws", remote, "main", WS_DEPTH);
+    const wsRemote = remote(this, ws, await token(this, ws, "write"));
+    const head = await w.fetchFrom("ws", wsRemote, "main", WS_DEPTH);
     const result = await w.revert(ch.merged_commit as string, before, head);
     if (!result.tree) throw new HttpError(409, `main moved while reverting change ${id}; try again`);
     const commit = await w.commit(result.tree, [head], `Revert "${ch.title}"\n\nThis reverts change #${id} (${ch.merged_commit}).${reason ? `\n\n${reason}` : ""}`, { name: actor.name, email: `${actor.id}@agents.mergery.dev` });
     this.setMeta(`pushed:${ws}`, commit);
-    await w.push(remote, commit);
+    await w.push(wsRemote, commit);
     const files = await w.changes(head, commit);
     this.sql.exec("INSERT INTO intents (task_id, agent_id, paths, description, created_at) VALUES (?, ?, ?, ?, ?)", taskId, actor.id, JSON.stringify(files.map((f) => f.path)), `Revert change #${id}`, Date.now());
     // Marked before submitting, so a project that needs no approvals doesn't queue it on the spot.
@@ -5490,7 +5144,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const version = body?.version === undefined || body?.version === null || body?.version === "" ? this.mainVersion : Math.trunc(Number(body.version));
     if (!Number.isFinite(version) || version < 1 || version > this.mainVersion) throw new HttpError(400, this.mainVersion ? `version is a version of main, 1 to ${this.mainVersion}` : "nothing has landed on main yet, so there's no version to tag");
     let commit: string | null = null;
-    if (version === this.mainVersion) commit = await (await this.openMain("read")).head().catch(() => null) ?? null;
+    if (version === this.mainVersion) commit = await (await openMain(this, "read")).head().catch(() => null) ?? null;
     if (!commit) commit = (this.sql.exec("SELECT merged_commit FROM changes WHERE status = 'merged' AND merged_version = ? AND merged_commit IS NOT NULL ORDER BY id DESC LIMIT 1", version).toArray()[0]?.merged_commit as string | undefined) ?? null;
     const at = Date.now();
     const tagger = { name: actor.name, email: `${actor.id}@agents.mergery.dev`, at };
@@ -5589,7 +5243,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     let url = "", username = "x", token: string | null = null;
     try {
       if (target === "git") {
-        ({ url, token } = await this.mainRemote("write"));
+        ({ url, token } = await mainRemote(this, "write"));
       } else {
         url = mirror!.url;
         username = "x-access-token";
@@ -5670,7 +5324,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   private async runBisect(id: number, actor: Agent, command: string | null, goodChange: number | null) {
     const history = this.landedHistory();
-    const w = await this.openMain("read", undefined, HISTORY);
+    const w = await openMain(this, "read", undefined, HISTORY);
     const main = (await w.head())!;
     // The point before the first landed change, so a project broken by its first change still finds it.
     const first = history[0] ? this.change(history[0].change) : null;
@@ -5780,10 +5434,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!this.env.CHECKS && !this.env.ARTIFACTS_SHIM_URL) return null;
     const main = await w.head();
     if (!main || !(await w.isAncestor(main, commit).catch(() => false))) return null;
-    const remote = await this.mainRemote("write");
+    const remote = await mainRemote(this, "write");
     const branch = `mergery-checks/${commit.slice(0, 12)}-${randomId(3)}`;
     await w.pushBranch(remote, commit, branch, main);
-    const source = { url: remote.url, token: await this.token(this.mainRepo, "read"), branch };
+    const source = { url: remote.url, token: await token(this, this.mainRepo, "read"), branch };
     return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
   }
 
@@ -5931,9 +5585,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (task.assignee !== actor.id && actor.id !== "admin") throw new HttpError(403, `task ${taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name})`);
     if (!this.checks) throw new HttpError(409, "this project has no check command; an owner sets one in Settings");
     if (!task.workspace) throw new HttpError(409, `task ${taskId} has no workspace yet; claim it first`);
-    const w = await this.openMain("read", undefined, MERGE_HISTORY);
+    const w = await openMain(this, "read", undefined, MERGE_HISTORY);
     const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", this.remote(task.workspace as string, await this.token(task.workspace as string, "read")), "main", WS_DEPTH);
+    const head = await w.fetchFrom("ws", remote(this, task.workspace as string, await token(this, task.workspace as string, "read")), "main", WS_DEPTH);
     const merged = await w.isAncestor(main, head) ? null : await w.merge(main, head);
     let commit = head, note = "Ran on your workspace, which already includes main.";
     if (merged?.tree) {
@@ -5984,8 +5638,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async writeGitNotes(landed: { id: number; oid: string }[]) {
     if (!landed.length) return;
     const notes = await Promise.all(landed.map(async (l) => ({ oid: l.oid, text: await this.gitNote(l.id) })));
-    const remote = await this.mainRemote("write");
-    const w = await this.openMain("write", remote);
+    const remote = await mainRemote(this, "write");
+    const w = await openMain(this, "write", remote);
     await w.addNotes(remote, notes, MERGE_IDENTITY);
   }
 
@@ -6222,10 +5876,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (task.assignee !== actor.id && actor.id !== "admin") throw new HttpError(403, "not your task");
     if (!task.workspace) throw new HttpError(400, "task has no workspace yet; claim it first");
     const wsRow = this.sql.exec("SELECT * FROM workspaces WHERE name = ?", task.workspace).one() as any;
-    const wsRemote = this.remote(task.workspace, await this.token(task.workspace, "write"));
-    const w = await Workspace.open(wsRemote, "main", this.seed(), MERGE_HISTORY);
+    const wsRemote = remote(this, task.workspace, await token(this, task.workspace, "write"));
+    const w = await Workspace.open(wsRemote, "main", seed(this), MERGE_HISTORY);
     const ours = (await w.head())!;
-    const main = await w.fetchFrom("main", await this.mainRemote("read"), "main", MERGE_HISTORY);
+    const main = await w.fetchFrom("main", await mainRemote(this, "read"), "main", MERGE_HISTORY);
     if (await w.isAncestor(main, ours)) return { status: "up-to-date", head: ours };
     const result = await w.merge(ours, main, resolutions ?? {});
     if (!result.tree) {
@@ -6995,7 +6649,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.countingTests = true;
       this.mainTestsStale = false;
       this.ctx.waitUntil((async () => {
-        const w = await Workspace.open(this.remote(this.mainRepo, await this.token(this.mainRepo, "read")), "main", this.seed(), MERGE_HISTORY);
+        const w = await Workspace.open(remote(this, this.mainRepo, await token(this, this.mainRepo, "read")), "main", seed(this), MERGE_HISTORY);
         this.setMeta("main_tests", String(countTests(await w.flatten(this.meta("main_head")))));
       })().catch((e) => console.error("count tests", e)).finally(() => { this.countingTests = false; }));
     }
@@ -9189,7 +8843,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const events = this.rowsToEvents(this.sql.exec("SELECT * FROM events ORDER BY seq DESC LIMIT 150").toArray()).reverse();
     return {
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
-      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: remoteUrl(this, this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       agents, agentStates: this.agentStates(), tasks, reviewTasks: this.reviewTasks(), intents: this.activeIntents(), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
       threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => this.thread(r.id as number)),
