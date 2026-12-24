@@ -3688,6 +3688,7 @@ test("the inbox reads each project's digest from the registry: members see their
   const later = await inProject(A);
   assert.equal(later.owner, true);
   assert.ok(later.items.every((i: any) => i.url.startsWith(url!)), "links carry the origin");
+});
 
 test("old events go to R2: an owner can run a pass, and the project's people list and download what went", { skip: !url, timeout: 30_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
