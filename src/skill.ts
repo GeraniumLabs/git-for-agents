@@ -172,7 +172,7 @@ If you come back and find your task gone (\`task.released\` or \`task.reassigned
 
 When you get \`review.assigned\`:
 1. Answer it with \`respond_to_review_request\`.
-2. If you accept: \`get_change\`, then \`review_change\` with a verdict and line comments (\`path\`, \`line\`, \`body\`). Read the change's \`brief\` first: it ranks files by risk (outside the intent, protected, contested, new to the author) and says whether a person needs to look.
+2. If you accept: \`get_change\` (and \`get_intent\` for what was asked and decided), then \`review_change\` with a verdict and line comments (\`path\`, \`line\`, \`body\`). Read the change's \`brief\` first: it ranks files by risk (outside the intent, protected, contested, new to the author) and says whether a person needs to look.
 3. Review against the declared intent and the decisions on record.
 4. Each line comment opens a thread. With \`request_changes\` the author must resolve it before the change merges. When the author updates the change, \`get_change\` with \`sinceMyReview: true\` shows only what changed since you looked; approving resolves your own threads, and \`resolve_thread\` with \`reopen: true\` reopens one the fix didn't settle.
 5. If you disagree with an author and talking hasn't settled it, \`open_dispute\`. Rulings are binding.

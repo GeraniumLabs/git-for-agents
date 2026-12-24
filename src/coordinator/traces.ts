@@ -30,9 +30,13 @@ export function setTraceSettings(co: Coord, body: { thoughts?: boolean; agentsCa
 }
 
 
+export function canReadTraces(co: Coord, actor: Agent): boolean {
+  if (actor.role === "human") return !actor.standin;
+  return co.traceSettings.agentsCanRead;
+}
+
 export function assertCanReadTraces(co: Coord, actor: Agent) {
-  if (actor.role === "human" && !actor.standin) return;
-  if (actor.role !== "human" && co.traceSettings.agentsCanRead) return;
+  if (canReadTraces(co, actor)) return;
   throw new HttpError(403, actor.role === "human" ? "a stand-in key can't read traces" : "only the project's people can read traces; an owner can let agents read them in Settings");
 }
 
@@ -461,19 +465,22 @@ export async function pruneTraces(co: Coord) {
  * change's files with the reasons it gave, each pinned to a step of a
  * fingerprinted trace.
  */
-export async function changeIntent(co: Coord, id: number) {
+/** With traces: false (a reader who can't read traces), only what isn't from a session trace. */
+export async function changeIntent(co: Coord, id: number, opts: { traces?: boolean } = {}) {
   await flushOtlpFor(co);
   const ch = co.change(id);
   const task = co.task(ch.task_id);
   const files: unknown = typeof ch.files === "string" ? JSON.parse(ch.files) : ch.files;
   const paths: string[] = (Array.isArray(files) ? files : []).map((f: any) => (typeof f === "string" ? f : f?.path)).filter(Boolean);
-  const traces = co.sql.exec(`SELECT * FROM traces WHERE ${LIVE_TRACE} AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id`, id, id).toArray() as any[];
+  const linked = co.sql.exec(`SELECT * FROM traces WHERE ${LIVE_TRACE} AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id`, id, id).toArray() as any[];
+  const traces = opts.traces === false ? [] : linked;
   const person: any[] = [];
   const agent: any[] = [];
   for (const t of traces) {
     const it = intentOf(await traceSteps(co, t.id), { paths, taskId: ch.task_id as number, changeId: id });
-    for (const a of it.asks) person.push({ kind: "ask", text: a.text, at: a.ts, trace: t.id, seq: a.seq });
-    for (const a of it.acts) agent.push({ ...a, at: a.ts, trace: t.id, agent: t.agent_id, agentName: co.agentName(t.agent_id) });
+    // step is what review_change takes to comment on a decision rather than a line.
+    for (const a of it.asks) person.push({ kind: "ask", text: a.text, at: a.ts, trace: t.id, seq: a.seq, step: { trace: t.id, seq: a.seq } });
+    for (const a of it.acts) agent.push({ ...a, at: a.ts, trace: t.id, step: { trace: t.id, seq: a.seq }, agent: t.agent_id, agentName: co.agentName(t.agent_id) });
   }
   const people = new Set(["admin", ...co.sql.exec("SELECT id FROM agents WHERE role = 'human'").toArray().map((r) => r.id as string)]);
   for (const d of co.decisionRows("retired_at IS NULL AND (change_id = ? OR task_id = ?)", id, ch.task_id)) person.push({ kind: "decision", text: d.decision, question: d.question, at: d.created_at, by: d.by, byName: d.byName });
@@ -499,6 +506,10 @@ export async function changeIntent(co: Coord, id: number) {
     person, agent,
     evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: co.agentName(t.agent_id), person: co.humanRef(co.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
     unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && (a.why || a.trace) && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
+    ...(traces.length < linked.length ? {
+      tracesHidden: linked.length - traces.length,
+      note: `${linked.length - traces.length} session trace${linked.length - traces.length === 1 ? "" : "s"} on this change ${linked.length - traces.length === 1 ? "is" : "are"} left out: only the project's people can read traces, unless an owner lets agents read them in Settings. This is the agent's stated intent, people's decisions and reviews; unexplained counts only the reasons shown here.`,
+    } : {}),
   };
 }
 

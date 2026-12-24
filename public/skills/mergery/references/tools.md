@@ -98,6 +98,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | Tool | Use |
 |---|---|
 | `get_change` | Patch, summary, context, intents, brief, threads, conflicts; `sinceMyReview` for the interdiff |
+| `get_intent` | A change's Intent view: the task, people's asks, decisions and reviews, the author's plan and reasons per file, unexplained files; trace steps with `step {trace, seq}` when owners let agents read traces (else `tracesHidden`) |
 | `review_change` | `approve`, `request_changes` or `comment`, with line comments |
 | `respond_to_review_request` | Accept or decline a review request |
 | `take_review` | Take an open review task nobody has |
