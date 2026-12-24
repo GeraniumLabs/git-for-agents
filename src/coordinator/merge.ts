@@ -1,0 +1,372 @@
+// The merge queue: merge passes, retries and failures, conflicts, reconciling a
+// pass that was cut off, and what happens once a change lands. Moved out of
+// ProjectCoordinator as plain functions over the coordinator (see ./context.ts).
+// alarm() stays in the class and calls mergeBatch and reconcileMerging. Git goes
+// through ./git.ts (openMain, mainRemote, remote, token), the seam the git
+// service replaces; the merge itself (diff3, structured conflicts) is ../gitops.ts.
+
+import type { Agent, Role } from "../coordinator";
+import type { Coord } from "./context";
+import { mainRemote, openMain, remote, seed, token } from "./git";
+import { learn } from "./reviews";
+import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS } from "./shared";
+import { endTeam } from "./teams";
+import { isTest } from "../brief";
+import { type FileChange, type FileConflict, MERGE_HISTORY, type Remote, WS_DEPTH, Workspace } from "../gitops";
+import { MERGE_ATTEMPTS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "../mergelock";
+import { matches } from "../paths";
+import { isRuleFile } from "../reposkills";
+import { readIds } from "../tasklists";
+
+/** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
+const RECONCILE_HISTORY = 50;
+
+
+export async function enqueue(co: Coord, id: number) {
+  co.setMeta(`merge_attempts:${id}`, null);
+  co.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), id);
+  const position = co.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE status IN ('queued','merging') AND id <= ?", id).one().n;
+  co.emit("change.queued", { change: id, task: co.change(id).task_id, data: { position } });
+  await co.setAlarm(Date.now());
+}
+
+/**
+ * Merge a batch of queued changes into main in one pass: fetch main once,
+ * fold each change in on top of the previous one (a commit per change, so
+ * history stays per change), and push once. A change that conflicts with
+ * main or with an earlier change in the batch is routed back to its agent;
+ * the rest still land. With many agents this is what keeps the queue moving:
+ * the cost of a pass is mostly fetching and pushing main.
+ */
+export async function mergeBatch(co: Coord, ids: number[]) {
+  const now = () => Date.now();
+  for (const id of ids) {
+    co.sql.exec("UPDATE changes SET status = 'merging', updated_at = ? WHERE id = ?", now(), id);
+    co.emit("merge.started", { change: id, task: co.change(id).task_id, data: { batch: ids.length } });
+  }
+  // If this object is cut off mid-merge (after main moved, say), nothing would ever finish these:
+  // come back and reconcile them with main.
+  await co.armAlarm(now() + MERGE_STALL_MS + 10_000);
+  let landed: { ch: any; before: string; commit: string }[] = [];
+  let w: Workspace, mainW: Remote, main: string;
+  try {
+    mainW = await mainRemote(co, "write");
+    w = await openMain(co, "write", mainW, MERGE_HISTORY);
+    main = (await w.head())!;
+  } catch (e: any) {
+    return retryMerge(co, ids, e);
+  }
+  let tip = main;
+  for (const id of ids) {
+    const ch = co.change(id);
+    try {
+      const head = await w.fetchFrom(`ws${id}`, remote(co, ch.workspace, await token(co, ch.workspace, "read")), "main", WS_DEPTH);
+      if (head !== ch.head) {
+        // The agent pushed after review. Approval covered a different commit.
+        co.sql.exec("UPDATE changes SET status = 'review', head = ?, updated_at = ? WHERE id = ?", head, now(), id);
+        co.emit("change.updated", { change: id, task: ch.task_id, data: { head, reason: "workspace moved after approval; review again" } });
+        co.requestReview(id, ch.agent_id);
+        continue;
+      }
+      let commit: string;
+      if (await w.isAncestor(head, tip)) commit = tip;
+      else if (await w.isAncestor(tip, head)) commit = head;
+      else {
+        const result = await w.merge(tip, head);
+        if (!result.tree) { recordConflict(co, ch, result.conflicts); continue; }
+        commit = await w.commit(result.tree, [tip, head], mergeMessage(co, ch), MERGE_IDENTITY);
+      }
+      landed.push({ ch, before: tip, commit });
+      tip = commit;
+    } catch (e: any) {
+      await retryMerge(co, [id], e);
+    }
+  }
+  if (!landed.length) return;
+  if (co.checks && tip !== main) {
+    try {
+      ({ landed, tip } = await co.checkBatch(w, main, landed));
+    } catch (e: any) {
+      // The runner itself failed (not the tests): try again shortly.
+      return retryMerge(co, landed.map((l) => l.ch.id), e);
+    }
+    if (!landed.length) return;
+  }
+  try {
+    if (tip !== main) await w.push(mainW, tip);
+  } catch (e: any) {
+    return retryMerge(co, landed.map((l) => l.ch.id), e);
+  }
+  // Main has moved: record every landed change before anything else can go wrong. Files and the
+  // rest come after, so a cut-off here leaves records that say merged, not "merging" forever.
+  let version = co.mainVersion;
+  const versions = landed.map(({ before, commit }) => (commit !== before ? ++version : version));
+  for (const [n, { ch, before, commit }] of landed.entries()) markMerged(co, ch, before, commit, versions[n], true);
+  for (const [n, { ch, before, commit }] of landed.entries()) {
+    const files = await w.changes(before, commit);
+    const unreviewed = co.skipsReview(ch.files) && !co.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? LIMIT 1", ch.id).toArray().length;
+    await afterMerged(co, ch, commit, versions[n], files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
+  }
+  // Why each change landed travels with the repository, as git notes on main.
+  const notes = landed.filter((l) => l.commit !== l.before).map(({ ch, commit }) => ({ id: ch.id as number, oid: commit }));
+  co.notesChain = co.notesChain.then(() => co.writeGitNotes(notes)).catch((e) => console.error("git notes", e));
+  co.waitUntil(co.notesChain);
+}
+
+/**
+ * The records that say a change landed, in one synchronous step (a Durable
+ * Object can't be cut off between these): the change, its task, its
+ * intents, its workspace, and main's version. Tasks that depend on it can
+ * be claimed from here on.
+ */
+export function markMerged(co: Coord, ch: any, before: string, commit: string, version: number, advanceMain: boolean) {
+  const t = Date.now();
+  co.sql.exec("UPDATE changes SET status = 'merged', merged_commit = ?, merged_version = ?, merged_before = ?, updated_at = ? WHERE id = ?", commit, version, before, t, ch.id);
+  co.sql.exec("UPDATE tasks SET status = 'merged', updated_at = ? WHERE id = ?", t, ch.task_id);
+  co.sql.exec("UPDATE tasks SET status = 'merged', updated_at = ? WHERE winner = ?", t, ch.id);
+  for (const team of co.sql.exec("SELECT id FROM teams WHERE goal_task = ? AND status = 'active'", ch.task_id).toArray()) endTeam(co, team.id as number, ch.agent_id, `its goal, task #${ch.task_id}, landed`);
+  co.sql.exec("UPDATE intents SET released_at = ? WHERE task_id = ? AND released_at IS NULL", t, ch.task_id);
+  co.sql.exec("UPDATE workspaces SET status = 'merged', done_at = ? WHERE name = ?", t, ch.workspace);
+  co.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND status IN ('open','accepted')", t, ch.id);
+  co.setMeta(`merge_attempts:${ch.id}`, null);
+  if (advanceMain && version >= co.mainVersion) {
+    co.setMeta("main_version", String(version));
+    co.setMeta("main_head", commit);
+    co.readCache.mainMoved(co.mainRepo);
+  }
+  co.readCache.drop(ch.workspace);
+}
+
+/** What follows a landing: the event, memory, stale-workspace advice, unblocked tasks. */
+export async function afterMerged(co: Coord, ch: any, commit: string, version: number, files: FileChange[], data: Record<string, unknown>) {
+  co.emit("change.merged", { actor: ch.agent_id, change: ch.id, task: ch.task_id, data: { commit, version, files, ...data } });
+  await co.meter("changes", { add: 1 });
+  co.mirrorSoon();
+  // A tag git turned away earlier gets another try.
+  if (co.tagsPending("git")) co.waitUntil(co.serialTags(() => co.syncTags("git")).catch((e) => console.error("tags", e)));
+  if (files.some((f) => isTest(f.path))) co.mainTestsStale = true;
+  learn(co, ch.agent_id, "wrote", files, ch.symbols ?? {});
+  await co.notesFromContext(ch).catch((e) => console.error("notes", e));
+  adviseStale(co, ch.id, files.map((f) => f.path));
+  co.trust(`merge of #${ch.id}`, async (t) => {
+    const { flagged } = await t.merged(ch.agent_id, commit, `#${ch.id} ${ch.title ?? ""}`.trim(), files.map((f) => f.path));
+    co.setMeta("trust_last_merge", JSON.stringify({ change: ch.id, commit, stale: flagged.length }));
+    if (flagged.length) co.sql.exec("UPDATE trust_links SET status = 'stale', note = ? WHERE entry IN (SELECT value FROM json_each(?))", `#${ch.id}`, JSON.stringify(flagged));
+  });
+  unblockDependents(co, ch.task_id as number);
+  // Rebuild the repo skills index when a landing touched a guide or skill, so the next agent gets the new text.
+  if (files.some((f) => isRuleFile(f.path))) co.waitUntil(co.skillIndex().catch((e) => console.error("skills", e)));
+}
+
+/** Emit task.unblocked for tasks waiting on a completed code or deliverable task. */
+export function unblockDependents(co: Coord, completedTaskId: number) {
+  const unblocked = new Set<number>();
+  for (const r of co.sql.exec("SELECT id FROM tasks WHERE waits_for = ? AND status NOT IN ('merged','done','closed')", completedTaskId).toArray()) unblocked.add(r.id as number);
+  for (const r of co.sql.exec("SELECT id, depends_on FROM tasks WHERE status = 'open' AND depends_on != '[]'").toArray()) {
+    if (readIds(r.depends_on).includes(completedTaskId)) unblocked.add(r.id as number);
+  }
+  for (const id of unblocked) co.emit("task.unblocked", { task: id, data: { after: completedTaskId } });
+}
+
+/**
+ * Finish merges that were cut off: a change still "merging" with no merge
+ * running. Main is the truth. If main already contains the change's head,
+ * the change landed: record it, at the commit that brought it in. If not,
+ * it goes back in the queue. Runs from the alarm, and for an owner's
+ * "Check main and finish".
+ */
+export async function reconcileMerging(co: Coord, only?: number[], by?: Agent): Promise<{ id: number; outcome: string; commit?: string }[]> {
+  const stale = Date.now() - MERGE_STALL_MS;
+  // Open changes whose workspace is gone can never land: withdraw them rather than retry forever.
+  for (const r of co.sql.exec("SELECT c.id, c.workspace FROM changes c JOIN workspaces w ON w.name = c.workspace WHERE c.status NOT IN ('merged','closed','abandoned','merging') AND w.status = 'deleted'").toArray()) {
+    co.withdraw(r.id as number, null, `its workspace ${r.workspace} was deleted, so it can't land; push the work to a new task if it's still needed`);
+  }
+  const rows = only?.length
+    ? co.sql.exec("SELECT id FROM changes WHERE id IN (SELECT value FROM json_each(?)) AND status NOT IN ('closed','abandoned')", JSON.stringify(only)).toArray()
+    : co.sql.exec("SELECT id FROM changes WHERE status = 'merging' AND updated_at < ?", stale).toArray();
+  if (!rows.length) return [];
+  const out: { id: number; outcome: string; commit?: string }[] = [];
+  let w: Workspace;
+  try {
+    w = await openMain(co, "read", undefined, MERGE_HISTORY);
+  } catch (e) {
+    console.error("reconcile: can't read main", e);
+    return [];
+  }
+  const tip = (await w.head())!;
+  for (const r of rows) {
+    const ch = co.change(r.id as number);
+    if (ch.status === "merging" && isMergeLockActive(co.mergingSince)) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
+    let onMain = false;
+    // A change cut off after main moved landed in the last few commits: look that far back, not through
+    // all of history, which is what a "no" (the usual answer) would otherwise fetch.
+    try { onMain = !!ch.head && (await w.isAncestor(ch.head, tip, RECONCILE_HISTORY)); } catch { onMain = false; /* main never received the commit */ }
+    if (!onMain) {
+      if (ch.status === "merging") {
+        // Count it like any failed attempt: a merge that is cut off every time (checks that outlast
+        // the alarm, say) otherwise loops forever, paying for a machine each round.
+        // A cut-off is the queue's trouble (the object ran out of memory or was restarted), not the change's:
+        // count it like any failed attempt, which slows the retries down past MERGE_ATTEMPTS, and keep the approval.
+        const attempts = countMergeFailure(co, ch, "the merge was cut off before main moved; trying again", true);
+        await co.armAlarm(Date.now() + mergeRetryDelay(attempts));
+      }
+      out.push({ id: ch.id, outcome: ch.status === "merging" ? "requeued" : "not on main" });
+      continue;
+    }
+    // The commit that brought the change in: the queue's merge commit with the head as a later
+    // parent, or the head itself when main fast-forwarded to it. Main's first-parent line can't
+    // say: a later workspace merge may have fast-forwarded main past the queue's merge commit.
+    const history = await w.log(tip, 1000);
+    const merge = history.find((c) => c.message.startsWith(`Merge change #${ch.id}:`) && c.parents.slice(1).includes(ch.head))
+      ?? history.find((c) => c.parents.slice(1).includes(ch.head));
+    const landing: string = merge?.oid ?? ch.head;
+    const before: string | null = merge ? merge.parents[0] : ((await w.parents(ch.head))[0] ?? null);
+    // Already merged (an owner asked again): only correct where it says it landed.
+    if (ch.status === "merged") {
+      if (ch.merged_commit !== landing) co.sql.exec("UPDATE changes SET merged_commit = ?, merged_before = ? WHERE id = ?", landing, before, ch.id);
+      out.push({ id: ch.id, outcome: ch.merged_commit !== landing ? "corrected" : "already merged", commit: landing });
+      continue;
+    }
+    const same = co.sql.exec("SELECT merged_version FROM changes WHERE merged_commit = ? AND status = 'merged' AND id != ? LIMIT 1", landing, ch.id).toArray()[0];
+    const prior = co.sql.exec("SELECT MAX(merged_version) AS v FROM changes WHERE status = 'merged' AND updated_at <= ?", ch.updated_at).one().v as number | null;
+    // Versions count main's moves; one cut off mid-merge never got its number, so it shares its neighbour's.
+    const version = (same?.merged_version as number | undefined) ?? (prior ?? 0) + 1;
+    markMerged(co, ch, before ?? landing, landing, version, false);
+    const files = await w.changes(before, landing).catch(() => ch.files as FileChange[]);
+    await afterMerged(co, ch, landing, version, files, { reconciled: true, by: by?.name ?? "Mergery" });
+    co.emit("merge.reconciled", { actor: by?.id ?? null, change: ch.id, task: ch.task_id, data: { commit: landing, version, why: `main already contained the change's head ${String(ch.head).slice(0, 7)}; its merge had been cut off` } });
+    out.push({ id: ch.id, outcome: "merged", commit: landing });
+  }
+  return out;
+}
+
+export function mergeMessage(co: Coord, ch: any) {
+  return `Merge change #${ch.id}: ${ch.title}\n\nTask #${ch.task_id}, by ${co.agentName(ch.agent_id)}.\n\n${ch.summary ?? ""}`.trim();
+}
+
+export async function retryMerge(co: Coord, ids: number[], e: any) {
+  if (e instanceof CheckBudgetError) {
+    // Out of check minutes for today: hold the queue until tomorrow (UTC), and say so once.
+    for (const id of ids) co.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", e.until, id);
+    if (co.meta("checks_budget_hit") !== String(e.until)) {
+      co.setMeta("checks_budget_hit", String(e.until));
+      co.emit("checks.budget", { data: { minutes: e.minutes, until: e.until, waiting: ids, advice: e.message } });
+    }
+    return;
+  }
+  console.error("merge failed", e);
+  const error = String(e?.message ?? e);
+  for (const id of ids) {
+    const ch = co.change(id);
+    // The workspace is gone: no retry can bring it back.
+    const ws = co.sql.exec("SELECT status FROM workspaces WHERE name = ?", ch.workspace).toArray()[0];
+    if (ws?.status === "deleted" || (/repository not found/i.test(error) && error.includes(ch.workspace))) {
+      co.withdraw(id, null, `its workspace ${ch.workspace} no longer exists, so it can't land (${error})`);
+      continue;
+    }
+    countMergeFailure(co, ch, error);
+  }
+}
+
+/**
+ * A merge attempt failed for the queue's own reasons: put the change back
+ * in the queue, approval and all, a little later each time (5 s, 10 s, 20 s,
+ * … up to 5 minutes). From MERGE_ATTEMPTS on it is tried every
+ * MERGE_SLOW_RETRY_MS, and merge.stalled tells people and the author once,
+ * since retrying alone isn't fixing it. Returns the attempt's number.
+ */
+export function countMergeFailure(co: Coord, ch: any, error: string, reconciled = false): number {
+  const attempts = Number(co.meta(`merge_attempts:${ch.id}`) ?? 0) + 1;
+  co.setMeta(`merge_attempts:${ch.id}`, String(attempts));
+  const wait = mergeRetryDelay(attempts);
+  co.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now() + wait, ch.id);
+  co.emit("merge.retry", { change: ch.id, task: ch.task_id, data: { error, ...(reconciled ? { reconciled } : {}), attempt: attempts, of: MERGE_ATTEMPTS, retryIn: wait } });
+  if (attempts === MERGE_ATTEMPTS) {
+    co.emit("merge.stalled", { change: ch.id, task: ch.task_id, to: ch.agent_id, data: { error, attempts, retryEveryMinutes: MERGE_SLOW_RETRY_MS / 60_000,
+      advice: `Merging failed ${attempts} times for reasons outside the change (${error}). It keeps its approval and stays queued, tried again every ${MERGE_SLOW_RETRY_MS / 60_000} minutes. Nothing to fix in the change; withdraw_change if it's no longer needed.` } });
+  }
+  return attempts;
+}
+
+/** Main moved: tell every other active agent whose work touches what landed. */
+export function adviseStale(co: Coord, mergedChange: number, paths: string[]) {
+  const intents = co.activeIntents();
+  const notified = new Set<string>();
+  for (const i of intents) {
+    const hit = paths.filter((p) => i.paths.some((pat: string) => matches(pat, p)));
+    if (!hit.length || notified.has(i.agent_id)) continue;
+    notified.add(i.agent_id);
+    co.emit("workspace.stale", { to: i.agent_id, task: i.task_id, change: mergedChange, data: { paths: hit, advice: "Main changed files you are working on. Call sync_workspace to merge main into your workspace now, while the gap is small." } });
+  }
+}
+
+/** Attach to each conflict the merged changes (since `sinceVersion`) that touched the same file. */
+export function explain(co: Coord, conflicts: FileConflict[], sinceVersion: number) {
+  const causes = co.sql.exec("SELECT id, task_id, agent_id, title, summary, files FROM changes WHERE status = 'merged' AND merged_version > ?", sinceVersion).toArray();
+  return conflicts.map((c) => ({
+    ...c,
+    causedBy: causes
+      .filter((x) => (JSON.parse(x.files as string) as FileChange[]).some((f) => f.path === c.path))
+      .map((x) => ({ change: x.id as number, task: x.task_id, agent: x.agent_id, agentName: co.agentName(x.agent_id as string), title: x.title, summary: x.summary })),
+  }));
+}
+
+export function recordConflict(co: Coord, ch: any, conflicts: FileConflict[]) {
+  const explained = explain(co, conflicts, ch.base_version ?? 0);
+  co.sql.exec("UPDATE changes SET status = 'conflict', conflicts = ?, updated_at = ? WHERE id = ?", JSON.stringify(explained), Date.now(), ch.id);
+  co.sql.exec("UPDATE tasks SET status = 'conflict', updated_at = ? WHERE id = ?", Date.now(), ch.task_id);
+  co.emit("change.conflict", {
+    change: ch.id, task: ch.task_id, to: ch.agent_id,
+    data: { conflicts: explained.map((c) => ({ path: c.path, kind: c.kind, hunks: c.hunks.length, causedBy: c.causedBy.map((x) => `#${x.change} ${x.title} (${x.agentName})`) })), advice: "Call sync_workspace to see the conflicting hunks, then call it again with resolutions." },
+  });
+}
+
+/**
+ * Merge main into a task's workspace. Without resolutions this reports
+ * conflicts (with base/ours/theirs hunks and the change that caused each).
+ * With resolutions, it writes the merge commit to the workspace and, if the
+ * task has a change in flight, puts it back in line.
+ */
+export async function sync(co: Coord, actor: Agent, target: { taskId?: number; changeId?: number }, resolutions?: Record<string, string | null>) {
+  const open = target.taskId ? co.sql.exec("SELECT id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", target.taskId).toArray()[0] : undefined;
+  const ch = target.changeId ? co.change(target.changeId) : open ? co.change(open.id as number) : null;
+  if (ch?.status === "merging") throw new HttpError(409, "this change is being merged right now; wait for the result");
+  const taskId = ch?.task_id ?? target.taskId!;
+  const task = co.task(taskId);
+  if (task.assignee !== actor.id && actor.id !== "admin") throw new HttpError(403, "not your task");
+  if (!task.workspace) throw new HttpError(400, "task has no workspace yet; claim it first");
+  const wsRow = co.sql.exec("SELECT * FROM workspaces WHERE name = ?", task.workspace).one() as any;
+  const wsRemote = remote(co, task.workspace, await token(co, task.workspace, "write"));
+  const w = await Workspace.open(wsRemote, "main", seed(co), MERGE_HISTORY);
+  const ours = (await w.head())!;
+  const main = await w.fetchFrom("main", await mainRemote(co, "read"), "main", MERGE_HISTORY);
+  if (await w.isAncestor(main, ours)) return { status: "up-to-date", head: ours };
+  const result = await w.merge(ours, main, resolutions ?? {});
+  if (!result.tree) {
+    const conflicts = explain(co, result.conflicts, wsRow.base_version ?? 0);
+    if (!resolutions) {
+      co.emit("workspace.conflict", {
+        actor: actor.id, task: taskId, change: ch?.id ?? null, to: task.assignee,
+        data: { conflicts: conflicts.map((c) => ({ path: c.path, kind: c.kind, hunks: c.hunks.length, causedBy: c.causedBy.map((x) => `#${x.change} ${x.title} (${x.agentName})`) })) },
+      });
+    }
+    return {
+      status: "conflict",
+      conflicts,
+      instructions: "For each path, write the full merged file content and call again with resolutions: { path: content }. Use null to delete a file.",
+    };
+  }
+  const author = actor.id === "admin" ? { name: "admin", email: "admin@mergery.dev" } : { name: actor.name, email: `${actor.id}@agents.mergery.dev` };
+  const commit = await w.commit(result.tree, [ours, main], `Merge main into workspace${resolutions ? " (conflicts resolved)" : ""}`, author);
+  co.setMeta(`pushed:${task.workspace}`, commit);
+  await w.push(wsRemote, commit);
+  co.sql.exec("UPDATE workspaces SET base_commit = ?, base_version = ? WHERE name = ?", main, co.mainVersion, task.workspace);
+  co.emit("workspace.synced", { actor: actor.id, change: ch?.id ?? null, task: taskId, data: { commit, resolved: Object.keys(resolutions ?? {}) } });
+  if (ch && !["merged", "merging"].includes(co.change(ch.id).status)) {
+    co.sql.exec("UPDATE changes SET base_version = ? WHERE id = ?", co.mainVersion, ch.id);
+    co.sql.exec("UPDATE tasks SET status = 'in_review' WHERE id = ?", taskId);
+    const owner = actor.id === "admin" ? { id: ch.agent_id, name: co.agentName(ch.agent_id)!, role: "builder" as Role } : actor;
+    await co.updateChange(owner, ch.id, { summary: ch.summary });
+  }
+  return { status: "synced", head: commit, change: ch ? co.change(ch.id) : null };
+}

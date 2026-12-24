@@ -14,7 +14,7 @@ each split follows.
 | `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
 | `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
 
-Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events). Pure helpers with no storage stay where they
+Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events), `merge.ts` (the merge queue: passes, retries, conflicts, reconcile, sync, what happens on landing). Pure helpers with no storage stay where they
 were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 `src/coordinator/` is the part that touched `this`.
 
@@ -26,7 +26,8 @@ service (task 118) replaces this seam, so new code that needs a checkout or a
 token goes through these functions, not `Workspace.open` or `co.store` directly.
 The merge queue, the mirror and checks move next to it, each in its own module,
 and call git only through `git.ts`. `commits()` stays in the class (a hot spot)
-but reads through `readCommits`.
+but reads through `readCommits`. `alarm()` stays too and calls `mergeBatch` and
+`reconcileMerging`.
 
 ## Rules
 
