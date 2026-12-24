@@ -21,6 +21,7 @@ import { VERSION_PREFIX, assetVersion, serveVersioned } from "./assets";
 import { INBOX_REFRESH_MS, inboxView, type InboxDigest } from "./inboxes";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
+export { GitService } from "./gitservice";
 
 const PROJECT_NAME = /^[a-z0-9][a-z0-9-]{1,40}$/;
 
