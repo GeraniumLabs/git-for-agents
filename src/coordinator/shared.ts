@@ -14,6 +14,14 @@ export const aliveAt = (lastSeen: unknown, busyUntil: unknown, now = Date.now())
 /** How long an unacknowledged directive keeps nagging the agents it went to. */
 export const DIRECTIVE_TTL = 7 * 24 * 3600_000;
 
+/**
+ * Task priority: which open task to take first. It orders the board and the
+ * work list, and nothing else: it never puts a task in front of a person.
+ * Agents may file or raise a task to high; only people set urgent.
+ */
+export const PRIORITIES = ["urgent", "high", "normal"] as const;
+export type Priority = (typeof PRIORITIES)[number];
+
 /** SQL rank for ORDER BY: urgent first, then high, then normal. */
 export const PRIORITY_RANK = (col = "priority") => `CASE ${col} WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END`;
 export const since = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))}m` : ms < 86400_000 ? `${Math.round(ms / 3600_000)}h` : `${Math.round(ms / 86400_000)}d`);
@@ -65,5 +73,18 @@ export function parseLimits(x: any): AgentLimits {
   }
   const unknown = Object.keys(x).filter((k) => !["paths", "changesPerDay", "checkMinutesPerDay"].includes(k));
   if (unknown.length) throw new HttpError(400, `unknown limit ${unknown.join(", ")}; use paths, changesPerDay, checkMinutesPerDay`);
+  return out;
+}
+
+/** How long the git tokens handed out with a claim last, in seconds. */
+export const TOKEN_TTL = 6 * 3600;
+
+/** {path: why} from either {path: why} or [{path, why}]; reasons cut to 300 characters. */
+export function explanationsOf(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  const add = (p: unknown, why: unknown) => { if (typeof p === "string" && p.trim() && typeof why === "string" && why.trim()) out[p.trim()] = why.trim().slice(0, 300); };
+  if (Array.isArray(v)) for (const x of v) add(x?.path, x?.why ?? x?.reason);
+  else if (v && typeof v === "object") for (const [p, why] of Object.entries(v)) add(p, why);
+  if (Object.keys(out).length > 200) throw new HttpError(400, "explain at most 200 files");
   return out;
 }

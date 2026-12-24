@@ -16,7 +16,7 @@ import { subscribePushes, unsubscribe, type Push } from "./events";
 import type { Env } from "./env";
 import { rankReviewers, checkIntent, DEFAULT_DELEGATE, decideApproval, decideDispute, decideFlagged, decideQuestion, normalizeOptions, type DelegateConfig, type Judge, type ProjectContext } from "./delegate";
 import { PRESENT_MS, sameQuestion, similarity, type Decision } from "./memory";
-import { GONE_MS, RELEASE_MS, byName, canTakeOver, nextRelease, releaseNow, type Holding } from "./presence";
+import { GONE_MS, RELEASE_MS, byName, nextRelease, releaseNow, type Holding } from "./presence";
 import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
 import { zip } from "./zip";
 import { FilesShapeError, normalizeFiles } from "./files";
@@ -42,37 +42,28 @@ import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, sign
 import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, currentFirst, markFor, parseSpaceUrl, sourcesFor, titleFor, type TrustEntryStatus, type TrustMark } from "./trust";
-import { TaskListError, keepIds, parseIds, readIds } from "./tasklists";
-import { DIFFICULTIES, type Difficulty, difficultyFilter, difficultyMatches, parseDifficulty } from "./difficulty";
+import { keepIds, readIds } from "./tasklists";
+import { type Difficulty, difficultyFilter, difficultyMatches } from "./difficulty";
 import { reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
-import { aliveAt, DELEGATE_ID, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
-import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { aliveAt, DELEGATE_ID, explanationsOf, PRIORITIES, type Priority, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
+import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
+import { checkDifficulty, checkPriority, claim, declareIntent, refreshUndeclared, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
 import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
 
-const TOKEN_TTL = 6 * 3600;
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
 export const AGENT_HEADER = "x-loom-agent";
 /** Set by the Worker (never by a client) beside x-loom-user: a person's MCP client acting as their agent, by this name. */
 export const PERSON_AGENT_HEADER = "x-loom-person-agent";
 /** How many named agents one key may carry. */
 const MAX_UNDER_KEY = 200;
-/** {path: why} from either {path: why} or [{path, why}]; reasons cut to 300 characters. */
-function explanationsOf(v: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  const add = (p: unknown, why: unknown) => { if (typeof p === "string" && p.trim() && typeof why === "string" && why.trim()) out[p.trim()] = why.trim().slice(0, 300); };
-  if (Array.isArray(v)) for (const x of v) add(x?.path, x?.why ?? x?.reason);
-  else if (v && typeof v === "object") for (const [p, why] of Object.entries(v)) add(p, why);
-  if (Object.keys(out).length > 200) throw new HttpError(400, "explain at most 200 files");
-  return out;
-}
 
 /** The longest an agent can say it is busy for in one heartbeat. */
 const BUSY_MAX_MIN = 120;
@@ -154,13 +145,6 @@ const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
 const CHATTER_LIMIT = 20;
-/**
- * Task priority: which open task to take first. It orders the board and the
- * work list, and nothing else: it never puts a task in front of a person.
- * Agents may file or raise a task to high; only people set urgent.
- */
-export const PRIORITIES = ["urgent", "high", "normal"] as const;
-export type Priority = (typeof PRIORITIES)[number];
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 const MERGE_BATCH = 4;
@@ -633,7 +617,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const p = this.meta("placement");
     return p && p in PLACEMENTS ? (p as Placement) : null;
   }
-  private get store(): RepoStore {
+  /** ctx.waitUntil for modules: ctx is protected on DurableObject, so they can't reach it. */
+  waitUntil(p: Promise<unknown>) { this.ctx.waitUntil(p); }
+  get store(): RepoStore {
     return (this.repos ??= makeStore(this.env, this.jurisdiction));
   }
   private get readCache(): ReadCache {
@@ -655,7 +641,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   get context(): R2Bucket {
     return contextBucket(this.env, this.jurisdiction);
   }
-  private get mainRepo(): string {
+  get mainRepo(): string {
     return this.meta("main_repo")!;
   }
   get mainVersion(): number {
@@ -1064,7 +1050,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private remote(repo: string, token: string): Remote {
     return { url: this.remoteUrl(repo), token };
   }
-  private remoteUrl(repo: string): string {
+  remoteUrl(repo: string): string {
     return this.meta(`remote:${repo}`) ?? "";
   }
   /** Short-lived tokens for Mergery's own git operations, reused while fresh. */
@@ -1142,7 +1128,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       explained: c.explained ? JSON.parse(c.explained as string) : {},
     } as any;
   }
-  private activeIntents(excludeAgent?: string) {
+  activeIntents(excludeAgent?: string) {
     return this.sql
       .exec("SELECT * FROM intents WHERE released_at IS NULL")
       .toArray()
@@ -1775,16 +1761,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "teams" && b && c === "members" && d && m === "DELETE") return json(leaveTeam(this, actor, Number(b), decodeURIComponent(d), url.searchParams.get("note")));
     if (a === "tasks" && b && c === "team" && m === "POST") return json(setTaskTeam(this, actor, Number(b), body.team ?? null));
-    if (a === "tasks" && b && c === "claim") return json(await this.claim(actor, Number(b)));
-    if (a === "tasks" && b && c === "release") return json(this.releaseTask(actor, Number(b), body.reason));
+    if (a === "tasks" && b && c === "claim") return json(await claim(this, actor, Number(b)));
+    if (a === "tasks" && b && c === "release") return json(releaseTask(this, actor, Number(b), body.reason));
     if (a === "tasks" && b && c === "deliverables" && !d && m === "POST") return json(this.submitDeliverable(actor, Number(b), body));
     if (a === "tasks" && b && c === "deliverables" && d === "review" && m === "POST") return this.reviewDeliverable(actor, Number(b), body);
     if (a === "tasks" && b && c === "deliverables" && d && parts[4] === "review" && m === "POST") return this.reviewDeliverable(actor, Number(b), { ...body, revision: Number(d) });
-    if (a === "tasks" && b && c === "priority" && m === "POST") return json(this.setPriority(actor, Number(b), body.priority, body.note));
-    if (a === "tasks" && b && c === "difficulty" && m === "POST") return json(this.setDifficulty(actor, Number(b), body.difficulty, body.note));
-    if (a === "tasks" && b && c === "dependencies" && m === "POST") return json(this.setDependencies(actor, Number(b), body.dependsOn));
-    if (a === "intents" && !b && m === "POST") return json(await this.declareIntent(actor, body));
-    if (a === "intents" && b && m === "DELETE") return json(this.releaseIntent(actor, Number(b)));
+    if (a === "tasks" && b && c === "priority" && m === "POST") return json(setPriority(this, actor, Number(b), body.priority, body.note));
+    if (a === "tasks" && b && c === "difficulty" && m === "POST") return json(setDifficulty(this, actor, Number(b), body.difficulty, body.note));
+    if (a === "tasks" && b && c === "dependencies" && m === "POST") return json(setDependencies(this, actor, Number(b), body.dependsOn));
+    if (a === "intents" && !b && m === "POST") return json(await declareIntent(this, actor, body));
+    if (a === "intents" && b && m === "DELETE") return json(releaseIntent(this, actor, Number(b)));
     if (a === "workspaces" && b && c === "commit") return json(await this.commitToWorkspace(actor, b, body));
     if (a === "changes" && !b && m === "POST") return json(await this.submitChange(actor, body));
     if (a === "changes" && b && c === "reviewers" && d === "respond" && m === "POST") return json(this.respondToReview(actor, Number(b), body));
@@ -1957,16 +1943,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What this project may use: from its owner's plan, or the server's limits. */
   get limits() { return projectLimits(this.env, this.meta("plan")); }
 
-  // ── tasks and workspaces ─────────────────────────────────────────────────
-
+  // ── tasks, claims and intents: in src/coordinator/tasks.ts; createTask and memberOrAgent stay here ──
   createTask(actor: Agent, body: { title: string; description?: string; dependsOn?: unknown; parent?: number; related?: unknown; attempts?: number; assignee?: string | null; priority?: string; difficulty?: string | null; team?: unknown; kind?: unknown }) {
     if (!body.title) throw new HttpError(400, "title is required");
     let kind: "code" | "deliverable";
     try { kind = parseTaskKind(body.kind); } catch (e) { throw new HttpError(400, (e as Error).message); }
-    const priority = this.checkPriority(actor, body.priority ?? "normal");
-    const difficulty = this.checkDifficulty(body.difficulty);
-    const dependsOn = this.taskIds("dependsOn", body.dependsOn);
-    const related = this.taskIds("related", body.related);
+    const priority = checkPriority(this, actor, body.priority ?? "normal");
+    const difficulty = checkDifficulty(this, body.difficulty);
+    const dependsOn = taskIds(this, "dependsOn", body.dependsOn);
+    const related = taskIds(this, "related", body.related);
     const parentTask = body.parent ? this.task(body.parent) : null;
     // A team's task: named, or a sub-task of one of the team's tasks (filing under the goal is how a lead breaks it down).
     let team: number | null;
@@ -2007,311 +1992,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ...this.task(id), attemptTasks: attempts > 1 ? this.contestAttempts(id).map((t) => t.id) : undefined };
   }
 
-  /** Task ids from a request field: a list of ids of tasks on this board, or a 400 saying what's wrong. */
-  private taskIds(field: string, value: unknown, self?: number): number[] {
-    let ids: number[];
-    try {
-      ids = parseIds(field, value);
-    } catch (e) {
-      if (e instanceof TaskListError) throw new HttpError(400, e.message);
-      throw e;
-    }
-    if (self && ids.includes(self)) throw new HttpError(400, `task ${self} can't be in its own ${field}`);
-    const missing = ids.filter((id) => !this.sql.exec("SELECT 1 FROM tasks WHERE id = ?", id).toArray().length);
-    if (missing.length) throw new HttpError(400, `${field}: no task ${missing.map((id) => `#${id}`).join(", ")} on this board`);
-    return ids;
-  }
-
-  /**
-   * Replace the tasks a task waits on. An empty list clears them. Refuses a
-   * list that would make the task wait on itself, directly or through others,
-   * and tasks that already landed or were closed. A contest's attempts follow
-   * the contest.
-   */
-  private setDependencies(actor: Agent, taskId: number, value: unknown) {
-    const task = this.task(taskId);
-    if (task.status === "merged" || task.status === "done" || task.status === "closed") throw new HttpError(409, `task ${taskId} is ${task.status}; its dependencies no longer matter`);
-    const id = task.attempt && task.parent ? task.parent : taskId;
-    const deps = this.taskIds("dependsOn", value, id);
-    // A cycle: some dependency already waits, through others, on this task.
-    const seen = new Set<number>();
-    const stack = [...deps];
-    while (stack.length) {
-      const d = stack.pop()!;
-      if (d === id) throw new HttpError(400, `that would make task ${id} wait on itself through its dependencies`);
-      if (seen.has(d)) continue;
-      seen.add(d);
-      const row = this.sql.exec("SELECT depends_on FROM tasks WHERE id = ?", d).toArray()[0];
-      if (row) stack.push(...readIds(row.depends_on));
-    }
-    const was = readIds(this.sql.exec("SELECT depends_on FROM tasks WHERE id = ?", id).one().depends_on);
-    this.sql.exec("UPDATE tasks SET depends_on = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", JSON.stringify(deps), Date.now(), id, id);
-    this.emit("task.dependencies", { actor: actor.id, task: id, to: null, data: { dependsOn: deps, was } });
-    return this.task(taskId);
-  }
-
-  /** A valid priority this actor may set: people (and their stand-ins) any, agents normal or high. */
-  private checkPriority(actor: Agent, value: unknown): Priority {
-    const p = String(value ?? "").trim().toLowerCase();
-    if (!(PRIORITIES as readonly string[]).includes(p)) throw new HttpError(400, `priority is one of ${PRIORITIES.join(", ")}`);
-    if (p === "urgent" && actor.role !== "human") throw new HttpError(403, "only people mark a task urgent; file it as high and say why in the description, or ask_humans");
-    return p as Priority;
-  }
-
-  /**
-   * Change a task's priority. It only reorders the board and the work list.
-   * Agents can raise a task to high (or back to normal), but can't touch one
-   * a person marked urgent. A contest's attempts follow the contest.
-   */
-  private setPriority(actor: Agent, taskId: number, value: unknown, note?: string) {
-    const task = this.task(taskId);
-    const priority = this.checkPriority(actor, value);
-    const was = (task.priority as Priority) ?? "normal";
-    if (was === "urgent" && actor.role !== "human") throw new HttpError(403, `task ${taskId} was marked urgent by a person; only people change that`);
-    if (was === priority) return { ...this.task(taskId), unchanged: true };
-    const id = task.attempt && task.parent ? task.parent : taskId;
-    this.sql.exec("UPDATE tasks SET priority = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", priority, Date.now(), id, id);
-    this.emit("task.prioritized", { actor: actor.id, task: id, to: null, data: { priority, was, ...(note ? { note: String(note).slice(0, 280) } : {}) } });
-    return this.task(taskId);
-  }
-
-  /** A difficulty from a request, or null (unrated); 400 for anything else. */
-  private checkDifficulty(value: unknown): Difficulty | null {
-    try {
-      return parseDifficulty(value);
-    } catch (e) {
-      throw new HttpError(400, (e as Error).message);
-    }
-  }
-
-  /**
-   * Rate how hard a task is, or clear the rating with null. Any agent or
-   * person may: the agent that defined the task knows best, and a later one
-   * told to can rate it too. It orders nothing. A contest's attempts follow
-   * the contest.
-   */
-  private setDifficulty(actor: Agent, taskId: number, value: unknown, note?: string) {
-    const task = this.task(taskId);
-    if (value === undefined) throw new HttpError(400, `difficulty is required: one of ${DIFFICULTIES.join(", ")}, or null to clear it`);
-    const difficulty = this.checkDifficulty(value);
-    const was = (task.difficulty as Difficulty | null) ?? null;
-    if (was === difficulty) return { ...this.task(taskId), unchanged: true };
-    const id = task.attempt && task.parent ? task.parent : taskId;
-    this.sql.exec("UPDATE tasks SET difficulty = ?, updated_at = ? WHERE id = ? OR (parent = ? AND attempt = 1)", difficulty, Date.now(), id, id);
-    this.emit("task.rated", { actor: actor.id, task: id, to: null, data: { difficulty, was, ...(note ? { note: String(note).slice(0, 280) } : {}) } });
-    return this.task(taskId);
-  }
-
   /** An agent's or person's id from an id or name; 400 if there is nobody by that name. */
   memberOrAgent(idOrName: string): string {
     const id = this.resolveAgent(String(idOrName).trim());
     const row = this.sql.exec("SELECT paused FROM agents WHERE id = ?", id).toArray()[0];
     if (!row || id === DELEGATE_ID || row.paused === "removed from the project") throw new HttpError(400, `nobody called "${idOrName}" on this project`);
     return id;
-  }
-
-  private async claim(actor: Agent, taskId: number) {
-    let task = this.task(taskId);
-    if (task.attempts) {
-      // Claiming a contest claims one of its open attempts.
-      if (task.contest_status !== "open") throw new HttpError(409, `contest ${taskId} is decided`);
-      const mine = this.contestAttempts(taskId).find((t) => t.assignee === actor.id);
-      const open = mine ?? this.contestAttempts(taskId).find((t) => !t.assignee && t.status === "open");
-      if (!open) throw new HttpError(409, `every attempt at task ${taskId} is taken; compare_attempts and vote instead`);
-      taskId = open.id as number;
-      task = this.task(taskId);
-    }
-    if (task.attempt && this.contestAttempts(task.parent).some((t) => t.assignee === actor.id && t.id !== taskId)) throw new HttpError(409, `you already hold an attempt at task ${task.parent}; one attempt per agent`);
-    if (task.status === "closed") throw new HttpError(409, `task ${taskId} was closed`);
-    if (task.status === "merged" || task.status === "done") throw new HttpError(409, `task ${taskId} already landed; create a new task for follow-up work`);
-    if (task.kind === "deliverable" && task.status === "awaiting_review") throw new HttpError(409, `deliverable task ${taskId} is awaiting review; submit a new revision with submit_deliverable or wait for feedback`);
-    if (task.assignee !== actor.id) assertTeamMay(this, actor, task);
-    // Someone else holds it. A live holder keeps it; one that went quiet doesn't: its
-    // work stays in the workspace and its change, and both pass to whoever claims it.
-    // A person's assignment holds for a day, so an agent can't take a task meant for another.
-    if (task.assignee && task.assignee !== actor.id) {
-      const holder = this.sql.exec("SELECT last_seen, busy_until, busy, role FROM agents WHERE id = ?", task.assignee).toArray()[0];
-      if (holder && (holder.busy_until as number) > Date.now()) {
-        throw new HttpError(409, `task ${taskId} is held by ${this.agentName(task.assignee)}, who said it is busy (${holder.busy}) until ${new Date(holder.busy_until as number).toISOString()}`);
-      }
-      if (holder) holder.last_seen = aliveAt(holder.last_seen, holder.busy_until);
-      if ((holder?.role === "human" && task.status === "open") || !canTakeOver(task.status as string, holder ? holder.last_seen as number : null, Date.now(), PRESENT_MS)) {
-        throw new HttpError(409, task.status === "open"
-          ? `task ${taskId} was assigned to ${this.agentName(task.assignee)}; a person can reassign it`
-          : `task ${taskId} is held by ${this.agentName(task.assignee)}, seen ${since(Date.now() - (holder.last_seen as number))} ago; you can take it over once it has been quiet for ${PRESENT_MS / 60_000} minutes`);
-      }
-      // A team task whose holder went quiet goes to the team first; anyone else may take it once Mergery frees it.
-      if (task.team && actor.role !== "human" && !onTeam(this, actor.id, task.team) && holder && Date.now() - (holder.last_seen as number) <= RELEASE_MS
-        && this.sql.exec("SELECT 1 FROM teams WHERE id = ? AND status = 'active'", task.team).toArray().length) {
-        throw new HttpError(409, `task ${taskId} is team "${teamRow(this, task.team).name}"'s and ${this.agentName(task.assignee)} went quiet ${since(Date.now() - (holder.last_seen as number))} ago: the team takes it over first; anyone may claim it once it has been quiet for ${RELEASE_MS / 60_000} minutes`);
-      }
-      this.emit("task.reassigned", { actor: actor.id, task: taskId, to: task.assignee, data: { from: task.assignee, fromName: this.agentName(task.assignee), reason: `${this.agentName(task.assignee)} went quiet (last seen ${since(Date.now() - ((holder?.last_seen as number) ?? 0))} ago); ${actor.name} took it over` } });
-    }
-    for (const dep of task.depends_on as number[]) {
-      const d = this.task(dep);
-      if (d.status !== "merged" && d.status !== "done") {
-        const open = this.sql.exec("SELECT id, status FROM changes WHERE task_id = ? AND status NOT IN ('merged','closed','abandoned') ORDER BY id DESC LIMIT 1", dep).toArray()[0];
-        throw new HttpError(409, `task ${taskId} waits on task ${dep} (${d.status}${open ? `, change #${open.id} ${open.status}` : ""}); it opens once task ${dep} lands`);
-      }
-    }
-
-    // Hold the task before the first await, so two agents claiming at once can't both get it.
-    this.sql.exec("UPDATE tasks SET assignee = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), taskId);
-
-    // Non-code deliverable tasks skip workspace creation entirely.
-    if (task.kind === "deliverable") {
-      const now = Date.now();
-      this.sql.exec("UPDATE tasks SET assignee = ?, status = CASE WHEN status = 'open' THEN 'claimed' ELSE status END, updated_at = ? WHERE id = ?",
-        actor.id, now, taskId);
-      const origin = this.taskFrom(task, actor);
-      this.emit("task.claimed", { actor: actor.id, task: taskId, data: { workspace: null, resumed: task.status === "revision_requested", kind: "deliverable", from: origin.from, ...(actor.human ? { human: actor.human.login } : {}) } });
-      void this.armAlarm(now + RELEASE_MS + 1000);
-      return {
-        task: this.task(taskId),
-        workspace: null,
-        main: { name: this.mainRepo, remote: this.remoteUrl(this.mainRepo), token: null, note: "read-only: only the merge queue writes main" },
-        git: null,
-        context: null,
-        memory: await this.taskMemory(taskId, actor.id),
-        ...origin,
-      };
-    }
-
-    // Reuse the task's workspace if it has one (a handoff), else fork main.
-    let ws = task.workspace as string | null;
-    let resumed = !!ws;
-    if (!ws) {
-      ws = `${this.project}-t${taskId}-${randomId(3)}`;
-      const forked = await this.store.fork(this.mainRepo, ws, `Workspace for task ${taskId}: ${task.title}`).catch((e) => {
-        this.sql.exec("UPDATE tasks SET assignee = ? WHERE id = ? AND assignee = ?", task.assignee ?? null, taskId, actor.id);
-        throw e;
-      });
-      this.setMeta(`remote:${ws}`, forked.remote);
-      const head = this.meta("main_head");
-      this.sql.exec("INSERT INTO workspaces (name, task_id, agent_id, remote, base_commit, base_version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ws, taskId, actor.id, forked.remote, head, this.mainVersion, Date.now());
-      this.ctx.waitUntil(this.watchPushes(ws));
-    } else {
-      this.sql.exec("UPDATE workspaces SET agent_id = ? WHERE name = ?", actor.id, ws);
-    }
-    this.sql.exec("UPDATE tasks SET assignee = ?, workspace = ?, status = CASE WHEN status = 'open' THEN 'claimed' ELSE status END, updated_at = ? WHERE id = ?",
-      actor.id, ws, Date.now(), taskId);
-    // Move the previous holder's intents, and its open change, to the new holder.
-    this.sql.exec("UPDATE intents SET agent_id = ? WHERE task_id = ? AND released_at IS NULL", actor.id, taskId);
-    this.sql.exec("UPDATE changes SET agent_id = ? WHERE task_id = ? AND status NOT IN ('merged','abandoned') AND agent_id != ?", actor.id, taskId, actor.id);
-
-    const [wsToken, mainToken] = await Promise.all([
-      this.store.token(ws, "write", TOKEN_TTL),
-      this.store.token(this.mainRepo, "read", TOKEN_TTL),
-    ]);
-    const origin = this.taskFrom(task, actor);
-    this.emit("task.claimed", { actor: actor.id, task: taskId, data: { workspace: ws, resumed, from: origin.from, ...(actor.human ? { human: actor.human.login } : {}) } });
-    // Come back to let go of it if this agent stops calling.
-    void this.armAlarm(Date.now() + RELEASE_MS + 1000);
-    return {
-      task: this.task(taskId),
-      workspace: { name: ws, remote: this.remoteUrl(ws), token: wsToken },
-      main: { name: this.mainRepo, remote: this.remoteUrl(this.mainRepo), token: mainToken, note: "read-only: only the merge queue writes main" },
-      git: {
-        clone: `git -c http.extraHeader="Authorization: Bearer ${wsToken}" clone ${this.remoteUrl(ws)} work`,
-        pullMain: `git -c http.extraHeader="Authorization: Bearer ${mainToken}" pull --no-rebase ${this.remoteUrl(this.mainRepo)} main`,
-      },
-      context: resumed ? await this.handoff(taskId) : null,
-      memory: await this.taskMemory(taskId, actor.id),
-      skills: await this.skillsForTask(actor, taskId).catch((e) => { console.error("skills", e); return null; }),
-      // Whose task this is, and a note to ask first when it isn't from this agent's own person.
-      ...origin,
-    };
-  }
-
-  private releaseTask(actor: Agent, taskId: number, reason?: string) {
-    const task = this.task(taskId);
-    if (task.kind === "deliverable" && task.status === "awaiting_review" && actor.role !== "human" && actor.id !== "admin") {
-      throw new HttpError(409, `deliverable task ${taskId} is awaiting review; wait for review or submit a superseding revision`);
-    }
-    const now = Date.now();
-    if (task.kind === "deliverable") {
-      if (actor.role === "human" || actor.id === "admin") {
-        this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status IN ('claimed','revision_requested','awaiting_review') THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ?", now, now, taskId);
-      } else {
-        this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status IN ('claimed','revision_requested') THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ? AND assignee = ?", now, now, taskId, actor.id);
-      }
-    } else {
-      this.sql.exec("UPDATE tasks SET assignee = NULL, status = CASE WHEN status = 'claimed' THEN 'open' ELSE status END, team_since = CASE WHEN team IS NOT NULL THEN ? ELSE team_since END, updated_at = ? WHERE id = ? AND assignee = ?", now, now, taskId, actor.id);
-    }
-    this.emit("task.released", { actor: actor.id, task: taskId, data: { reason: reason ?? "" } });
-    return this.task(taskId);
-  }
-
-  // ── intents: say what you'll touch before you touch it ──────────────────
-
-  private async declareIntent(actor: Agent, body: { taskId?: number; paths: string[]; description?: string; reasons?: unknown }) {
-    let paths = (body.paths ?? []).map(normalizePattern).filter(Boolean);
-    if (!paths.length) throw new HttpError(400, "paths is required");
-    assertInScope(this, actor, paths, "declare an intent on", true);
-    body = { ...body, taskId: this.intentTask(actor, body) };
-    const reasons = explanationsOf(body.reasons);
-    // Declaring again for the same task widens the intent you already have, rather than stacking another.
-    const had = body.taskId != null ? this.sql.exec("SELECT * FROM intents WHERE agent_id = ? AND task_id = ? AND released_at IS NULL ORDER BY id DESC LIMIT 1", actor.id, body.taskId).toArray()[0] : undefined;
-    let id: number;
-    let added = paths;
-    if (had) {
-      const old: string[] = JSON.parse(had.paths as string);
-      added = paths.filter((p) => !old.includes(p));
-      paths = [...old, ...added];
-      const why = { ...(had.reasons ? JSON.parse(had.reasons as string) : {}), ...reasons };
-      this.sql.exec("UPDATE intents SET paths = ?, description = ?, reasons = ? WHERE id = ?", JSON.stringify(paths), body.description || (had.description as string) || "",
-        Object.keys(why).length ? JSON.stringify(why) : null, had.id);
-      id = had.id as number;
-      this.refreshUndeclared(body.taskId!);
-    } else {
-      id = this.sql
-        .exec("INSERT INTO intents (agent_id, task_id, paths, description, reasons, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-          actor.id, body.taskId ?? null, JSON.stringify(paths), body.description ?? "", Object.keys(reasons).length ? JSON.stringify(reasons) : null, Date.now())
-        .one().id as number;
-    }
-    // Attempts at the same contest overlap by design; that isn't a collision.
-    const siblings = new Set<number>(body.taskId && this.task(body.taskId).attempt ? this.contestAttempts(this.task(body.taskId).parent).map((t) => t.id as number) : []);
-    // Only what's new can newly collide: a widened intent doesn't warn others again about paths they already heard of.
-    const overlaps = this.activeIntents(actor.id)
-      .filter((i) => !siblings.has(i.task_id))
-      .map((i) => ({ intent: i.id, agent: i.agent_id, agentName: this.agentName(i.agent_id), task: i.task_id, description: i.description, paths: anyOverlap(added, i.paths) }))
-      .filter((o) => o.paths.length);
-    this.emit("intent.declared", { actor: actor.id, task: body.taskId, data: { intent: id, paths, description: body.description ?? "", ...(had ? { widened: true, added } : {}) } });
-    for (const o of overlaps) {
-      // Tell both sides, so they can split the work or agree on an order.
-      this.emit("collision.forecast", {
-        actor: actor.id, task: body.taskId, to: o.agent,
-        data: { paths: o.paths, mine: { agent: actor.id, task: body.taskId, description: body.description }, theirs: { agent: o.agent, task: o.task, description: o.description } },
-      });
-    }
-    // In-flight changes that already touch these paths are also worth knowing about.
-    const pending = this.sql.exec("SELECT id, agent_id, title, files FROM changes WHERE status IN ('review','queued','merging','conflict','changes_requested','checks_failed')").toArray()
-      .map((c) => ({ change: c.id, agent: c.agent_id, title: c.title, files: (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path).filter((f) => paths.some((p) => matches(p, f))) }))
-      .filter((c) => c.files.length && c.agent !== actor.id && !siblings.has(this.change(c.change as number).task_id));
-    const memory = await this.recall(actor, paths, body.taskId ?? null, body.description ?? "");
-    const advice = [
-      overlaps.length || pending.length ? "Another agent is working in these paths. Message them (send_message) to split the work, or narrow your intent." : "Clear: no one else has declared these paths.",
-      memory.decisions.length ? `The humans already decided ${memory.decisions.length} thing(s) here: follow them rather than asking again.` : "",
-      memory.notes.length ? `Agents left ${memory.notes.length} note(s) about these paths: read them, and rate_note the ones you can confirm or refute.` : "",
-      memory.consult.length ? `${memory.consult.map((c) => c.agentName).join(", ")} worked on these files before and is still around: consult them (consult_agent) if their reasons matter to you.` : "",
-    ].filter(Boolean).join(" ");
-    const outside = outsideTeamScope(this, actor, body.taskId ?? null, added);
-    const skills = await this.skillsForWork(actor, { paths, via: "declare_intent", task: body.taskId ?? null }).catch((e) => { console.error("skills", e); return null; });
-    return { intent: id, paths, ...(had ? { widened: true, added } : {}), overlaps, pendingChanges: pending, memory, ...(skills ? { skills } : {}), advice: skills?.entries.length ? `${advice} The repo's rules for these paths are under skills: follow them, beneath people's directives and decisions.` : advice, ...(outside ? { outsideTeamScope: outside } : {}) };
-  }
-
-  /** A task's open change re-checks which of its files are outside the intent, once the intent grew. */
-  private refreshUndeclared(taskId: number) {
-    for (const c of this.sql.exec("SELECT id, files, base_change_id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned','closed')", taskId).toArray()) {
-      this.sql.exec("UPDATE changes SET undeclared = ? WHERE id = ?", JSON.stringify(this.undeclared(taskId, JSON.parse(c.files as string), (c.base_change_id as number | null) ?? null)), c.id);
-    }
-  }
-
-  private releaseIntent(actor: Agent, id: number) {
-    this.sql.exec("UPDATE intents SET released_at = ? WHERE id = ? AND (agent_id = ? OR ? = 'admin')", Date.now(), id, actor.id, actor.id);
-    this.emit("intent.released", { actor: actor.id, data: { intent: id } });
-    return { ok: true };
   }
 
   // ── workspace writes over the API (for agents without a git client) ─────
@@ -2557,7 +2243,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   // ── push events: a git push to a workspace refreshes its change ──────────
 
   /** Subscribe to the workspace's pushes (see events.ts). Agents can still call update_change without it. */
-  private async watchPushes(ws: string) {
+  async watchPushes(ws: string) {
     try {
       const id = await subscribePushes(this.env, artifactsNamespace(this.env, this.jurisdiction), ws);
       if (id) this.sql.exec("UPDATE workspaces SET subscription = ? WHERE name = ?", id, ws);
@@ -2798,7 +2484,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * Agents leave it out (or spell it task_id); when they hold one task it can
    * only be that one, and when they hold several we ask rather than guess.
    */
-  private intentTask(actor: Agent, body: Record<string, any>): number | undefined {
+  intentTask(actor: Agent, body: Record<string, any>): number | undefined {
     const given = body.taskId ?? body.task_id ?? body.task;
     if (given != null && given !== "") {
       const id = Number(given);
@@ -2835,7 +2521,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Files a change touches that its task never declared an intent for (excluding parent stack files). Lockfiles and ignore lists don't need declaring. */
-  private undeclared(taskId: number, files: FileChange[], baseChangeId?: number | null): string[] {
+  undeclared(taskId: number, files: FileChange[], baseChangeId?: number | null): string[] {
     const declared = this.sql.exec("SELECT paths FROM intents WHERE task_id = ?", taskId).toArray().flatMap((r) => JSON.parse(r.paths as string) as string[]);
     const parentFiles: string[] = [];
     if (baseChangeId != null) {
@@ -3280,7 +2966,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return t ?? null;
   }
 
-  private contestAttempts(contestId: number) {
+  contestAttempts(contestId: number) {
     return this.sql.exec("SELECT * FROM tasks WHERE parent = ? AND attempt = 1 ORDER BY id", contestId).toArray();
   }
 
@@ -5113,7 +4799,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Guides and skills for some paths (an intent) and words (a task). */
-  private async skillsForWork(actor: Agent, work: { paths?: string[]; text?: string; via: string; task: number | null; review?: boolean; project?: boolean }) {
+  async skillsForWork(actor: Agent, work: { paths?: string[]; text?: string; via: string; task: number | null; review?: boolean; project?: boolean }) {
     if (actor.role === "human" || actor.id === "admin") return null;
     const index = await this.skillIndex();
     if (!index.entries.length) return null;
@@ -5127,7 +4813,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** At claim: skills the task's words pick, and guides and skills for the paths it names or its related tasks' changes touched. */
-  private async skillsForTask(actor: Agent, taskId: number) {
+  async skillsForTask(actor: Agent, taskId: number) {
     const task = this.task(taskId);
     const text = `${task.title ?? ""}\n${task.description ?? ""}`;
     const related = readIds((task as any).related ?? "[]").slice(0, 10);
@@ -5419,7 +5105,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const task = this.createTask(actor, { title: `Revert #${id}: ${ch.title}`, description: `Takes change #${id} (by ${this.agentName(ch.agent_id)}) back out of main.${reason ? `\n\nWhy: ${reason}` : ""}` }) as any;
     const taskId = (task.id ?? task.task?.id) as number;
     this.sql.exec("UPDATE tasks SET reverts = ? WHERE id = ?", id, taskId);
-    const claimed = await this.claim(actor, taskId);
+    const claimed = await claim(this, actor, taskId);
     if (!claimed.workspace) throw new HttpError(500, `revert task ${taskId} did not receive a workspace`);
     const ws = claimed.workspace.name;
     const remote = this.remote(ws, await this.token(ws, "write"));
@@ -6374,7 +6060,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   assign(actor: Agent, taskId: number, agentId: string | null, note?: string, relatedIn?: unknown) {
     const task = this.task(taskId);
     if (agentId) agentId = this.memberOrAgent(agentId);
-    const related = this.taskIds("related", relatedIn, taskId);
+    const related = taskIds(this, "related", relatedIn, taskId);
     if (related.length) this.sql.exec("UPDATE tasks SET related = ? WHERE id = ?", JSON.stringify([...new Set([...task.related, ...related])]), taskId);
     this.sql.exec("UPDATE tasks SET assignee = ?, status = CASE WHEN ? IS NULL AND status = 'claimed' THEN 'open' ELSE status END, updated_at = ? WHERE id = ?", agentId, agentId, Date.now(), taskId);
     if (task.workspace) this.sql.exec("UPDATE workspaces SET agent_id = ? WHERE name = ?", agentId, task.workspace);
@@ -7965,7 +7651,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Wake for whichever comes first: a queued merge retry or a review request deadline. */
-  private async armAlarm(at: number) {
+  async armAlarm(at: number) {
     const current = await this.ctx.storage.getAlarm();
     if (!current || current > at) await this.ctx.storage.setAlarm(at);
   }
@@ -8464,7 +8150,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * Memory for an agent about to work on some paths: decisions that apply,
    * earlier changes there, and who of those agents is still around to ask.
    */
-  private async recall(actor: Agent, paths: string[], taskId: number | null, text: string) {
+  async recall(actor: Agent, paths: string[], taskId: number | null, text: string) {
     await this.trustFresh();
     const marks = this.trustMarks();
     const decisions = this.withTrust("decision", this.relevantDecisions(paths, text), marks);
@@ -8495,7 +8181,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * (named by a human, or similar in wording), what they did, and what was
    * decided along the way.
    */
-  private async taskMemory(taskId: number, forAgent?: string) {
+  async taskMemory(taskId: number, forAgent?: string) {
     const task = this.task(taskId);
     const about = `${task.title} ${task.description ?? ""}`;
     const others = this.sql.exec("SELECT id, title, description FROM tasks WHERE id != ? AND id IN (SELECT task_id FROM changes)", taskId).toArray();
@@ -9168,7 +8854,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   get traceLimits() { return traceLimits(this.env, this.meta("plan")); }
 
-  private async handoff(taskId: number) {
+  async handoff(taskId: number) {
     const task = this.task(taskId);
     const changes = this.sql.exec("SELECT id FROM changes WHERE task_id = ? ORDER BY id", taskId).toArray();
     return {
