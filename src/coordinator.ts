@@ -58,7 +58,7 @@ import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView
 import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
-import { TOOL_USAGE_TABLE, ToolUsage, codeTool } from "./toolusage";
+import { TOOL_HEADER, TOOL_USAGE_TABLE, ToolUsage, codeTool, toolName } from "./toolusage";
 import { OverviewCoalescer } from "./overview";
 import { DigestPusher, digestMayLeave, dropDigest, INBOX_TABLES, inboxOf, inboxView, putDigest, type InboxDigest, type InboxItem } from "./inboxes";
 
@@ -596,7 +596,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async metered(req: Request, a: string, b: string | undefined, q: URLSearchParams, data: unknown): Promise<Response> {
     const body = JSON.stringify(data);
     const tool = codeTool(a, b, q);
-    if (tool) {
+    // A call from the MCP endpoint is counted under its tool's name in fetch() instead.
+    if (tool && !this.mcpTool(req)) {
       try {
         const who = await this.viewer(req);
         // Agents only: a person browsing the Code page is not an agent reading code.
@@ -604,6 +605,22 @@ export class ProjectCoordinator extends DurableObject<Env> {
       } catch {}
     }
     return new Response(body, { headers: { "content-type": "application/json" } });
+  }
+
+  /** The MCP tool behind an internal call from the MCP endpoint, or null. */
+  private mcpTool(req: Request): string | null {
+    const raw = req.headers.get(TOOL_HEADER);
+    return raw && new URL(req.url).hostname === "do" ? toolName(raw) || null : null;
+  }
+
+  /** Every MCP tool call adds the size of its answer to the agent's tool usage (task 146; sizes only). */
+  private async meterMcp(req: Request, res: Response) {
+    const tool = this.mcpTool(req);
+    if (!tool || !res.body) return;
+    try {
+      const who = await this.viewer(req);
+      if (who) this.toolUsage.record(who.id, tool, (await res.clone().text()).length);
+    } catch {}
   }
 
   /**
@@ -1106,6 +1123,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     try {
       await this.ensureMergingAlarm().catch((e) => console.error("ensureMergingAlarm", e));
       const res = await this.route(req);
+      await this.meterMcp(req, res);
       // What a stand-in did is on record as the person's, through it.
       const acted = this.standinActs.get(req);
       if (acted && res.ok) this.emit("standin.acted", { actor: acted.person, data: { standin: acted.id, name: acted.name, action: acted.action } });

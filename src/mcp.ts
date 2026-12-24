@@ -7,6 +7,8 @@
 type Call = ((method: string, path: string, body?: unknown) => Promise<any>) & {
   /** Directives the agent hasn't acknowledged, from the last response (Mergery sends them on every one). */
   directives?: () => { seq: number; from: string; body: string }[];
+  /** The tool being run, sent to the project so it can count the size of its answers (task 146). */
+  tool?: string;
 };
 /** The coordinator of a project (the endpoint's own, or the one a tool call names), called as the named agent under the key (or as the key's own agent). */
 type CallAs = (as: string | null, project: string | null) => Call;
@@ -801,6 +803,7 @@ async function handleOne(m: any, call: CallAs, opts: McpOptions): Promise<any> {
         const where = account ? (typeof project === "string" && project.trim() ? project.trim().toLowerCase() : opts.defaultProject ?? null) : null;
         if (account && !where) throw new Error("say which project: pass `project` (list_projects shows yours)");
         c = call(typeof as === "string" && as.trim() ? as.trim() : null, where);
+        c.tool = tool.name;
         const result = canonical(await tool.run(rest, c));
         return reply({ content: [...notice(c), { type: "text", text: JSON.stringify(result, null, 2) }, ...ignored(tool, rest)], ...structured(result) });
       } catch (e: any) {

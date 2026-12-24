@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { TOOL_USAGE_TABLE, ToolUsage, codeTool, median } from "../src/toolusage.ts";
+import { TOOL_USAGE_TABLE, ToolUsage, codeTool, median, toolName } from "../src/toolusage.ts";
+import { handleMcp } from "../src/mcp.ts";
 
 function fakeSql() {
   const db = new DatabaseSync(":memory:");
@@ -51,6 +52,32 @@ test("calls add up per task and tool, attributed to the agent's claimed task", (
   const rf = s.byTool.find((t) => t.tool === "read_file")!;
   assert.deepEqual([rf.calls, rf.bytes], [3, 14000]);
   assert.ok(s.byTool.some((t) => t.tool === "code_map"));
+});
+
+test("code tools are told apart from the rest of an agent's MCP traffic", () => {
+  const { db, sql } = fakeSql();
+  db.exec("INSERT INTO tasks VALUES (7, 'claimed', 'a1', 2)");
+  const u = new ToolUsage(sql);
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  u.record("a1", "read_file", 8000, undefined, now);
+  u.record("a1", "whoami", 2000, undefined, now);
+  u.record("a1", "get_change", 4000, undefined, now);
+  const s = u.summary(30, now);
+  assert.equal(s.perTask[0].tokens, 3500);
+  assert.equal(s.perTask[0].codeTokens, 2000);
+  assert.equal(s.medianCodeTokensPerTask, 2000);
+  assert.equal(s.codeTokens, 2000);
+  assert.equal(toolName("read_file; drop"), "read_filedrop");
+});
+
+test("the MCP endpoint names the tool on its call into the project", async () => {
+  const seen: (string | undefined)[] = [];
+  const req = new Request("https://x/mcp/p", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search_code", arguments: { query: "trim" } } }) });
+  await handleMcp(req, () => {
+    const c: any = async () => { seen.push(c.tool); return { results: [] }; };
+    return c;
+  });
+  assert.deepEqual(seen, ["search_code"]);
 });
 
 test("old days are dropped and fall outside the summary", () => {

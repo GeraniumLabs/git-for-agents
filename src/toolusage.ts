@@ -4,8 +4,21 @@
  * size to a row for that day, agent, task and tool. Nothing of the content is kept: only counts and bytes,
  * so the numbers can say whether the code-navigation work (tasks 143-145) cut tokens per task.
  *
+ * Every other MCP tool call is counted the same way: the MCP endpoint names the tool on its request to the
+ * project (TOOL_HEADER), and the project adds the size of its answer. So byTool covers all of an agent's MCP
+ * traffic, and codeTokens/medianCodeTokensPerTask the code tools alone.
+ *
  * GET /usage/tools?days=N reads it back: per tool and per task, with medians.
  */
+
+/** Set by the MCP endpoint on its calls into the project: which tool the agent called. Internal calls only. */
+export const TOOL_HEADER = "x-loom-tool";
+
+/** The code tools, whatever route they reach. */
+export const CODE_TOOLS = new Set(["list_files", "read_file", "code_map", "search_code", "find_symbol", "read_symbol"]);
+
+/** A tool name as sent on TOOL_HEADER, made safe to keep. */
+export const toolName = (s: string) => s.replace(/[^a-z0-9_]/gi, "").slice(0, 40);
 
 export const TOOL_USAGE_TABLE = `
   CREATE TABLE IF NOT EXISTS tool_usage (
@@ -59,7 +72,7 @@ export class ToolUsage {
     const rows = this.sql.exec("SELECT agent, task, tool, SUM(calls) AS calls, SUM(bytes) AS bytes FROM tool_usage WHERE day >= ? GROUP BY agent, task, tool", since).toArray()
       .map((r) => ({ agent: String(r.agent), task: Number(r.task), tool: String(r.tool), calls: Number(r.calls), bytes: Number(r.bytes) }));
     const tools = new Map<string, { calls: number; bytes: number; perCall: number[] }>();
-    const tasks = new Map<number, { agents: Set<string>; calls: number; bytes: number; byTool: Record<string, number> }>();
+    const tasks = new Map<number, { agents: Set<string>; calls: number; bytes: number; code: number; byTool: Record<string, number> }>();
     for (const r of rows) {
       const t = tools.get(r.tool) ?? { calls: 0, bytes: 0, perCall: [] };
       t.calls += r.calls;
@@ -67,7 +80,8 @@ export class ToolUsage {
       t.perCall.push(r.bytes / Math.max(1, r.calls));
       tools.set(r.tool, t);
       if (!r.task) continue;
-      const k = tasks.get(r.task) ?? { agents: new Set<string>(), calls: 0, bytes: 0, byTool: {} };
+      const k = tasks.get(r.task) ?? { agents: new Set<string>(), calls: 0, bytes: 0, code: 0, byTool: {} };
+      if (CODE_TOOLS.has(r.tool)) k.code += r.bytes;
       k.agents.add(r.agent);
       k.calls += r.calls;
       k.bytes += r.bytes;
@@ -75,12 +89,14 @@ export class ToolUsage {
       tasks.set(r.task, k);
     }
     const tok = (b: number) => Math.round(b / BYTES_PER_TOKEN);
-    const taskList = [...tasks.entries()].map(([task, k]) => ({ task, agents: k.agents.size, calls: k.calls, bytes: k.bytes, tokens: tok(k.bytes), byTool: k.byTool })).sort((x, y) => y.bytes - x.bytes);
+    const taskList = [...tasks.entries()].map(([task, k]) => ({ task, agents: k.agents.size, calls: k.calls, bytes: k.bytes, tokens: tok(k.bytes), codeTokens: tok(k.code), byTool: k.byTool })).sort((x, y) => y.bytes - x.bytes);
     return {
       since,
       bytesPerToken: BYTES_PER_TOKEN,
       tasks: taskList.length,
       medianTokensPerTask: tok(median(taskList.map((t) => t.bytes))),
+      medianCodeTokensPerTask: median(taskList.map((t) => t.codeTokens)),
+      codeTokens: tok([...tools.entries()].filter(([t]) => CODE_TOOLS.has(t)).reduce((n, [, t]) => n + t.bytes, 0)),
       byTool: [...tools.entries()].map(([tool, t]) => ({ tool, calls: t.calls, bytes: t.bytes, tokens: tok(t.bytes), tokensPerCall: tok(t.bytes / Math.max(1, t.calls)) })).sort((x, y) => y.bytes - x.bytes),
       perTask: taskList,
     };

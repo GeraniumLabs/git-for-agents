@@ -11,10 +11,11 @@ Two sources:
    the change modified, as main had it just before the change landed. Real agents also read files they don't
    change, so this is a floor. "Hunks only" is a projection from git, not a server call: each modified file's
    changed lines with 30 lines either side, which is roughly what ranged reads (task 145) could get to.
-2. **Live usage** (`src/toolusage.ts`): every code-tool answer adds its size, never its content, to a row per
-   day, agent, task and tool. `GET /api/projects/<project>/usage/tools?days=30` gives tokens per tool and per
-   task, with the median. People browsing the Code page aren't counted. It starts counting when it lands, so it
-   holds no history; compare a window before 143-145 land with one after.
+2. **Live usage** (`src/toolusage.ts`): every MCP tool answer, and every code-tool answer over REST, adds its
+   size, never its content, to a row per day, agent, task and tool. `GET /api/projects/<project>/usage/tools?days=30`
+   gives tokens per tool and per task, with medians for all tools and for the code tools alone. People
+   browsing the Code page aren't counted. It starts counting when it lands, so it holds no history; compare a
+   window before 143-145 land with one after.
 
 ## Baseline, Dec 24 2026 (main 22bee99, whole-file reads)
 
@@ -51,3 +52,37 @@ node scripts/measure-code-tokens.mjs --ranged   # once read_file takes startLine
 `--ranged` reads each modified file's hunks (±30 lines) instead of the whole file; if task 145 names the range
 arguments differently, change them in the script. After 143-145 land, also read `/usage/tools` for a window of
 real agent work and compare it with the window before.
+
+## Every token source, and what we can't see
+
+| Source | Measured? | Where |
+|---|---|---|
+| Mergery MCP tool answers (all tools) | Yes, from this change | `GET /usage/tools` |
+| Code tools over REST | Yes, from this change | `GET /usage/tools` |
+| Mergery's own model calls (review agent, Ask, help, evals) | Yes, already | AI Gateway `default`, tagged `metadata.loom` = review / ask / help / eval |
+| Agents' own model tokens | Only when they upload traces | each trace's `tokensIn` / `tokensOut` (`list_traces`) |
+| The deputy's judge calls (Claude) | **No** | `src/delegate.ts` calls Anthropic directly, not through AI Gateway |
+
+AI Gateway `default`, Oct 17 to Dec 24 2026 (all its logs):
+
+| Purpose | Model | Calls | Tokens in | Tokens out | Cost |
+|---|---|---|---|---|---|
+| review | GLM 5.3 (Workers AI) | 50 | 1,369,440 | 591,354 | $4.50 |
+| review | Llama 4 Scout (Workers AI) | 341 | 3,518,023 | 64,033 | $1.00 |
+| help | Claude Haiku 5.5 | 5 (+10 failed) | 36,002 | 1,871 | $0.005 |
+| help | Llama 4 Scout | 16 | 71,845 | 1,818 | $0.02 |
+| ask | GLM 5.3 + Llama 4 Scout | 8 | 4,092 | 3,119 | $0.005 |
+
+A GLM review averages ~39K tokens and ~$0.09, about 4x a Scout review, most of it reasoning output.
+
+What we can't measure:
+
+- **What agents spend in their own models.** This is the bulk of the tokens, and Mergery only sees it through
+  traces. Project mergery has none: hosted threads have no session log on disk to upload.
+- **Reads that never touch Mergery.** CLAUDE.md has agents on this repo work in a git checkout and read files
+  with their own tools, so the MCP log sees little of this project's reading. Projects where agents read through
+  `read_file` (no checkout) are where the live numbers mean most.
+- **The exact tokens an agent's context gets.** The log counts the compact JSON answer at ~4 bytes per token.
+  The MCP text is pretty-printed (a few percent more), and a client that also passes `structuredContent` to the
+  model doubles it. Clients also cut long results, so a 105K-token read may arrive cut short.
+- **The deputy's judge calls**, until they go through AI Gateway with `metadata.loom = "deputy"`.
