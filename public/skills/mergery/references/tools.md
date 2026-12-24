@@ -72,7 +72,8 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `get_skill` | One guide or skill in full (or one of a skill's files); the matching ones come at whoami, claim and intent |
 | `find_symbol` | Where a name is declared and every use |
 | `list_files` | Files on main, a `workspace`, or a `changeId` |
-| `read_file` | A file from main, a `workspace`, a `changeId`, or a `ref` |
+| `read_file` | A file from main, a `workspace`, a `changeId`, or a `ref`; `startLine`/`endLine` for part of it (numbered); over 2000 lines it's cut with a note |
+| `read_symbol` | One function, class, method or type with its doc comment, by `name` (and `path`, or looked up on main) |
 | `write_files` | Commit `{path: full contents \| null}` to your workspace |
 | `sync_workspace` | Merge main into your workspace; resolve conflicts with `resolutions` |
 

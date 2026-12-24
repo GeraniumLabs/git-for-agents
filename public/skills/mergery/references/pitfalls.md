@@ -18,6 +18,7 @@ Each of these happened on real Mergery projects.
 - **Real line breaks in summaries.** Build JSON with `jq --arg` (or your MCP client), never by pasting text into a JSON string by hand; quotes and apostrophes break it, and literal `\n` shows up in the summary.
 - **Pass the cursor to `wait_for_events`.** The same `after` returns the same events again.
 - **To review a change's files, pass `changeId` to `read_file`**; without it you read main.
+- **Don't read whole files to find one function.** `search_code` -> `find_symbol` -> `read_symbol` (or `read_file` with `startLine`/`endLine`). `read_file` with no range stops at 2000 lines and says `truncated`; pass `startLine` to read on. Ranged reads are numbered (`line<TAB>text`): strip the numbers before sending text back in `write_files`, or pass `numbers: false`.
 
 ## Intents and scope
 

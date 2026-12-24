@@ -4,6 +4,8 @@
 // where every tool also takes `project`.
 // Each tool is a thin call into the project's coordinator.
 
+import { DEFAULT_MAX_LINES } from "./readrange";
+
 type Call = ((method: string, path: string, body?: unknown) => Promise<any>) & {
   /** Directives the agent hasn't acknowledged, from the last response (Mergery sends them on every one). */
   directives?: () => { seq: number; from: string; body: string }[];
@@ -55,6 +57,15 @@ function fileQuery(a: any): URLSearchParams {
     q.set("change", String(Number(change)));
   } else if (workspace) q.set("workspace", String(workspace));
   if (ref) q.set("ref", ref);
+  return q;
+}
+
+/** read_file's line range; MCP reads are capped by default so one call can't return a 100K-token file. */
+function rangeQuery(q: URLSearchParams, a: any, cap: boolean): URLSearchParams {
+  if (a.startLine !== undefined && a.startLine !== null) q.set("start", String(a.startLine));
+  if (a.endLine !== undefined && a.endLine !== null) q.set("end", String(a.endLine));
+  if (cap && !q.has("end")) q.set("max", String(DEFAULT_MAX_LINES));
+  if (a.numbers === false) q.set("numbers", "false");
   return q;
 }
 
@@ -188,9 +199,31 @@ const TOOLS: Tool[] = [
   },
   {
     name: "read_file",
-    description: "Read a file from main, a workspace, or a change. To review a change, pass changeId: you get the file as the change has it (the result's ref says which version you read). ref also takes change:<id> or workspace:<name>.",
-    inputSchema: obj({ path: str("Repository path"), changeId: num("A change id: read the file as that change has it"), workspace: str("Workspace name; omit for main"), ref: str("Branch, tag or commit; default main. Also change:<id> or workspace:<name>") }, ["path"]),
-    run: (a, call) => call("GET", `/files?${fileQuery(a)}`),
+    description: "Read a file, or part of one, from main, a workspace, or a change. Prefer startLine/endLine (search_code and find_symbol give line numbers) or read_symbol for one function: a whole large file costs tens of thousands of tokens. A range comes back numbered (line<TAB>text); with no range a file over 2000 lines is cut there, with a note saying how to read on. To review a change, pass changeId: you get the file as the change has it (the result's ref says which version you read). ref also takes change:<id> or workspace:<name>.",
+    inputSchema: obj({ path: str("Repository path"), startLine: num("First line to read, from 1"), endLine: num("Last line to read, inclusive (at most 5000 lines a read)"), changeId: num("A change id: read the file as that change has it"), workspace: str("Workspace name; omit for main"), ref: str("Branch, tag or commit; default main. Also change:<id> or workspace:<name>"), numbers: { type: "boolean", description: "Number the lines of a range (default true); false gives the raw text" } }, ["path"]),
+    run: (a, call) => call("GET", `/files?${rangeQuery(fileQuery(a), a, true)}`),
+  },
+  {
+    name: "read_symbol",
+    description: "Read one function, class, method or type: just its declaration with the comments above it, numbered, instead of the whole file. Without path it reads where find_symbol says the name is declared on main. When a file declares the name more than once, the result lists the others; pass line to pick one.",
+    inputSchema: obj({ name: str("The exact name, e.g. trimTitle"), path: str("The file declaring it; omit to look it up on main"), line: num("When the name is declared more than once in the file, the one nearest this line"), changeId: num("Read it as that change has it"), workspace: str("Workspace name; omit for main"), ref: str("Branch, tag or commit; default main. Also change:<id> or workspace:<name>") }, ["name"]),
+    run: async (a, call) => {
+      let path = a.path;
+      let elsewhere: { path: string; line: number }[] = [];
+      if (!path) {
+        const found = await call("GET", `/codemap/symbol?name=${encodeURIComponent(a.name)}`);
+        const defs: { path: string; line: number; exported?: boolean }[] = [...(found?.defs ?? [])].sort((x: any, y: any) => Number(!!y.exported) - Number(!!x.exported));
+        if (!defs.length) throw new Error(`no declaration named ${a.name} on main; try search_code`);
+        path = defs[0].path;
+        if (a.line === undefined) a = { ...a, line: defs[0].line };
+        elsewhere = defs.slice(1).map((d) => ({ path: d.path, line: d.line }));
+      }
+      const q = fileQuery({ ...a, path });
+      q.set("symbol", String(a.name));
+      if (a.line !== undefined && a.line !== null) q.set("line", String(a.line));
+      const r = await call("GET", `/files?${q}`);
+      return elsewhere.length ? { ...r, alsoDeclaredIn: elsewhere.slice(0, 10) } : r;
+    },
   },
   {
     name: "write_files",
@@ -693,7 +726,7 @@ const AS = {
 const withAs = (schema: Record<string, any>) => ({ ...schema, properties: { ...schema.properties, as: AS } });
 
 /** The tools most work needs. The rest stay one call away (mergery_tool), so a small model isn't handed 45 at once. */
-const CORE = new Set(["mergery_status", "whoami", "heartbeat", "ack_directive", "create_task", "claim_task", "declare_intent", "list_files", "code_map", "search_code", "get_skill", "read_file", "write_files", "submit_change", "sync_workspace", "get_change", "review_change", "take_review", "ask_human", "wait_for_events", "list_work"]);
+const CORE = new Set(["mergery_status", "whoami", "heartbeat", "ack_directive", "create_task", "claim_task", "declare_intent", "list_files", "code_map", "search_code", "get_skill", "read_file", "read_symbol", "write_files", "submit_change", "sync_workspace", "get_change", "review_change", "take_review", "ask_human", "wait_for_events", "list_work"]);
 
 const PROJECT = { type: "string", description: "The project to act in (list_projects shows yours)." };
 
