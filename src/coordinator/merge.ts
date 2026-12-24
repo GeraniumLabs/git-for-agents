@@ -273,19 +273,27 @@ export async function landMerge(co: Coord, staged: Staged, carry?: { w: Workspac
 
 /**
  * What follows the landings of one merge: each change's afterMerged, and git
- * notes on main. With a run (a Workflow's), each change's is done at most
- * once, even when the step runs again after a reset partway through; the
- * merge's last step clears the record (endFlow in ./mergeflow.ts).
+ * notes on main. With a run (a Workflow's), a change is recorded as done once
+ * its afterMerged has finished, so a reset partway reruns it on the step's
+ * retry: at least once, never skipped (a repeat costs a second change.merged
+ * event, not a lost unblock). One that throws is logged and recorded: a
+ * retry would only throw again, after repeating what came before the throw.
+ * The merge's last step clears the record (endFlow in ./mergeflow.ts).
  */
 export async function afterMerge(co: Coord, landed: Landed[], run?: string) {
   const key = run ? `merge_after:${run}` : null;
   const done = new Set<number>(key ? JSON.parse(co.meta(key) ?? "[]") : []);
   for (const { id, commit, version, files } of landed) {
     if (done.has(id)) continue;
-    if (key) { done.add(id); co.setMeta(key, JSON.stringify([...done])); }
     const ch = co.change(id);
     const unreviewed = co.skipsReview(ch.files) && !co.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? LIMIT 1", id).toArray().length;
-    await afterMerged(co, ch, commit, version, files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
+    try {
+      await afterMerged(co, ch, commit, version, files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
+    } catch (e) {
+      if (!key) throw e;
+      console.error(`after the merge of #${id}`, e);
+    }
+    if (key) { done.add(id); co.setMeta(key, JSON.stringify([...done])); }
   }
   // Why each change landed travels with the repository, as git notes on main.
   const notes = landed.filter((l) => l.commit !== l.before).map(({ id, commit }) => ({ id, oid: commit }));

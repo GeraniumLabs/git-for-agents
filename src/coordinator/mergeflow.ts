@@ -9,9 +9,10 @@
 // later. One merge runs at a time per project: `merge_flow` in meta says which.
 
 import type { Coord } from "./context";
-import { type Landed, type Staged, afterMerge, checkMerge, foldMerge, landMerge, reconcileMerging, startMerge } from "./merge";
+import { type Landed, type Staged, afterMerge, afterMerged, checkMerge, foldMerge, landMerge, reconcileMerging, startMerge } from "./merge";
 import { mainRemote, openMain } from "./git";
 import { randomId } from "./shared";
+import type { FileChange } from "../gitops";
 
 /** The merge running as a Workflow, if one is: its instance, its changes, and when it started. */
 export type FlowState = { run: string; ids: number[]; since: number; branches?: string[] };
@@ -111,6 +112,7 @@ export async function flowAfter(co: Coord, run: string, landed: Landed[]): Promi
 export async function endFlow(co: Coord, run: string, failed?: string): Promise<void> {
   const f = current(co, run);
   if (!f) return;
+  const afterDone = co.meta(`merge_after:${run}`);
   co.setMeta("merge_flow", null);
   co.setMeta(`merge_after:${run}`, null);
   // The merge's objects stay out of the next one's seed (see alarm()).
@@ -118,6 +120,14 @@ export async function endFlow(co: Coord, run: string, failed?: string): Promise<
   if (f.branches?.length) co.waitUntil(dropBranches(co, f.branches));
   if (failed) {
     console.error(`merge workflow ${run} failed: ${failed}`);
+    // Landed, but what follows a landing (events, unblocked tasks, memory) never finished: run it here, once.
+    const done = new Set<number>(JSON.parse(afterDone ?? "[]"));
+    const unfinished = f.ids.filter((id) => !done.has(id) && co.change(id).status === "merged" && co.change(id).merged_commit);
+    for (const id of unfinished) {
+      const ch = co.change(id);
+      const files = (ch.files ?? []) as FileChange[];
+      await afterMerged(co, ch, ch.merged_commit, ch.merged_version, files, { recovered: true }).catch((e) => console.error(`after the merge of #${id}`, e));
+    }
     const merging = f.ids.filter((id) => co.change(id).status === "merging");
     if (merging.length) await reconcileMerging(co, merging).catch((e) => console.error("reconcile", e));
   }
