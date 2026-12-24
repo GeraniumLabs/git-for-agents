@@ -59,6 +59,7 @@ import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, se
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
+import { ArchiveError, archivedEventFile, archivedEvents, archiveOldEvents } from "./eventarchive";
 
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
 export const AGENT_HEADER = "x-loom-agent";
@@ -1349,7 +1350,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
       if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
       if (a === "agents" && b && c !== "limits") return json(this.profile(b));
-      if (a === "events") return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
+      if (a === "events" && !b) return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
       if (a === "tasks" && !b) return json(listTasks(this, url.searchParams));
       if (a === "changes" && !b) return json(listChanges(this, url.searchParams, await this.viewer(req)));
       if (a === "tasks" && b && c === "context") return json(await this.handoff(Number(b)));
@@ -1608,6 +1609,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "checkout" && m === "POST") return json(await checkout(this, actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await gitCredential(this, actor, String(body.repo ?? "")));
+    // Events moved to R2 once they were old and nothing read them (src/eventarchive.ts), for the project's people.
+    if (a === "events" && b === "archive" && m === "GET") {
+      if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read archived events");
+      try { return c ? await archivedEventFile(this, c) : json(await archivedEvents(this)); } catch (e) { if (e instanceof ArchiveError) throw new HttpError(e.status, e.message); throw e; }
+    }
+    if (a === "events" && b === "archive" && m === "POST" && c === "now") {
+      ownerOnly("archive old events now");
+      return json(await archiveOldEvents(this, [...AUDIT_TYPES, ...AUDIT_BY_PEOPLE], Date.now(), true));
+    }
     if (a === "audit" && !b && m === "GET") {
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read its audit log");
       return json(this.auditLog(Number(url.searchParams.get("before") ?? 0), Number(url.searchParams.get("limit") ?? 50)));
@@ -2618,6 +2628,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     sweepTeamStaffing(this);
     await this.sweepWorkspaces();
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
+    await archiveOldEvents(this, [...AUDIT_TYPES, ...AUDIT_BY_PEOPLE]).catch((e) => console.error("archive events", e));
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
     hooksSoon(this);
