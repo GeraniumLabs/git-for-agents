@@ -586,6 +586,7 @@ export async function runAgentReview(co: Coord, id: number, head: string) {
     files: (detail.files as FileChange[]).map((f) => f.path),
     patch: (await (await co.context.get(`${co.project}/changes/${id}/patch.diff`))?.text()) ?? detail.patch ?? "",
     brief: detail.brief.reasons.filter((x: any) => x.kind !== "ok").map((x: any) => x.text),
+    checks: co.checks ? { command: co.checks.command, failed: detail.checks && !detail.checks.ok ? String(detail.checks.output ?? "").slice(-3000) || undefined : undefined } : undefined,
     project: [co.project, co.meta("description")].filter(Boolean).join(": "),
   });
   const now = co.change(id);
