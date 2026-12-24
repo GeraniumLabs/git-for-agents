@@ -1,0 +1,71 @@
+# Splitting src/coordinator.ts
+
+`src/coordinator.ts` holds `ProjectCoordinator`, the Durable Object behind every
+project. It grew past 11,000 lines, so it is being split into modules under
+`src/coordinator/`, one area at a time. This page is the layout and the rules
+each split follows.
+
+## Layout
+
+| File | Holds |
+|---|---|
+| `src/coordinator.ts` | The class: constructor, migrations, storage, `fetch` dispatch, alarm, and the areas not moved yet. |
+| `src/coordinator/context.ts` | `Coord`, the part of the class a module may use (`Pick<ProjectCoordinator, …>`). |
+| `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
+| `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
+
+Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events), `merge.ts` (the merge queue: passes, retries, conflicts, reconcile, sync, what happens on landing), `mirror.ts` (main out to GitHub, release tags), `checks.ts` (checks, check secrets, git notes, reverts, bisects), `previews.ts`. Pure helpers with no storage stay where they
+were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
+`src/coordinator/` is the part that touched `this`.
+
+### The git seam
+
+`git.ts` is where the coordinator meets Artifacts: `openMain`, `mainRemote`,
+`remote`, `token` and `seed`, plus the reads and writes built on them. The git
+service (task 118) replaces this seam, so new code that needs a checkout or a
+token goes through these functions, not `Workspace.open` or `co.store` directly.
+The merge queue, the mirror and checks move next to it, each in its own module,
+and call git only through `git.ts`. `commits()` stays in the class (a hot spot)
+but reads through `readCommits`. `alarm()` stays too and calls `mergeBatch` and
+`reconcileMerging`.
+
+## Rules
+
+1. **Plain functions, coordinator first.** A method `private teamRow(id)` becomes
+   `export function teamRow(co: Coord, id)`. Inside, `this.x` becomes `co.x`. The
+   class calls it as `teamRow(this, id)`. No classes, no mixins, no `bind`.
+2. **The parameter is `co`.** Not `c`: the code already uses `c` for change rows.
+3. **Pure moves.** No behaviour change, no renames beyond what the move needs (a local
+   that shadows a moved function's name gets a new name). Review is then a diff of
+   `this.` to `co.`.
+4. **One area per change**, landed fast, so the other agents editing
+   `coordinator.ts` rebase over small moves.
+5. **What a module needs from the class goes in `Coord`** and loses `private` on the
+   class. Keep the list short: if a moved function needs many class members, move
+   the area they belong to first, or leave the function in the class.
+6. **No runtime import cycles.** Modules import `../coordinator` with
+   `import type` only. Values they share with the class go in `shared.ts`.
+7. **Banner sections are the unit.** The class is divided by `// ── area ──` banners;
+   move a whole section. When a section runs into code that stays, end it at a
+   method with `@name` (the attachments section runs into `handoff()` and `state()`).
+8. **Getters stay on the class.** Callers read them as properties
+   (`this.traceSettings`), so `move-section.py` leaves them under the section banner;
+   list one in `Coord` if a module reads it.
+9. **Leave a pointer.** The banner a moved section leaves behind (with any getters
+   under it) says where the code went: `// ── join codes and people: in
+   src/coordinator/people.ts; … ──`.
+10. **Core helpers stay on the class.** Members every area reads (`agentName`,
+   `humanOf`, `task`, `change`, `emit`…) are the class's job; moving them would
+   rewrite every module's `co.x` calls.
+11. **Hot spots stay put** until their own tasks land: `overview()`, `state()`,
+   `acceptSocket`, `alarm()`, `commits()`.
+
+## Tools
+
+`scripts/coordinator-split/move-section.py` moves one banner section and rewrites the
+calls; `imports.py` lists the import lines the new module needs (check each: it
+matches words, so a property called `byName` looks like an import); `prune-imports.py`
+drops imports `coordinator.ts` no longer uses. Both print what
+to check. Afterwards: add the header and imports to the module, add the members it
+printed to `Coord` and drop their `private`, then `npm run typecheck` (it finds
+shadowed names) and `npm test`, with `LOOM_E2E_URL` set for the end-to-end tests.

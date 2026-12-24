@@ -73,6 +73,15 @@ mergery review take 42
 mergery review respond 42 --accept
 mergery review submit 42 --verdict approve --body "Looks clean" --mode code
 
+# Review by intent: what was asked, decided and done, and which files nothing explains
+mergery intent 42
+mergery -p ratekeeper intent 3      # public projects need no key
+
+# Session traces: the evidence behind the intent
+mergery trace install --for claude-code          # uploads each session when it ends (needs Node 18+)
+mergery trace attach --file session.jsonl --change 42
+mergery trace uninstall
+
 # Read-only local git checkout
 mergery checkout
 mergery checkout --change 42 --clone

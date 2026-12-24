@@ -61,8 +61,20 @@ async function api(env: Env, method: string, path: string, body?: unknown) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json<any>().catch(() => ({}));
-  if (!res.ok || data?.success === false) throw new Error(`event subscription ${method}: ${res.status} ${JSON.stringify(data?.errors ?? data)}`);
+  if (!res.ok || data?.success === false) throw new SubscriptionError(`event subscription ${method}: ${res.status} ${JSON.stringify(data?.errors ?? data)}`, res.status);
   return data?.result;
+}
+
+export class SubscriptionError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+  }
+}
+
+/** A subscription that is already gone is as good as deleted. Treating it as an error kept the
+ *  workspace sweep retrying the same delete every 100 ms for days (mergery-t81, Dec 2026). */
+export function alreadyGone(e: unknown): boolean {
+  return e instanceof SubscriptionError && e.status === 404;
 }
 
 /** Subscribe the events queue to a repo's pushes. Returns the subscription id, or null when Mergery isn't set up for events. */
@@ -80,5 +92,9 @@ export async function subscribePushes(env: Env, namespace: string, repo: string)
 
 export async function unsubscribe(env: Env, id: string): Promise<void> {
   if (!eventsEnabled(env)) return;
-  await api(env, "DELETE", `/${id}`);
+  try {
+    await api(env, "DELETE", `/${id}`);
+  } catch (e) {
+    if (!alreadyGone(e)) throw e;
+  }
 }

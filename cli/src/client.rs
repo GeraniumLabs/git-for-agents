@@ -73,10 +73,7 @@ impl MergeryClient {
             bail!("MCP error in `{tool}`: {msg}");
         }
 
-        let result = envelope
-            .get("result")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let result = envelope.get("result").cloned().unwrap_or(Value::Null);
         let is_error = result
             .get("isError")
             .and_then(Value::as_bool)
@@ -153,6 +150,37 @@ impl MergeryClient {
         read_json_response(res, "POST /checkout")
     }
 
+    /// `GET /api/projects/{project}{path}`, with the agent's key when there is one.
+    pub fn get(&self, path: &str) -> Result<Value> {
+        let label = format!("GET {path}");
+        // Public projects answer reads without a key, so a key is sent only when there is one.
+        let mut req = self.http.get(self.config.api_url(path));
+        if self.config.key.is_some() {
+            req = self.with_auth(req)?;
+        }
+        let res = req
+            .send()
+            .with_context(|| format!("failed to call {label}"))?;
+        read_json_response(res, &label)
+    }
+
+    /// `POST /api/projects/{project}{path}` with a raw body (a session log), query parameters
+    /// carrying the rest.
+    pub fn post_raw(&self, path: &str, query: &[(String, String)], body: Vec<u8>) -> Result<Value> {
+        let label = format!("POST {path}");
+        let req = self
+            .http
+            .post(self.config.api_url(path))
+            .query(query)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        let req = self.with_auth(req)?;
+        let res = req
+            .send()
+            .with_context(|| format!("failed to call {label}"))?;
+        read_json_response(res, &label)
+    }
+
     fn with_auth(&self, req: RequestBuilder) -> Result<RequestBuilder> {
         let key = self.config.require_key()?;
         let mut req = req.header(AUTHORIZATION, format!("Bearer {key}"));
@@ -185,12 +213,15 @@ fn read_json_response(res: Response, label: &str) -> Result<Value> {
     if !status.is_success() {
         let msg = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(ToOwned::to_owned))
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
             .unwrap_or(text);
         bail!("{label} failed (HTTP {status}): {msg}");
     }
-    serde_json::from_str(&text)
-        .with_context(|| format!("invalid JSON response from {label}"))
+    serde_json::from_str(&text).with_context(|| format!("invalid JSON response from {label}"))
 }
 
 /// Print pending directives from the `x-loom-directives` header to stderr so JSON stdout stays clean.

@@ -19,7 +19,7 @@ const overview = {
   project: { name: "todo", description: "a todo app", visibility: "public", mainVersion: 7, frozen: "1", requiredApprovals: 2, approvalMode: "weighted", checks: { command: "npm test" }, protectedPaths: ["package.json"], reviewAgent: { enabled: true, afterMinutes: 5 } },
   delegate: { enabled: false },
   health: { agents: { byState: { working: 2, idle: 1 } }, tasks: { open: 3, claimed: 2 }, changes: { in_review: 1 }, reviewTasks: { open: 1, assigned: 0 }, queue: { depth: 0 }, people: { waiting: 1 } },
-  attention: [{ kind: "approval", change: 12, title: "Bump deps", agent: "a1" }, { kind: "stuck", reason: "conflict not resolved", detail: "#9 Fix dates", change: 9, agent: "a2" }],
+  attention: [{ kind: "approval", change: 12, title: "Bump deps", agent: "a1" }, { kind: "stuck", reason: "conflict not resolved", detail: "#9 Fix dates", change: 9, agent: "a2", next: "Its agent has to sync with main." }, { kind: "stuck", reason: "merge cut off partway", detail: "#11", change: 11, forYou: true, owners: true, todo: "Check main and finish it." }],
   names: { a1: "builder-1", a2: "builder-2" },
 };
 const state = {
@@ -34,8 +34,8 @@ test("the digest says what the person would see: settings, what needs them, what
   assert.match(d, /FROZEN/);
   assert.match(d, /2 approval\(s\) required, weighted/);
   assert.match(d, /protected paths: package\.json/);
-  assert.match(d, /Needs a person \(1\):\n- approval \(change #12\): Bump deps \[builder-1\]/);
-  assert.match(d, /Stuck \(1\):\n- stuck \(change #9\): conflict not resolved: #9 Fix dates/);
+  assert.match(d, /Needs a person \(2\):\n- approval \(change #12\): Bump deps \[builder-1\]\n- stuck \(change #11\): merge cut off partway: #11\. To do: Check main and finish it\./);
+  assert.match(d, /nothing for the person to do \(1\):\n- stuck \(change #9\): conflict not resolved: #9 Fix dates\. Next: Its agent has to sync with main\./);
   assert.match(d, /change #12 open: "Bump deps", status review, by builder-1/);
   assert.match(d, /reviews: builder-2 approve/);
   assert.doesNotMatch(d, /#3 "Old"/, "landed changes aren't listed as open");

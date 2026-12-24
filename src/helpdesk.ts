@@ -10,6 +10,7 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import { MERGERY_SKILL } from "./askskill";
+import { needsPerson } from "./notify";
 
 export const HELP_CLAUDE_MODEL = "claude-haiku-5-5";
 export const HELP_WORKERS_AI_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
@@ -89,14 +90,14 @@ export function projectDigest(overview: any, state: any | null, view: string | n
   const who = (id: unknown) => (id ? names[String(id)] ?? String(id) : "");
   const describe = (it: any) => {
     const ref = it.change ? `change #${it.change}` : it.task ? `task #${it.task}` : "";
-    const what = it.kind === "stuck" ? `${it.reason}${it.detail ? `: ${it.detail}` : ""}` : it.text ?? it.question ?? it.title ?? (it.reasons ?? []).join("; ") ?? "";
+    const what = it.kind === "stuck" ? `${it.reason}${it.detail ? `: ${it.detail}` : ""}${it.forYou && it.todo ? `. To do: ${it.todo}` : it.next ? `. Next: ${it.next}` : ""}` : it.text ?? it.question ?? it.title ?? (it.reasons ?? []).join("; ") ?? "";
     return `- ${it.kind}${ref ? ` (${ref})` : ""}: ${clip(String(what), 160)}${it.agent ? ` [${who(it.agent)}]` : ""}`;
   };
   const att = (overview?.attention ?? []) as any[];
-  const needs = att.filter((i) => i.kind !== "stuck");
-  const stuck = att.filter((i) => i.kind === "stuck");
+  const needs = att.filter((i) => needsPerson(i));
+  const stuck = att.filter((i) => !needsPerson(i));
   if (needs.length) lines.push(`Needs a person (${needs.length}):\n${needs.slice(0, 8).map(describe).join("\n")}`);
-  if (stuck.length) lines.push(`Stuck (${stuck.length}):\n${stuck.slice(0, 8).map(describe).join("\n")}`);
+  if (stuck.length) lines.push(`Stuck but waiting on agents or Mergery, nothing for the person to do (${stuck.length}):\n${stuck.slice(0, 8).map(describe).join("\n")}`);
   if (state) {
     const open = (state.changes ?? []).filter((c: any) => !["merged", "closed", "abandoned"].includes(c.status));
     if (open.length) lines.push(`Open changes:\n${open.slice(-10).map((c: any) => `- #${c.id} "${clip(String(c.title ?? ""), 80)}" ${String(c.status).replace(/_/g, " ")} by ${who(c.agent_id)}`).join("\n")}`);

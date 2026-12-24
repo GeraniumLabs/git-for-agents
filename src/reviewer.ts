@@ -33,6 +33,8 @@ export interface ReviewInput {
   patch: string;
   /** What the review brief already found (no tests, files outside the intent, failed checks …). */
   brief: string[];
+  /** The project's check command and, when the last run failed, the end of its output. */
+  checks?: { command: string; failed?: string };
   project: string;
 }
 
@@ -178,14 +180,30 @@ export function mergeReviewResults(results: ReviewResult[], totalChunks: number)
   };
 }
 
-const SYSTEM = `You review code changes for a software project where AI agents do most of the work. No other reviewer is around, so your review decides whether this change can land.
-Read the diff against what the task asked for and what the agent declared it would do.
-- approve: it does what the task asked, nothing in it is wrong or risky, and it is ready to land as is.
-- request_changes: there is a bug, a security problem, data loss, broken behavior, or work clearly outside the task. Say exactly what and where.
-- comment: you can't tell (the diff is truncated, or it depends on code you can't see). Say what a person or agent should check.
-A change that adds a document (a report, review, plan or notes) is judged as a document: is it accurate about the code, and is it what the task asked for? The problems a review or report describes are its findings, not defects of the change. Never block a document for the issues it reports.
-Line comments point at lines of the new file (each diff line starts with its number). Mark a comment blocking only when this change itself must not land without fixing it, and request changes only with at least one blocking comment.
-Be specific and brief. Don't comment on style or taste. Don't restate the diff.`;
+const SYSTEM = `You review a code change in a software project where AI agents write most of the code and people steer. Mergery, the project's git host, asks you because no agent reviewer was around. Your review is one review among others: it counts toward approval, and the project's rules decide whether a person must also approve.
+
+What you have: the task the agent was given, the change's own description, the paths it declared it would touch, a few signals Mergery computed about the change, and the diff. Each diff line starts with its line number in the new file; removed lines have none.
+What you don't have: the rest of the repository. You can't open files, run code, or see the code a diff calls into. So:
+- Judge what the diff itself does. Assume code it calls that you can't see exists and does what its name says.
+- The project's checks (its type checker and tests) run on the change merged with main before it lands, and a failure sends it back. Don't spend comments on things they catch, such as a missing import, a wrong signature or a name that doesn't exist.
+- Never ask someone to "verify", "confirm" or "check" code you can't see. If something you can see would be wrong under a plausible reading of unseen code, say exactly what and where.
+
+Verdicts:
+- approve: it does what the task asked, you found nothing wrong or risky in it, and it can land as is.
+- request_changes: there is a concrete defect in the diff: a bug, a security problem, possible data loss, broken behavior, or work clearly outside the task. It needs at least one blocking comment that names the defect and the line.
+- comment: you found something worth saying but nothing that must block, or you couldn't review enough of it to approve (for example the diff is cut off).
+A change that adds a document (a report, review, plan or notes) is judged as a document: is it accurate about the code, and is it what the task asked for? The problems a document describes are its findings, not defects of the change.
+
+Comments:
+- Mark a comment blocking only for a concrete defect in lines you can see that must be fixed before landing. Something you couldn't see, a cut-off diff, or a question is never blocking.
+- At most 5 comments, the most important first. Point each at a path from the diff and a line number shown there (0 for the whole file).
+- Be specific and brief. No style or taste, no praise, no restating the diff.
+
+How to work: read the diff once, decide, and answer. Don't draft the review in your reasoning: write it once, in the answer.
+Answer with one JSON object and nothing else: {"verdict": "approve" | "request_changes" | "comment", "summary": "two or three sentences for the author: the verdict and why", "comments": [{"path": "...", "line": 0, "body": "...", "blocking": false}]}.`;
+
+/** What each signal in Mergery's brief means, for a reviewer who has never seen Mergery. */
+const BRIEF_NOTE = "These are heuristics, not findings: \"checks fail\" can come from other changes merged alongside this one (the output, when shown, says which tests); \"other agents are working on the same files\" and \"the author is new to these files\" are reasons to read carefully, not defects; a percentage about the declared intent is a quick model's guess at whether the diff matches what the author said it would do.";
 
 const SCHEMA = {
   type: "object",
@@ -250,12 +268,14 @@ export function reviewPrompt(i: ReviewInput, limit: number, opts?: ReviewPromptO
     `Task: ${i.task.title}${i.task.description ? `\n${i.task.description}` : ""}`,
     `Change: ${i.title}${i.summary ? `\n${i.summary}` : ""}`,
     `Declared intent: ${i.intent || "(none)"}`,
-    i.brief.length ? `Mergery's brief already notes:\n${i.brief.map((b) => `- ${b}`).join("\n")}` : "",
+    i.brief.length ? `Mergery's brief notes:\n${i.brief.map((b) => `- ${b}`).join("\n")}\n${BRIEF_NOTE}` : "",
+    i.checks ? `Checks: \`${i.checks.command}\` runs on the change merged with main before it lands.${i.checks.failed ? `\nThe last run failed. The end of its output:\n${i.checks.failed}` : ""}` : "",
     opts?.totalChunks && opts.totalChunks > 1 ? `Reviewing chunk ${(opts.chunkIndex ?? 0) + 1} of ${opts.totalChunks}.` : "",
     skipped.length ? `Skipped low-signal files (not shown in diff): ${skipped.join(", ")}` : "",
     truncatedFiles.length ? `Truncated files (too large for a single chunk): ${truncatedFiles.join(", ")}` : "",
-    truncated ? "The diff below is truncated, so don't approve: comment on what you saw and say the rest needs a look." : "",
+    truncated ? "The diff below is cut off, so don't approve: review what you can see, and say in the summary which part you couldn't. That is not a blocking comment." : "",
     patch ? `Diff (each line starts with its line number in the new file; removed lines have none):\n${patch}` : "Diff: (no high-signal diff lines to show)",
+    "Answer with the JSON object only.",
   ].filter(Boolean).join("\n\n");
 }
 
@@ -311,13 +331,20 @@ async function runReviewCall(m: ReviewModel, prompt: string, files: string[], tr
   try {
     const out = await m.ai.run(WORKERS_AI_REVIEW_MODEL as any, {
       messages: [{ role: "system", content: SYSTEM }, { role: "user", content: prompt }],
-      response_format: { type: "json_schema", json_schema: SCHEMA },
-      // GLM reasons before it answers, and the reasoning counts against max_tokens.
-      max_tokens: 16_000,
-      reasoning_effort: "medium",
+      // Workers AI wants the schema wrapped with a name: a bare schema is ignored, and the model answers in whatever shape it likes.
+      response_format: { type: "json_schema", json_schema: { name: "review", schema: SCHEMA, strict: true } },
+      // GLM always reasons, and the reasoning counts against this budget. Its effort levels are
+      // low, high and max; anything else (medium included) means max, which reasoned through all
+      // 16k tokens on a 6k-token change and left no room for the answer. Low answers in seconds.
+      max_completion_tokens: 16_000,
+      reasoning_effort: "low",
     } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "review" } } } : undefined);
+    if ((out as any)?.choices?.[0]?.finish_reason === "length") {
+      return { ok: false, reason: `${WORKERS_AI_REVIEW_LABEL} ran out of room before finishing the review (${(out as any)?.usage?.completion_tokens ?? "?"} tokens, most of them reasoning)` };
+    }
     return parseReview(workersAiJson(out), files, truncated, WORKERS_AI_REVIEW_LABEL);
   } catch (e: any) {
+    if (e instanceof SyntaxError) return { ok: false, reason: `${WORKERS_AI_REVIEW_LABEL}'s review wasn't valid JSON (${e.message.slice(0, 60)})` };
     return { ok: false, reason: `Workers AI unavailable (${String(e?.message ?? e).slice(0, 80)})` };
   }
 }

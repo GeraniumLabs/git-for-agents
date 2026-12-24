@@ -9,6 +9,7 @@ import {
   reviewPrompt,
   splitPatchByFile,
   workersAiJson,
+  reviewChange,
 } from "../src/reviewer";
 
 const input = { title: "Trim titles", summary: "", task: { title: "Trim titles", description: "Strip spaces" }, intent: "trim (src/db.js)", files: ["src/db.js"], patch: "x".repeat(100), brief: [], project: "p" };
@@ -35,7 +36,7 @@ test("no verdict is a failure, not an approval", () => {
 test("the prompt carries the task and says when the diff is cut off", () => {
   const p = reviewPrompt(input, 10);
   assert.match(p, /Strip spaces/);
-  assert.match(p, /truncated, so don't approve/);
+  assert.match(p, /cut off, so don't approve/);
   assert.doesNotMatch(reviewPrompt(input, 1000), /truncated/);
 });
 
@@ -149,7 +150,7 @@ test("mergeReviewResults combines verdicts, deduplicates comments, and caps at 2
 test("reviewPrompt notes skipped low-signal files without marking the diff truncated", () => {
   const p = reviewPrompt(input, 1000, { skipped: ["package-lock.json"], preChunked: true });
   assert.match(p, /Skipped low-signal files.*package-lock\.json/);
-  assert.doesNotMatch(p, /truncated, so don't approve/);
+  assert.doesNotMatch(p, /cut off, so don't approve/);
 });
 
 test("workersAiJson reads Llama's response and GLM's chat.completion shape", () => {
@@ -159,4 +160,34 @@ test("workersAiJson reads Llama's response and GLM's chat.completion shape", () 
   assert.deepEqual(workersAiJson(glm), { verdict: "request_changes" });
   // Reasoning used up every token: no answer is an error, not an empty review.
   assert.throws(() => workersAiJson({ choices: [{ message: { content: "" } }] }), SyntaxError);
+});
+
+test("the Workers AI call wraps the schema with a name and asks GLM for low reasoning effort", async () => {
+  let sent: any;
+  const ai = { run: async (_m: string, body: any) => { sent = body; return { choices: [{ finish_reason: "stop", message: { content: '{"verdict":"approve","summary":"Fine.","comments":[]}' } }] }; } } as any;
+  const r = await reviewChange({ kind: "workers-ai", ai }, input);
+  assert.ok(r.ok && r.verdict === "approve");
+  assert.equal(sent.response_format.type, "json_schema");
+  assert.equal(sent.response_format.json_schema.name, "review");
+  assert.deepEqual(sent.response_format.json_schema.schema.required, ["verdict", "summary", "comments"]);
+  // GLM's levels are low, high and max; "medium" silently means max.
+  assert.equal(sent.reasoning_effort, "low");
+  assert.equal(sent.max_tokens, undefined);
+  assert.ok(sent.max_completion_tokens >= 8000);
+});
+
+test("a GLM answer cut off by the token budget says so, rather than 'empty answer'", async () => {
+  const ai = { run: async () => ({ choices: [{ finish_reason: "length", message: { content: "", reasoning_content: "…" } }], usage: { completion_tokens: 16000 } }) } as any;
+  const r = await reviewChange({ kind: "workers-ai", ai }, input);
+  assert.ok(!r.ok);
+  assert.match(r.reason, /ran out of room/);
+  assert.match(r.reason, /16000 tokens/);
+});
+
+test("the prompt explains the brief's signals and shows failing check output", () => {
+  const p = reviewPrompt({ ...input, brief: ["Checks fail"], checks: { command: "npm test", failed: "not ok 3 - trims titles" } }, 1000);
+  assert.match(p, /heuristics, not findings/);
+  assert.match(p, /`npm test` runs on the change merged with main/);
+  assert.match(p, /not ok 3 - trims titles/);
+  assert.doesNotMatch(reviewPrompt(input, 1000), /Checks:/);
 });

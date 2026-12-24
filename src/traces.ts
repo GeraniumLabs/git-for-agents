@@ -960,3 +960,120 @@ export function intentToOtlp(project: string, traceId: string, intent: {
     links: intent.evidence.map((e) => ({ traceId: traceIdOf(e.trace), spanId: ROOT_SPAN, attributes: otlpAttrs({ "mergery.trace.id": e.trace }) })), status: OK });
   return { resourceSpans: [{ resource: { attributes: resourceOf(project) }, scopeSpans: [{ scope: SCOPE, spans }] }] };
 }
+
+// ── OpenTelemetry logs from coding agents ───────────────────────────────────
+// Claude Code and Codex export their sessions as OTLP log events when told to
+// (environment variables for Claude Code, an [otel] block for Codex). Mergery
+// receives them as they happen and turns each event into one line of its own
+// step format, so a session's trace builds up while the agent works, in any
+// environment that can set a variable: a laptop, CI, a hosted sandbox.
+
+/** One event as a step line, with what it takes to order and group it. */
+export interface OtelLine { session: string; ts: number; seq: number; line: string; agent: "claude-code" | "codex" | "otel" }
+
+const REDACTED = /^<?redacted>?$/i;
+function otelValue(v: any): any {
+  if (!v || typeof v !== "object") return v;
+  if ("stringValue" in v) return v.stringValue;
+  if ("intValue" in v) return Number(v.intValue);
+  if ("doubleValue" in v) return v.doubleValue;
+  if ("boolValue" in v) return v.boolValue;
+  if (v.arrayValue) return (v.arrayValue.values ?? []).map(otelValue);
+  if (v.kvlistValue) return Object.fromEntries((v.kvlistValue.values ?? []).map((kv: any) => [kv.key, otelValue(kv.value)]));
+  return undefined;
+}
+const otelAttrs = (list: any): Record<string, any> => Object.fromEntries((Array.isArray(list) ? list : []).map((kv: any) => [kv?.key, otelValue(kv?.value)]));
+const jsonOr = (v: unknown) => { if (typeof v !== "string") return v; try { return JSON.parse(v); } catch { return v; } };
+const otelMs = (v: unknown): number | null => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.floor(n / 1e6) : null; };
+const said = (v: unknown): string | null => (typeof v === "string" && v.trim() && !REDACTED.test(v.trim()) ? v : null);
+
+/**
+ * Turn an OTLP/JSON logs request (POST /v1/logs) into step lines, one or two per event that says something about the
+ * session: prompts, the agent's replies, tool calls with their arguments and output, failures. Token counts and cost
+ * ride on the batch's last line of each session. Events Mergery has no use for (metrics-like ones, skill loads) are dropped.
+ */
+export function otlpLogLines(doc: any): OtelLine[] {
+  const out: OtelLine[] = [];
+  const usage = new Map<string, { tokensIn: number; tokensOut: number; costUsd: number; model?: string }>();
+  for (const rl of doc?.resourceLogs ?? []) {
+    const res = otelAttrs(rl?.resource?.attributes);
+    for (const sl of rl?.scopeLogs ?? rl?.instrumentationLibraryLogs ?? []) for (const r of sl?.logRecords ?? []) {
+      const at = { ...res, ...otelAttrs(r?.attributes) };
+      const full = String(at["event.name"] ?? r?.eventName ?? otelValue(r?.body) ?? "");
+      const agent: OtelLine["agent"] = /^codex\./.test(full) || at["conversation.id"] ? "codex" : /^claude_code\./.test(full) || res["service.name"] === "claude-code" || at["session.id"] ? "claude-code" : "otel";
+      const name = full.replace(/^(claude_code|codex)\./, "");
+      const session = String(at["session.id"] ?? at["conversation.id"] ?? at["gen_ai.conversation.id"] ?? "");
+      if (!session) continue;
+      const ts = otelMs(r?.timeUnixNano) ?? otelMs(r?.observedTimeUnixNano) ?? (Date.parse(at["event.timestamp"] ?? "") || Date.now());
+      const seq = Number(at["event.sequence"] ?? at["tool_result_seq"] ?? 0) || 0;
+      const model = typeof at.model === "string" ? at.model : typeof at["gen_ai.response.model"] === "string" ? at["gen_ai.response.model"] : undefined;
+      const push = (o: Record<string, unknown>) => out.push({ session, ts, seq, agent, line: JSON.stringify({ ts: new Date(ts).toISOString(), session, ...o }) });
+      if (name === "user_prompt") {
+        push({ kind: "prompt", text: said(at.prompt) ?? said(at.prompt_text) ?? "(the prompt wasn't logged: set OTEL_LOG_USER_PROMPTS=1, or log_user_prompt = true for Codex)" });
+      } else if (name === "assistant_response" || name === "agent_response") {
+        const text = said(at.response);
+        if (text) push({ kind: "message", text, ...(model ? { model } : {}) });
+      } else if (name === "tool_result") {
+        const params = jsonOr(at.tool_parameters);
+        const input = jsonOr(at.tool_input ?? at.arguments) ?? (params && typeof params === "object" ? params : undefined);
+        const server = (params && typeof params === "object" && (params as any).mcp_server_name) || at.mcp_server || "";
+        const toolName = (params && typeof params === "object" && (params as any).mcp_tool_name) || at.tool_name || "tool";
+        const tool = server && !String(toolName).startsWith("mcp__") ? `mcp__${server}__${toolName}` : String(toolName);
+        push({ kind: "tool_call", tool, input: input ?? null });
+        if (said(at.output)) push({ kind: "tool_result", tool, output: at.output });
+        if (at.success === false || at.success === "false") push({ kind: "error", tool, text: said(at.error) ?? `${tool} failed${at.error_type ? ` (${at.error_type})` : ""}` });
+      } else if (name === "api_error") {
+        push({ kind: "error", text: `API error${at.status_code ? ` ${at.status_code}` : ""}: ${said(at.error) ?? "unknown"}`, ...(model ? { model } : {}) });
+      } else if (name === "api_request" || name === "sse_event") {
+        const u = usage.get(session) ?? { tokensIn: 0, tokensOut: 0, costUsd: 0 };
+        u.tokensIn += Number(at.input_tokens ?? at.input_token_count ?? 0) || 0;
+        u.tokensOut += Number(at.output_tokens ?? at.output_token_count ?? 0) || 0;
+        u.costUsd += Number(at.cost_usd ?? 0) || 0;
+        if (model) u.model = model;
+        usage.set(session, u);
+      }
+    }
+  }
+  out.sort((x, y) => x.ts - y.ts || x.seq - y.seq);
+  // Usage has no step of its own: it goes on the session's last line in this batch.
+  for (const [session, u] of usage) {
+    const last = [...out].reverse().find((l) => l.session === session);
+    if (!last || (!u.tokensIn && !u.tokensOut && !u.costUsd)) continue;
+    const o = JSON.parse(last.line);
+    last.line = JSON.stringify({ ...o, ...(u.tokensIn ? { tokensIn: (o.tokensIn ?? 0) + u.tokensIn } : {}), ...(u.tokensOut ? { tokensOut: (o.tokensOut ?? 0) + u.tokensOut } : {}), ...(u.costUsd ? { costUsd: (o.costUsd ?? 0) + u.costUsd } : {}), ...(u.model && !o.model ? { model: u.model } : {}) });
+  }
+  return out;
+}
+
+/** The tasks and changes a session's Mergery calls name, so its trace links to them rather than to whatever overlapped in time. */
+export function mentionsOf(text: string): { tasks: number[]; changes: number[] } {
+  const tasks = new Set<number>(), changes = new Set<number>();
+  for (const m of text.matchAll(/\\?"taskId\\?"\s*:\s*(\d+)/g)) tasks.add(Number(m[1]));
+  for (const m of text.matchAll(/\\?"(?:changeId|change)\\?"\s*:\s*(\d+)/g)) changes.add(Number(m[1]));
+  for (const m of text.matchAll(/\/api\/projects\/[\w.-]+\/(tasks|changes)\/(\d+)/g)) (m[1] === "tasks" ? tasks : changes).add(Number(m[2]));
+  return { tasks: [...tasks], changes: [...changes] };
+}
+
+/**
+ * What to set so an agent sends its sessions to a project as it works: environment variables for Claude Code, an
+ * [otel] block for Codex's ~/.codex/config.toml. key is the agent's own key or a person's trace key; give a
+ * placeholder such as $MERGERY_KEY to print it for a shell.
+ */
+export function otelSetup(origin: string, project: string, agent: "claude-code" | "codex", key: string, name?: string) {
+  const endpoint = `${origin}/api/projects/${encodeURIComponent(project)}/otlp`;
+  const headers = `Authorization=Bearer ${key}${name ? `,X-Loom-Agent=${name}` : ""}`;
+  if (agent === "codex") {
+    const h = `"Authorization" = "Bearer ${key}"${name ? `, "X-Loom-Agent" = "${name}"` : ""}`;
+    return { agent, endpoint, toml: `[otel]\nlog_user_prompt = true\nlog_agent_responses = true\nexporter = { otlp-http = { endpoint = "${endpoint}/v1/logs", protocol = "json", headers = { ${h} } } }\n` };
+  }
+  const env: Record<string, string> = {
+    CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+    OTEL_LOGS_EXPORTER: "otlp",
+    OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/json",
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${endpoint}/v1/logs`,
+    OTEL_EXPORTER_OTLP_LOGS_HEADERS: headers,
+    OTEL_LOG_USER_PROMPTS: "1",
+    OTEL_LOG_TOOL_DETAILS: "1",
+  };
+  return { agent, endpoint, env, shell: Object.entries(env).map(([k, v]) => `export ${k}="${v}"`).join("\n") + "\n" };
+}

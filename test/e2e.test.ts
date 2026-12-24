@@ -341,6 +341,7 @@ test("a review no other agent can take is stuck right away, and stops being stuc
   assert.equal(alone.length, 1, "the only agent is the author, so nobody can take the review");
   assert.equal(alone[0].reason, "no other agent to review it");
   assert.equal(alone[0].action, "review");
+  assert.equal(alone[0].forYou, true, "only a person can move it, so it shows in Needs a person");
   await admin.addAgent("bex", "builder");
   assert.deepEqual(await stuck(), [], "bex could take it, so it isn't stuck yet");
 });
@@ -574,6 +575,8 @@ test("tags and releases: owners tag a version of main with notes drafted from wh
   assert.equal(v1.version, draft.version);
   assert.equal(v1.changes, 1);
   assert.ok(v1.commit);
+  assert.deepEqual(v1.git, { ok: true, error: null }, "the tag went to git too");
+  assert.equal(v1.mirror, null);
   await assert.rejects(admin.req("POST", "/tags", { name: "v1.0.0" }), /already a tag/);
 
   // The next draft starts after the tag.
@@ -1871,6 +1874,75 @@ test("a change with no trace still has an Intent: the agent's plan, its reasons 
   assert.deepEqual((await admin.req("GET", `/changes/${ch.id}/intent`)).unexplained, []);
 });
 
+test("one setting collects traces over OpenTelemetry: a session streams in, becomes the change's trace at submit, and isn't asked again", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-otel");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "otel", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { traces: { askAll: true } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bob = admin.as((await admin.addAgent("bob", "builder")).key);
+  const base = `${url}/api/projects/${name}`;
+
+  const setup = await ada.req("GET", "/traces/otel-env?for=claude-code");
+  assert.equal(setup.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, `${base}/otlp/v1/logs`);
+  assert.equal(setup.collecting, true);
+  assert.match((await ada.req("GET", "/traces/otel-env?for=codex")).toml, /\[otel\]/);
+
+  const kv = (key: string, v: unknown) => ({ key, value: { stringValue: String(v) } });
+  let seq = 0;
+  const rec = (session: string, name: string, attrs: Record<string, unknown>) => ({ timeUnixNano: String(Date.now() * 1e6 + seq * 1e6), body: { stringValue: `claude_code.${name}` },
+    attributes: [kv("session.id", session), kv("event.name", name), kv("event.sequence", ++seq), ...Object.entries(attrs).map(([k, v]) => kv(k, v))] });
+  const send = (key: string, records: unknown[], type = "application/json") => fetch(`${base}/otlp/v1/logs`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": type },
+    body: JSON.stringify({ resourceLogs: [{ resource: { attributes: [kv("service.name", "claude-code")] }, scopeLogs: [{ logRecords: records }] }] }) });
+  assert.equal((await send(ada.key, [], "application/x-protobuf")).status, 415, "JSON only, and the error says how to set it");
+  assert.equal((await fetch(`${base}/otlp/v1/traces`, { method: "POST", headers: { authorization: `Bearer ${ada.key}`, "content-type": "application/json" }, body: "{}" })).status, 200, "other signals are accepted and dropped");
+
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  const r = await send(ada.key, [
+    rec("s-otel", "user_prompt", { prompt: "Trim titles before saving" }),
+    rec("s-otel", "assistant_response", { response: "Trimming in db.js covers every caller." }),
+    rec("s-otel", "tool_result", { tool_name: "Edit", success: "true", tool_input: JSON.stringify({ file_path: "/w/src/db.js", old_string: "a", new_string: "b" }) }),
+    rec("s-otel", "tool_result", { tool_name: "mcp_tool", success: "true", tool_parameters: JSON.stringify({ mcp_server_name: "mergery", mcp_tool_name: "write_files" }), tool_input: JSON.stringify({ taskId: t.id }) }),
+  ]);
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { partialSuccess: {} });
+  assert.equal((await admin.req("GET", "/traces")).traces.length, 1, "reading traces turns held events into the trace");
+
+  const ch = await ada.submit(t.id, t.title, "Trim", {});
+  assert.equal(ch.traceAsk, undefined, "an agent that streams its session isn't asked to attach it");
+  const traces = (await admin.req("GET", `/traces?change=${ch.id}`)).traces;
+  assert.equal(traces.length, 1, "linked to the change its session named");
+  assert.equal(traces[0].runner, "claude code otel");
+  const it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(it.traced, true);
+  const edit = it.agent.find((a: any) => a.kind === "edit" && a.trace);
+  assert.match(edit.why, /covers every caller/);
+  assert.deepEqual(it.person.map((p: any) => p.text), ["Trim titles before saving"]);
+
+  // More of the same session arrives later: the next read adds a version with it.
+  await send(ada.key, [rec("s-otel", "user_prompt", { prompt: "Also handle tabs" }), rec("s-otel", "tool_result", { tool_name: "Edit", success: "true", tool_input: JSON.stringify({ file_path: "/w/src/db.js" }) })]);
+  await admin.req("GET", `/changes/${ch.id}/intent`);
+  const all = (await admin.req("GET", `/traces?change=${ch.id}&history=1`)).traces;
+  assert.deepEqual(all.map((x: any) => x.version).sort(), [1, 2]);
+
+  // An agent that doesn't stream is still asked, because the project collects traces.
+  const t2 = await bob.createTask("Readme", "");
+  const ws2 = (await bob.claim(t2.id)).workspace.name;
+  await bob.write(ws2, { "README.md": (await bob.read("README.md", ws2)) + "\nmore\n" }, "readme");
+  assert.match((await bob.submit(t2.id, t2.title, "Readme", {})).traceAsk ?? "", /collects session traces/);
+
+  // A person's trace key streams too, filed under their agent.
+  const jo = admin.as((await admin.req("POST", "/agents", { name: "jo", role: "human" })).key);
+  assert.equal((await send(jo.key, [rec("s-jo", "user_prompt", { prompt: "hi" })])).status, 403, "people stream with a trace key, not their own");
+  const k = await jo.req("POST", "/trace-keys", { kind: "codex", agent: "Codex" });
+  assert.equal((await send(k.key, [rec("s-jo", "user_prompt", { prompt: "hi" })])).status, 200);
+  assert.ok((await admin.req("GET", "/traces")).traces.some((x: any) => x.agentName === "Codex"));
+});
+
 test("session traces are opt-in: a person's trace key installs the hook, uploads as their agent, and can do nothing else", { skip: !url, timeout: 120_000 }, async () => {
   const { Mergery } = await import("../demo/client.mjs");
   const { SEED } = await import("../demo/seed.mjs");
@@ -2650,7 +2722,7 @@ test("a merge cut off after main moved finishes from main; a change whose worksp
   const landed = await until(chA.id, (c) => c.status === "merged");
   assert.equal(landed.status, "merged");
   const b = await ada.createTask("After A", "", [a.t.id]);
-  await sql("UPDATE changes SET status = 'merging', merged_commit = NULL, merged_version = NULL, updated_at = ? WHERE id = ?", Date.now() - 10 * 60_000, chA.id);
+  await sql("UPDATE changes SET status = 'merging', merged_commit = NULL, merged_version = NULL, updated_at = ? WHERE id = ?", Date.now() - 25 * 60_000, chA.id);
   await sql("UPDATE tasks SET status = 'in_review' WHERE id = ?", a.t.id);
   await assert.rejects(bex.claim(b.id), /waits on task \d+ \(in_review, change #\d+ merging\)/);
   const stuck = (await admin.req("GET", "/overview")).attention.find((i: any) => i.kind === "stuck" && i.change === chA.id);
@@ -2772,6 +2844,48 @@ test("changes that touch only no-review paths land once the checks pass; anythin
   assert.equal((await admin.change(guarded.id)).status, "review", "protected paths still need their person");
 });
 
+test("a person's approval survives merging main in when the change's lines stay the same, and not otherwise", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-carry");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  const body = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n") + "\n";
+  // Two approvals needed and src/ protected: a person's approval alone leaves the change waiting, so main can move underneath it.
+  await admin.createProject({ name, description: "carry", requiredApprovals: 2, files: { "src/a.js": body, "docs/n.md": "n\n" } });
+  await admin.req("POST", "/settings", { noReviewPaths: ["docs/**"] });
+  await admin.req("POST", "/protect", { paths: ["src/"] });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bex = admin.as((await admin.addAgent("bex", "builder")).key);
+  const t = await ada.createTask("Fix line 20", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, ["src/a.js"], "fix");
+  await ada.write(ws, { "src/a.js": body.replace("line 20\n", "line 20 fixed\n") }, "fix");
+  const ch = await ada.submit(t.id, "Fix line 20", "", { plan: ["fix"] });
+  await admin.review(ch.id, "approve", "ok");
+  // Main moves: bex lands a docs change with no review.
+  const t2 = await bex.createTask("Docs", "");
+  const ws2 = (await bex.claim(t2.id)).workspace.name;
+  await bex.intent(t2.id, ["docs/n.md"], "docs");
+  await bex.write(ws2, { "docs/n.md": "n2\n" }, "docs");
+  const docs = await bex.submit(t2.id, "Docs", "", { plan: ["docs"] });
+  for (let i = 0; i < 60 && (await admin.change(docs.id)).status !== "merged"; i++) await new Promise((r) => setTimeout(r, 500));
+  assert.equal((await admin.change(docs.id)).status, "merged");
+
+  const before = (await admin.change(ch.id)).head;
+  await ada.sync(t.id);
+  const after = await admin.change(ch.id);
+  assert.notEqual(after.head, before, "merging main in moved the head");
+  assert.ok(after.approval.approvers.some((a: any) => a.human), `the person's approval carried: ${JSON.stringify(after.approval)}`);
+  assert.equal(after.approval.humanNeeded, false);
+  const carried = (await admin.events(0, 0)).events.find((e: any) => e.type === "review.carried" && e.change_id === ch.id);
+  assert.equal(carried?.data.from, before);
+
+  // New code is a new review.
+  await ada.write(ws, { "src/a.js": body.replace("line 20\n", "line 20 fixed twice\n") }, "again");
+  await ada.update(ch.id, "changed it again");
+  const again = await admin.change(ch.id);
+  assert.equal(again.approval.humanNeeded, true, "changed lines need the person again");
+});
+
 // Needs a Trust server too (github.com/GeraniumLabs/Trust), and Mergery started with TRUST_URL
 // pointing at it. LOOM_E2E_TRUST=1 says that's set up.
 test("with the Trust add-on on, notes and decisions are mirrored (earlier ones too), and a merge flags the memories on files it changed", { skip: !url || !process.env.LOOM_E2E_TRUST, timeout: 120_000 }, async () => {
@@ -2885,6 +2999,18 @@ test("an owner mirrors main to another git host: each landing is pushed, a copy 
   const status = await admin.req("GET", "/settings/mirror");
   assert.equal(status.last.ok, true);
   assert.equal(status.last.commit, main1);
+
+  // Tags follow main out: an annotated tag with its notes, and deleting it takes it off the copy too.
+  const tagThere = async () => (await run("git", ["ls-remote", copy.remote.replace("://", `://x:${token}@`), "refs/tags/v1.0.0"])).stdout.split(/\s/)[0] || null;
+  const v1 = await admin.req("POST", "/tags", { name: "v1.0.0", notes: "First release" });
+  assert.equal(v1.git.ok, true, v1.git.error);
+  for (let i = 0; i < 40 && !(await tagThere()); i++) await new Promise((r) => setTimeout(r, 250));
+  assert.ok(await tagThere(), "the tag reached the copy");
+  const shown = (await admin.req("GET", "/tags")).tags[0];
+  assert.equal(shown.mirror.ok, true, shown.mirror.error);
+  await admin.req("DELETE", "/tags/v1.0.0");
+  for (let i = 0; i < 40 && (await tagThere()); i++) await new Promise((r) => setTimeout(r, 250));
+  assert.equal(await tagThere(), null, "the delete reached the copy");
 
   // Someone pushes to the copy: Push now refuses, Overwrite goes through.
   const { mkdtemp } = await import("node:fs/promises");
@@ -3483,4 +3609,52 @@ test("repo skill lint: a skill whose name doesn't match its folder shows an erro
   await ada.write(ws2, { "src/a.js": "b\n" }, "edit");
   const plain = await ada.submit(t2.id, t2.title, "Edits a.js", { plan: ["edit"] });
   assert.equal((await ada.change(plain.id)).skillLint, null);
+});
+
+test("a WebSocket connect sends nothing until the page asks, then an overview", { skip: !url, timeout: 60_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-ws");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "quiet connect", files: SEED, requiredApprovals: 1 });
+  const ws = new WebSocket(`${url!.replace(/^http/, "ws")}/api/projects/${name}/ws?key=${encodeURIComponent(env.LOOM_ADMIN_TOKEN)}`);
+  const got: { kind: string }[] = [];
+  ws.onmessage = (m) => got.push(JSON.parse(String(m.data)));
+  try {
+    await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.deepEqual(got.map((m) => m.kind), []);
+    ws.send("overview");
+    for (let i = 0; i < 50 && !got.length; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(got.map((m) => m.kind), ["overview"]);
+  } finally {
+    ws.close();
+  }
+});
+
+test("a protected change an agent also asks a person to review is one card in Needs a person, with the ask on it", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-one-card");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "one card per change", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { protectedPaths: ["src/db.js"], reviewAgent: { enabled: false } });
+  await admin.req("POST", "/members", { login: "mia" });
+  await fetch(`${url}/auth/dev?login=mia`, { redirect: "manual" });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bo = admin.as((await admin.addAgent("bo", "builder")).key);
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, ["src/db.js"], "trim");
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  const ch = await ada.submit(t.id, t.title, "Trim", { plan: ["trim"], tested: ["by hand"] });
+  await ada.req("POST", `/changes/${ch.id}/reviewers`, { reviewers: ["mia"], note: "the lock order" });
+  await ada.req("POST", `/changes/${ch.id}/reviewers`, { reviewers: ["mia"], note: "again" }).catch(() => null);
+  await bo.req("POST", `/changes/${ch.id}/reviewers`, { reviewers: ["mia"] }).catch(() => null);
+  const cards = (await admin.req("GET", "/overview")).attention.filter((i: any) => i.change === ch.id);
+  assert.deepEqual(cards.map((i: any) => i.kind), ["approval"]);
+  assert.deepEqual(cards[0].asks.map((a: any) => [a.by.split("-")[0], a.reviewer.split("-")[0]]), [["ada", "mia"]], JSON.stringify(cards[0]));
+  const detail = await admin.change(ch.id);
+  assert.deepEqual(detail.personAsk.map((a: any) => a.kind), ["approval"]);
+  assert.match(detail.personAsk[0].why, /protected paths.*ada asked mia to review it/);
 });
