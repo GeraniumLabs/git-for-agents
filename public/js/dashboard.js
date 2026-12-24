@@ -155,6 +155,15 @@ function renderHealth() {
 // ── what needs a person ─────────────────────────────────────────────────
 export const signInToAct = (verb) => `<div class="row"><button class="ghost mini" data-signin>Sign in to ${verb}</button></div>`;
 const escalation = (reason) => reason && S.state.delegate?.enabled ? `<div class="warn">${esc(S.state.delegate.name)} passed this to you: ${esc(reason)}</div>` : "";
+/**
+ * Agents' asks for a person's review, on the one card their change already has (an approval, a brief, a contest
+ * attempt) rather than a second card: "ada also asked you to review it: the lock order". own: the card is the review ask itself.
+ */
+function asksLine(asks, own = false) {
+  if (!asks?.length) return "";
+  const line = (a) => `${esc(name(a.by))} ${own ? "" : "also "}asked ${a.reviewer === S.me?.id ? "you" : esc(name(a.reviewer))} to review it${a.reason && !/^asked by /i.test(a.reason) ? `: ${esc(a.reason)}` : ""}`;
+  return `<div class="meta">${asks.map(line).join(" · ")}</div>`;
+}
 /** Stuck work only a person can fix shows in Needs a person; the rest waits on agents or Mergery (the server's needsPerson). */
 const forMe = (i) => i.kind !== "stuck" || (!!i.forYou && (!i.owners || isOwner()));
 function renderAttention() {
@@ -177,17 +186,18 @@ function renderAttention() {
       return box(`<div class="kicker">Dispute${it.change ? ` · change #${it.change}` : ""} · ${ago(it.since)}</div><div class="q">${esc(it.question)}</div>${sides}${escalation(it.escalated)}${S.me ? "" : signInToAct("rule on it")}`, "q");
     }
     if (it.kind === "contest") {
-      const rows = it.changes.map((x) => `<div><a data-change="${x.change}">#${x.change} ${esc(x.title)}</a> · ${who(x.agent)}${x.reasons.length ? `<div class="meta">${x.reasons.slice(0, 3).map(esc).join(" · ")}</div>` : ""}</div>`).join("");
+      const rows = it.changes.map((x) => `<div><a data-change="${x.change}">#${x.change} ${esc(x.title)}</a> · ${who(x.agent)}${x.reasons.length ? `<div class="meta">${x.reasons.slice(0, 3).map(esc).join(" · ")}</div>` : ""}${asksLine(x.asks)}</div>`).join("");
       return box(`<div class="kicker">Contest · pick the attempt that lands · ${it.in} of ${it.attempts} attempts in · ${ago(it.since)}</div>
         <div class="q"><a data-contest="${it.contest}">Task #${it.contest} ${esc(it.title)}</a></div>
         <div class="meta">Several agents attempted the same task and only one lands. Compare the attempts and pick one; the others close. Agents can also settle it by vote.</div>${rows}
         ${S.me ? `<div class="row"><button data-contest="${it.contest}">Compare and pick</button></div>` : signInToAct("pick")}`, "q");
     }
     if (it.kind === "brief") {
-      return box(`<div class="kicker">Review · the brief says a person should look · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="meta">${it.reasons.slice(0, 3).map(esc).join(" · ")}</div>${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
+      return box(`<div class="kicker">Review · the brief says a person should look · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="meta">${it.reasons.slice(0, 3).map(esc).join(" · ")}</div>${asksLine(it.asks)}${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
     }
     if (it.kind === "review") {
-      return box(`<div class="kicker">Review asked of ${it.reviewer === S.me?.id ? "you" : esc(name(it.reviewer))} · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div>${it.reason ? `<div class="meta">${esc(it.reason)}</div>` : ""}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
+      const of = (it.reviewers ?? [it.reviewer]).map((r) => r === S.me?.id ? "you" : esc(name(r))).join(" and ");
+      return box(`<div class="kicker">Review asked of ${of} · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div>${asksLine(it.asks, true) || (it.reason ? `<div class="meta">${esc(it.reason)}</div>` : "")}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("review")}`, "q");
     }
     if (it.kind === "deliverable") {
       return box(`<div class="kicker">Deliverable · revision ${it.revision} handed in by ${who(it.agent)} · ${ago(it.since)}</div><div><a data-task="${it.task}">#${it.task} ${esc(it.title)}</a>${it.deliverable && it.deliverable !== it.title ? ` <span class="meta">· ${esc(it.deliverable)}</span>` : ""}</div><div class="meta">Only a person can approve it, which marks the task done, or send it back with feedback.</div>${S.me ? `<div class="row"><button data-task="${it.task}">Review</button></div>` : signInToAct("review")}`, "q");
@@ -199,7 +209,7 @@ function renderAttention() {
     if (it.kind === "stuck") {
       return box(`<div class="kicker">Stuck · ${esc(it.reason)} · ${ago(it.since)}</div><div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail ?? "")}${it.agent ? ` · ${who(it.agent)}` : ""}</div>${it.todo ? `<div class="meta"><b>What to do:</b> ${esc(it.todo)}</div>` : ""}${stuckActions(it)}`, "q");
     }
-    return box(`<div class="kicker">Approval · touches protected paths · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
+    return box(`<div class="kicker">Approval · touches protected paths · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${asksLine(it.asks)}${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
   }).join("") || `<p class="empty">Nothing needs a person right now.</p>`);
   wire($("#attention"));
   wireStuckActions($("#attention"));

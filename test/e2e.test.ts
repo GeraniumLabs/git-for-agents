@@ -3612,3 +3612,30 @@ test("a WebSocket connect sends nothing until the page asks, then an overview", 
     ws.close();
   }
 });
+
+test("a protected change an agent also asks a person to review is one card in Needs a person, with the ask on it", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-one-card");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "one card per change", files: SEED, requiredApprovals: 1 });
+  await admin.req("POST", "/settings", { protectedPaths: ["src/db.js"], reviewAgent: { enabled: false } });
+  await admin.req("POST", "/members", { login: "mia" });
+  await fetch(`${url}/auth/dev?login=mia`, { redirect: "manual" });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bo = admin.as((await admin.addAgent("bo", "builder")).key);
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, ["src/db.js"], "trim");
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  const ch = await ada.submit(t.id, t.title, "Trim", { plan: ["trim"], tested: ["by hand"] });
+  await ada.req("POST", `/changes/${ch.id}/reviewers`, { reviewers: ["mia"], note: "the lock order" });
+  await ada.req("POST", `/changes/${ch.id}/reviewers`, { reviewers: ["mia"], note: "again" }).catch(() => null);
+  await bo.req("POST", `/changes/${ch.id}/reviewers`, { reviewers: ["mia"] }).catch(() => null);
+  const cards = (await admin.req("GET", "/overview")).attention.filter((i: any) => i.change === ch.id);
+  assert.deepEqual(cards.map((i: any) => i.kind), ["approval"]);
+  assert.deepEqual(cards[0].asks.map((a: any) => [a.by.split("-")[0], a.reviewer.split("-")[0]]), [["ada", "mia"]], JSON.stringify(cards[0]));
+  const detail = await admin.change(ch.id);
+  assert.deepEqual(detail.personAsk.map((a: any) => a.kind), ["approval"]);
+  assert.match(detail.personAsk[0].why, /protected paths.*ada asked mia to review it/);
+});

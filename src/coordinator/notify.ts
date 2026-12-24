@@ -255,7 +255,7 @@ export async function deliverHook(co: Coord, h: Record<string, SqlStorageValue>,
 export function attentionFor(co: Coord, person: string, all: any[]) {
   const r = co.sql.exec("SELECT identity, owner FROM agents WHERE id = ?", person).toArray()[0];
   const owner = !!r?.owner || (!!r?.identity && co.siteOwner(r.identity as string));
-  return all.filter((i) => needsPerson(i, owner) && (i.kind === "review" ? i.reviewer === person : i.kind === "task" ? i.person === person : true));
+  return all.filter((i) => needsPerson(i, owner) && (i.kind === "review" ? (i.reviewers ?? [i.reviewer]).includes(person) : i.kind === "task" ? i.person === person : true));
 }
 
 export function emailView(co: Coord, actor: Agent) {
