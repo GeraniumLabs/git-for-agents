@@ -494,10 +494,19 @@ function wireReview(canReview) {
     toast(`Revert #${r.id} is in the merge queue`);
     location.hash = `#change/${r.id}`;
   };
-  for (const b of root.querySelectorAll("[data-verdict]")) b.onclick = async () => {
+  const verdicts = [...root.querySelectorAll("[data-verdict]")];
+  for (const b of verdicts) b.onclick = async () => {
+    // One review per click: while it posts (a slow page can take seconds), a second click would record it twice.
+    if (verdicts.some((v) => v.disabled)) return;
+    for (const v of verdicts) v.disabled = true;
     // The review records the view it was given from: Intent (the traces) or Code (the diff).
     const mode = S.review.intent && S.review.mode === "intent" ? "intent" : "code";
-    const r = await act("POST", `/changes/${c.id}/reviews`, { verdict: b.dataset.verdict, body: $("#rv-body").value, comments: S.review.pending, mode });
+    let r;
+    try {
+      r = await act("POST", `/changes/${c.id}/reviews`, { verdict: b.dataset.verdict, body: $("#rv-body").value, comments: S.review.pending, mode });
+    } finally {
+      for (const v of verdicts) v.disabled = false;
+    }
     track("review_submit", { verdict: slugParam(b.dataset.verdict), line_comments: S.review.pending.length > 0, mode });
     S.review.pending = [];
     toast(r.next ?? "Review sent");

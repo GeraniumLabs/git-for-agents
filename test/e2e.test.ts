@@ -2825,6 +2825,48 @@ test("changes that touch only no-review paths land once the checks pass; anythin
   assert.equal((await admin.change(guarded.id)).status, "review", "protected paths still need their person");
 });
 
+test("a person's approval survives merging main in when the change's lines stay the same, and not otherwise", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-carry");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  const body = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n") + "\n";
+  // Two approvals needed and src/ protected: a person's approval alone leaves the change waiting, so main can move underneath it.
+  await admin.createProject({ name, description: "carry", requiredApprovals: 2, files: { "src/a.js": body, "docs/n.md": "n\n" } });
+  await admin.req("POST", "/settings", { noReviewPaths: ["docs/**"] });
+  await admin.req("POST", "/protect", { paths: ["src/"] });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bex = admin.as((await admin.addAgent("bex", "builder")).key);
+  const t = await ada.createTask("Fix line 20", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, ["src/a.js"], "fix");
+  await ada.write(ws, { "src/a.js": body.replace("line 20\n", "line 20 fixed\n") }, "fix");
+  const ch = await ada.submit(t.id, "Fix line 20", "", { plan: ["fix"] });
+  await admin.review(ch.id, "approve", "ok");
+  // Main moves: bex lands a docs change with no review.
+  const t2 = await bex.createTask("Docs", "");
+  const ws2 = (await bex.claim(t2.id)).workspace.name;
+  await bex.intent(t2.id, ["docs/n.md"], "docs");
+  await bex.write(ws2, { "docs/n.md": "n2\n" }, "docs");
+  const docs = await bex.submit(t2.id, "Docs", "", { plan: ["docs"] });
+  for (let i = 0; i < 60 && (await admin.change(docs.id)).status !== "merged"; i++) await new Promise((r) => setTimeout(r, 500));
+  assert.equal((await admin.change(docs.id)).status, "merged");
+
+  const before = (await admin.change(ch.id)).head;
+  await ada.sync(t.id);
+  const after = await admin.change(ch.id);
+  assert.notEqual(after.head, before, "merging main in moved the head");
+  assert.ok(after.approval.approvers.some((a: any) => a.human), `the person's approval carried: ${JSON.stringify(after.approval)}`);
+  assert.equal(after.approval.humanNeeded, false);
+  const carried = (await admin.events(0, 0)).events.find((e: any) => e.type === "review.carried" && e.change_id === ch.id);
+  assert.equal(carried?.data.from, before);
+
+  // New code is a new review.
+  await ada.write(ws, { "src/a.js": body.replace("line 20\n", "line 20 fixed twice\n") }, "again");
+  await ada.update(ch.id, "changed it again");
+  const again = await admin.change(ch.id);
+  assert.equal(again.approval.humanNeeded, true, "changed lines need the person again");
+});
+
 // Needs a Trust server too (github.com/GeraniumLabs/Trust), and Mergery started with TRUST_URL
 // pointing at it. LOOM_E2E_TRUST=1 says that's set up.
 test("with the Trust add-on on, notes and decisions are mirrored (earlier ones too), and a merge flags the memories on files it changed", { skip: !url || !process.env.LOOM_E2E_TRUST, timeout: 120_000 }, async () => {
