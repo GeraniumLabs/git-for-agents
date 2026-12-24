@@ -341,6 +341,7 @@ test("a review no other agent can take is stuck right away, and stops being stuc
   assert.equal(alone.length, 1, "the only agent is the author, so nobody can take the review");
   assert.equal(alone[0].reason, "no other agent to review it");
   assert.equal(alone[0].action, "review");
+  assert.equal(alone[0].forYou, true, "only a person can move it, so it shows in Needs a person");
   await admin.addAgent("bex", "builder");
   assert.deepEqual(await stuck(), [], "bex could take it, so it isn't stuck yet");
 });

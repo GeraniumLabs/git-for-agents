@@ -155,8 +155,10 @@ function renderHealth() {
 // ── what needs a person ─────────────────────────────────────────────────
 export const signInToAct = (verb) => `<div class="row"><button class="ghost mini" data-signin>Sign in to ${verb}</button></div>`;
 const escalation = (reason) => reason && S.state.delegate?.enabled ? `<div class="warn">${esc(S.state.delegate.name)} passed this to you: ${esc(reason)}</div>` : "";
+/** Stuck work only a person can fix shows in Needs a person; the rest waits on agents or Mergery (the server's needsPerson). */
+const forMe = (i) => i.kind !== "stuck" || (!!i.forYou && (!i.owners || isOwner()));
 function renderAttention() {
-  const items = S.state.attention.filter((i) => i.kind !== "stuck");
+  const items = S.state.attention.filter(forMe);
   $("#attention-count").textContent = items.length ? `${items.length} waiting` : "nothing waiting";
   $("#attention-panel").classList.toggle("hot", items.length > 0);
   const box = (inner, cls = "") => `<div class="card inbox ${cls}">${inner}</div>`;
@@ -194,9 +196,13 @@ function renderAttention() {
       const yours = it.person === S.me?.id;
       return box(`<div class="kicker">Task for ${yours ? "you" : esc(name(it.person))}${it.by ? ` · from ${esc(name(it.by))}` : ""} · ${ago(it.since)}</div><div><a data-task="${it.task}">#${it.task} ${esc(it.title)}</a></div>${yours ? `<div class="row"><button data-task="${it.task}">Open</button><button class="ghost" data-take-task="${it.task}">Take it</button></div>` : ""}`, "q");
     }
+    if (it.kind === "stuck") {
+      return box(`<div class="kicker">Stuck · ${esc(it.reason)} · ${ago(it.since)}</div><div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail ?? "")}${it.agent ? ` · ${who(it.agent)}` : ""}</div>${it.todo ? `<div class="meta"><b>What to do:</b> ${esc(it.todo)}</div>` : ""}${stuckActions(it)}`, "q");
+    }
     return box(`<div class="kicker">Approval · touches protected paths · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
   }).join("") || `<p class="empty">Nothing needs a person right now.</p>`);
   wire($("#attention"));
+  wireStuckActions($("#attention"));
   // Long questions show two lines; a click shows the rest.
   for (const q of $("#attention").querySelectorAll(".q")) {
     const open = q.classList.contains("open"); q.classList.remove("open");
@@ -221,24 +227,36 @@ export function personAskHtml(c) {
     ${S.me ? `<div class="row">${asks.some((a) => a.kind === "contest") ? `<a class="button mini" href="#contest/${c.contest}">Compare attempts</a>` : `<button class="mini" data-jump-verdict>Go to Approve / Request changes</button>`}${handBack ? `<button class="ghost mini" data-hand-back title="Decline the request; Mergery asks an agent instead">Hand it back to the agents</button>` : ""}</div>` : signInToAct("review")}</div>`;
 }
 
-function renderStuck() {
-  const items = S.state.attention.filter((i) => i.kind === "stuck");
-  paint($("#stuck"), items.slice(0, 12).map((it) => `<div class="card stuck"><div class="kicker">${esc(it.reason)} · ${ago(it.since)}</div>
-    <div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail)}${it.agent ? ` · ${who(it.agent)}` : ""}${it.agents ? ` · not yet: ${it.agents.slice(0, 6).map(who).join(", ")}${it.agents.length > 6 ? ` and ${it.agents.length - 6} more` : ""}` : ""}</div>${it.action === "review" && S.me ? `<div class="row"><button class="ghost mini" data-change="${it.change}">Review it yourself</button></div>` : ""}${it.action === "settings" && isOwner() ? `<div class="row"><button class="ghost mini" data-open-settings="${esc(it.settings ?? "checks")}">Fix it in Settings</button></div>` : ""}${it.action === "merge" && isOwner() ? `<div class="row"><button class="ghost mini" data-reconcile="${it.change}" title="Look at main: if the change is already there, mark it merged; otherwise put it back in the queue">Check main and finish</button><button class="ghost mini" data-withdraw="${it.change}" title="Take it out of the queue; its task goes back to its agent or to open">Withdraw</button></div>` : ""}</div>`).join("")
-    + (items.length > 12 ? `<p class="meta">and ${items.length - 12} more</p>` : "")
-    || `<p class="empty">Nothing is stuck.</p>`);
-  wire($("#stuck"));
-  for (const b of $("#stuck").querySelectorAll("[data-open-settings]")) b.onclick = () => showSettings(b.dataset.openSettings || "checks");
-  for (const b of $("#stuck").querySelectorAll("[data-reconcile]")) b.onclick = async () => {
+/** The buttons on a stuck item a person can act on: review it, fix Settings, or finish or withdraw a merge. */
+function stuckActions(it) {
+  if (it.action === "review" && S.me) return `<div class="row"><button class="ghost mini" data-change="${it.change}">Review it yourself</button></div>`;
+  if (it.action === "settings" && isOwner()) return `<div class="row"><button class="ghost mini" data-open-settings="${esc(it.settings ?? "checks")}">Fix it in Settings</button></div>`;
+  if (it.action === "merge" && isOwner()) return `<div class="row"><button class="ghost mini" data-reconcile="${it.change}" title="Look at main: if the change is already there, mark it merged; otherwise put it back in the queue">Check main and finish</button><button class="ghost mini" data-withdraw="${it.change}" title="Take it out of the queue; its task goes back to its agent or to open">Withdraw</button></div>`;
+  return "";
+}
+function wireStuckActions(root) {
+  for (const b of root.querySelectorAll("[data-open-settings]")) b.onclick = () => showSettings(b.dataset.openSettings || "checks");
+  for (const b of root.querySelectorAll("[data-reconcile]")) b.onclick = async () => {
     let r; try { r = await act("POST", `/changes/${b.dataset.reconcile}/reconcile`, {}); } catch { return; }
     const o = r?.outcome;
     toast(o === "merged" ? "It was already on main; marked merged" : o ? `Not on main yet: ${o}` : "Checked");
   };
-  for (const b of $("#stuck").querySelectorAll("[data-withdraw]")) b.onclick = async () => {
+  for (const b of root.querySelectorAll("[data-withdraw]")) b.onclick = async () => {
     if (!confirm(`Withdraw change #${b.dataset.withdraw}?`)) return;
-    try { await act("POST", `/changes/${b.dataset.withdraw}/withdraw`, { reason: "withdrawn by a project owner from the Stuck list" }); } catch { return; }
+    try { await act("POST", `/changes/${b.dataset.withdraw}/withdraw`, { reason: "withdrawn by a project owner from Needs a person" }); } catch { return; }
     toast("Withdrawn");
   };
+}
+
+/** Stuck work that agents or Mergery will move without a person: each card says what happens next. */
+function renderStuck() {
+  const items = S.state.attention.filter((i) => !forMe(i));
+  paint($("#stuck"), items.slice(0, 12).map((it) => `<div class="card stuck"><div class="kicker">${esc(it.reason)} · ${ago(it.since)}</div>
+    <div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail ?? "")}${it.agent ? ` · ${who(it.agent)}` : ""}${it.agents ? ` · not acknowledged yet by ${it.agents.slice(0, 6).map(who).join(", ")}${it.agents.length > 6 ? ` and ${it.agents.length - 6} more` : ""}` : ""}</div>
+    <div class="meta">${esc(it.next ?? (it.owners ? "A project owner has to fix this one." : "Agents or Mergery move it on their own."))}</div>${it.action === "review" && S.me ? `<div class="row"><button class="ghost mini" data-change="${it.change}">Review it yourself</button></div>` : ""}</div>`).join("")
+    + (items.length > 12 ? `<p class="meta">and ${items.length - 12} more</p>` : "")
+    || `<p class="empty">Nothing is waiting on agents.</p>`);
+  wire($("#stuck"));
 }
 
 function renderDiscussions() {
@@ -657,8 +675,8 @@ $("#dir-send").onclick = async () => {
   const r = await act("POST", "/directives", { body, to });
   track("directive_send", { to_one: !!to });
   $("#dir-body").value = "";
-  toast(to ? `Sent to ${name(to)}. It sees it on its next call until it acknowledges; if it hasn't after 5 minutes it shows under Stuck.`
-    : r.awaitingAck ? `Sent to ${r.awaitingAck} agent${r.awaitingAck === 1 ? "" : "s"}. Each sees it on its next call until it acknowledges; any that haven't after 5 minutes show under Stuck.` : "Sent. No agents are in the project yet; new ones get it as a decision.");
+  toast(to ? `Sent to ${name(to)}. It sees it on its next call until it acknowledges; if it hasn't after 5 minutes it shows under Waiting on agents.`
+    : r.awaitingAck ? `Sent to ${r.awaitingAck} agent${r.awaitingAck === 1 ? "" : "s"}. Each sees it on its next call until it acknowledges; any that haven't after 5 minutes show under Waiting on agents.` : "Sent. No agents are in the project yet; new ones get it as a decision.");
 };
 
 // Who gets the directive: every agent, or one of those around now (most

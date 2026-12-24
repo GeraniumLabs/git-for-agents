@@ -33,14 +33,14 @@ function inboxItemHtml(p, i) {
   const reply = i.kind === "question" ? `<div class="row"><input data-ib-text="${esc(p.name)}:${d.threads.join(",")}" placeholder="Answer in your own words…"><button class="mini" data-ib-send="${esc(p.name)}:${d.threads.join(",")}">Send</button></div>` : "";
   return `<div class="ib-item ${esc(i.kind)}"><div class="row"><span class="pill">${esc(INBOX_KIND[i.kind] ?? i.kind)}</span><span class="grow">${esc(i.text)}</span><span class="meta">${i.since ? `${ago(i.since)} ago` : ""}</span><a class="button mini" href="${esc(i.url)}">Open</a></div>${opts}${reply}</div>`;
 }
-const INBOX_KIND = { question: "question", dispute: "dispute", approval: "approve", brief: "look at", contest: "pick one", review: "review", task: "task for you", stuck: "stuck" };
+const INBOX_KIND = { question: "question", dispute: "dispute", approval: "approve", brief: "look at", contest: "pick one", review: "review", task: "task for you", stuck: "fix it" };
 
 /** The projects table and each project's waiting items, for the Inbox dialog and the projects home. */
 function inboxParts() {
   const ps = inbox.projects.slice().sort((a, b) => b.summary.needsYou - a.summary.needsYou || (b.summary.lastLanding?.at ?? 0) - (a.summary.lastLanding?.at ?? 0));
   const checks = (c) => !c ? `<span class="meta" title="No check command: main isn't tested before it moves">no checks</span>` : c.lastOk === false ? `<span class="pill conflict" title="${esc(c.command)}">failing</span>` : c.lastOk ? `<span class="pill merged" title="${esc(c.command)}">passing</span>` : `<span class="meta" title="${esc(c.command)}">not run yet</span>`;
   const rows = ps.map((p) => `<tr><td>${projectLink(p.name)}${p.private ? ` <span class="meta">private</span>` : ""}</td>
-      <td>${p.summary.needsYou ? `<span class="tcount">${p.summary.needsYou}</span>` : `<span class="meta">0</span>`}${p.summary.stuck ? ` <span class="meta">${p.summary.stuck} stuck</span>` : ""}</td>
+      <td>${p.summary.needsYou ? `<span class="tcount">${p.summary.needsYou}</span>` : `<span class="meta">0</span>`}${p.summary.stuck ? ` <span class="meta" title="Work that isn't moving but that agents or Mergery will move without you">${p.summary.stuck} waiting on agents</span>` : ""}</td>
       <td>${p.summary.agentsActive || `<span class="meta">0</span>`}</td>
       <td>${p.summary.lastLanding ? `<a href="/?project=${encodeURIComponent(p.name)}#change/${p.summary.lastLanding.change}">#${p.summary.lastLanding.change} ${esc(p.summary.lastLanding.title)}</a> <span class="meta">${ago(p.summary.lastLanding.at)} ago</span>` : `<span class="meta">nothing yet</span>`}</td>
       <td>${checks(p.summary.checks)}</td></tr>`).join("");

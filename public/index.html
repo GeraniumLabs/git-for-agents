@@ -64,7 +64,7 @@
   <b title="Controls for people: what you set here applies to every agent">Steer</b>
   <button class="ghost steer-toggle" type="button" aria-expanded="false">Steer agents ▾</button>
   <select id="dir-to" aria-label="Who gets the directive" title="Who gets the directive"><option value="">All agents</option></select>
-  <input id="dir-body" aria-label="Directive" placeholder="Directive, e.g. “Don't add new dependencies”" title="An instruction agents follow over their own plan. Every agent sees it on its next call, whatever it's doing, until it acknowledges; any that haven't after 5 minutes show under Stuck. It's kept as a decision">
+  <input id="dir-body" aria-label="Directive" placeholder="Directive, e.g. “Don't add new dependencies”" title="An instruction agents follow over their own plan. Every agent sees it on its next call, whatever it's doing, until it acknowledges; any that haven't after 5 minutes show under Waiting on agents. It's kept as a decision">
   <button id="dir-send" title="Send the directive">Send</button>
   <span class="sep"></span>
   <input id="protect-paths" aria-label="Protected paths" placeholder="Protected paths, e.g. src/auth/, migrations/**" title="Changes touching these paths need a person's approval (or the deputy's, if you delegate it), however many agents approve">
@@ -92,8 +92,8 @@
       <div class="panel-head"><h2 data-help="attention">Needs a person</h2><small id="attention-count"></small></div>
       <div id="attention" class="panel-body"></div>
     </section>
-    <section class="panel" data-quiet="nothing stuck">
-      <div class="panel-head"><h2 data-help="stuck">Stuck</h2><small>work that isn't moving and nobody asked about</small></div>
+    <section class="panel" data-quiet="nothing waiting on agents">
+      <div class="panel-head"><h2 data-help="stuck">Waiting on agents</h2><small>not moving, but nothing here needs you</small></div>
       <div id="stuck" class="panel-body"></div>
     </section>
     <section class="panel" id="contests-wrap" hidden>

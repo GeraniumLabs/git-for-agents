@@ -33,7 +33,7 @@ import { MAX_TRACE_BYTES, STEP_FORMAT, TRACE_SOURCES, checkPattern, dropThoughts
 import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { searchWords } from "./search";
-import { DIGEST_GAP, EMAIL_KINDS, parseEmailKinds, wantsEmail } from "./notify";
+import { DIGEST_GAP, EMAIL_KINDS, needsPerson, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
@@ -7252,15 +7252,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const actor = await this.authenticate(req);
     if (actor === "admin") return { member: false };
     const agents = this.agentStates();
-    const items = this.attention(agents).map((i) => this.feedItem(i, actor, origin));
+    const all = this.attention(agents);
+    const items = all.filter((i) => needsPerson(i, !!actor.owner)).map((i) => this.feedItem(i, actor, origin));
     const last = this.sql.exec("SELECT id, title, updated_at, checks FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 1").toArray()[0];
     const lastChecks = last?.checks ? JSON.parse(last.checks as string) : null;
     return {
       member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"), displayName: this.displayName, archived: !!this.archived,
       items,
       summary: {
-        needsYou: items.filter((i) => i.kind !== "stuck").length,
-        stuck: items.filter((i) => i.kind === "stuck").length,
+        needsYou: items.length,
+        // Stuck work that waits on agents or Mergery: shown, but nothing for this person to do.
+        stuck: all.filter((i) => i.kind === "stuck" && !needsPerson(i, !!actor.owner)).length,
         agentsActive: agents.filter((a) => ["working", "idle", "waiting", "conflict"].includes(a.state)).length,
         lastLanding: last ? { change: last.id, title: last.title, at: last.updated_at } : null,
         checks: this.checks ? { command: this.checks.command, lastOk: lastChecks ? !!lastChecks.ok : null } : null,
@@ -7275,7 +7277,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    */
   private async attentionFeed(actor: Agent, known: string | null, wait: number, origin: string) {
     const seen = new Set((known ?? "").split(/[.,\s]/).filter(Boolean));
-    const read = () => this.attention(this.agentStates()).map((i) => ({ ...this.feedItem(i, actor, origin), new: !seen.has(shortKey(itemKey(i))) }));
+    const read = () => this.attention(this.agentStates()).filter((i) => needsPerson(i)).map((i) => ({ ...this.feedItem(i, actor, origin), new: !seen.has(shortKey(itemKey(i))) }));
     let items = read();
     const until = Date.now() + Math.min(Math.max(wait, 0), 25) * 1000;
     while (known !== null && !items.some((i) => i.new) && Date.now() < until) {
@@ -7326,7 +7328,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const emails = this.mailer ? this.sql.exec("SELECT id, name, identity, email, email_seen, emailed_at, email_kinds, email_digest FROM agents WHERE role = 'human' AND email IS NOT NULL").toArray() : [];
     if (!hooks.length && !emails.length) return;
     const origin = this.meta("origin") ?? "";
-    const all = this.attention(this.agentStates());
+    const all = this.attention(this.agentStates()).filter((i) => needsPerson(i));
     for (const h of hooks) {
       let actor: Agent;
       try { actor = this.standinActor(h); } catch { continue; }
@@ -7566,7 +7568,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** What needs a person, project-wide, as a webhook asking for "attention" gets it: the text and link of each item. */
   private hookAttention(origin: string) {
     const viewer: Agent = { id: "admin", name: "admin", role: "human", owner: true };
-    return this.attention(this.agentStates()).map((i) => this.feedItem(i, viewer, origin)).map(({ id, kind, text, url, since }) => ({ id, kind, text, url, since }));
+    return this.attention(this.agentStates()).filter((i) => needsPerson(i)).map((i) => this.feedItem(i, viewer, origin)).map(({ id, kind, text, url, since }) => ({ id, kind, text, url, since }));
   }
 
   private async deliverHook(h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
@@ -7600,7 +7602,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** What needs this person: everything open for people, less reviews and tasks meant for someone else. */
   private attentionFor(person: string, all: any[]) {
-    return all.filter((i) => i.kind === "review" ? i.reviewer === person : i.kind === "task" ? i.person === person : true);
+    const r = this.sql.exec("SELECT identity, owner FROM agents WHERE id = ?", person).toArray()[0];
+    const owner = !!r?.owner || (!!r?.identity && this.siteOwner(r.identity as string));
+    return all.filter((i) => needsPerson(i, owner) && (i.kind === "review" ? i.reviewer === person : i.kind === "task" ? i.person === person : true));
   }
 
   private emailView(actor: Agent) {
@@ -7935,12 +7939,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
                                    WHERE t.kind = 'deliverable' AND t.status = 'awaiting_review' ORDER BY d.created_at LIMIT 50`).toArray()) {
       items.push({ kind: "deliverable", task: d.id, title: d.title, revision: d.revision, agent: d.agent_id, deliverable: d.dtitle, since: d.created_at });
     }
-    // Stuck: nobody asked for a person, but work isn't moving.
+    // Stuck: nobody asked for a person, but work isn't moving. Most of it waits on agents or on Mergery itself, and
+    // says what happens next (next). Only what a person has to fix carries forYou and what to do (todo); owners marks
+    // what only a project owner can do. Only forYou items count as needing a person: in Needs a person, the inbox,
+    // emails and webhooks (needsPerson). Dec 23: a lead's directive waiting for acks read as asking Jonathan to act.
     for (const t of open.filter((t) => t.kind === "proposal" && now - t.created_at > 10 * 60_000)) {
-      items.push({ kind: "stuck", reason: "proposal unanswered", detail: t.title, agent: t.to_agent, thread: t.id, since: t.created_at });
+      items.push({ kind: "stuck", reason: "proposal unanswered", detail: t.title, agent: t.to_agent, thread: t.id, since: t.created_at, next: "It waits on the other agent to accept or reject it." });
     }
     for (const c of this.sql.exec("SELECT id, title, agent_id, updated_at FROM changes WHERE status = 'conflict' AND updated_at < ?", now - 5 * 60_000).toArray()) {
-      items.push({ kind: "stuck", reason: "conflict not resolved", detail: `#${c.id} ${c.title}`, agent: c.agent_id, change: c.id, since: c.updated_at });
+      items.push({ kind: "stuck", reason: "conflict not resolved", detail: `#${c.id} ${c.title}`, agent: c.agent_id, change: c.id, since: c.updated_at, next: "Its agent has to sync with main. If the agent has gone quiet, Mergery frees its task for another agent." });
     }
     // Reviews that aren't moving: no agent can take one, nobody has taken one, or whoever was asked hasn't answered.
     const listedChanges = new Set(items.flatMap((i) => i.change ? [i.change] : i.kind === "contest" ? i.changes.map((x: any) => x.change) : []));
@@ -7951,11 +7958,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const base = { kind: "stuck", detail: `#${t.change} ${t.title.replace(/^Review #\d+: /, "")}`, agent: t.author, change: t.change, since: t.since };
       if (!left.length && t.status === "open") {
         const others = this.sql.exec("SELECT COUNT(*) AS n FROM agents WHERE role != 'human' AND id NOT IN (?, ?, ?)", t.author, DELEGATE_ID, REVIEW_AGENT_ID).one().n as number;
-        items.push({ ...base, reason: others ? "no agent left to review it" : "no other agent to review it", action: "review" });
+        items.push({ ...base, reason: others ? "no agent left to review it" : "no other agent to review it", action: "review", forYou: true, todo: "Review it yourself, or connect another agent that can review it." });
       } else if (t.status === "open" && age > 5 * 60_000) {
-        items.push({ ...base, reason: left.some((a) => a.present) ? "review task nobody has taken" : "review task nobody has taken, no reviewer around", action: "review" });
+        items.push({ ...base, reason: left.some((a) => a.present) ? "review task nobody has taken" : "review task nobody has taken, no reviewer around", action: "review", next: "Any agent that can review it may still take it. You can review it yourself if you'd rather not wait." });
       } else if (t.status !== "open" && age > 10 * 60_000 && !t.reviewers.some((r) => r.status === "reviewing")) {
-        items.push({ ...base, reason: `review requested from ${t.reviewers.map((r) => r.name).join(", ")}, no answer` });
+        items.push({ ...base, reason: `review requested from ${t.reviewers.map((r) => r.name).join(", ")}, no answer`, next: "It waits on the reviewers who were asked." });
       }
     }
     // Directives agents haven't acknowledged: shown with who hasn't, once those agents have had time to see them.
@@ -7967,33 +7974,34 @@ export class ProjectCoordinator extends DurableObject<Env> {
         && (now - byId.get(id)!.lastSeen < PRESENT_MS || byId.get(id)!.lastSeen > (e.ts as number)));
       if (!missing.length) continue;
       const d = JSON.parse(e.data as string);
-      items.push({ kind: "stuck", reason: "directive not acknowledged", detail: `“${d.body}”`, directive: e.seq, by: e.actor, agents: missing, since: e.ts });
+      items.push({ kind: "stuck", reason: "directive not acknowledged", detail: `“${d.body}”`, directive: e.seq, by: e.actor, agents: missing, since: e.ts, next: "Those agents see it at the top of every call until they acknowledge it." });
     }
     // A task whose change waits on reviewers isn't held by its author: that change is listed above.
     const waitingOnReview = (a: { task: { id: number; status: string | null } | null }) => a.task?.status === "in_review"
       && !this.sql.exec("SELECT 1 FROM changes WHERE task_id = ? AND status = 'changes_requested' LIMIT 1", a.task.id).toArray().length;
     for (const a of agents.filter((a) => (a.state === "quiet" || (a.state === "paused" && a.task)) && !waitingOnReview(a))) {
       const freeIn = a.state === "quiet" ? a.lastSeen + RELEASE_MS - now : 0;
-      items.push({ kind: "stuck", reason: a.state === "paused" ? "paused while holding a task" : "agent went quiet holding a task", detail: `#${a.task!.id} ${a.task!.title}${freeIn > 0 ? ` (Mergery frees it in ${since(freeIn)} unless the agent comes back)` : ""}`, agent: a.id, task: a.task!.id, since: a.lastSeen });
+      items.push({ kind: "stuck", reason: a.state === "paused" ? "paused while holding a task" : "agent went quiet holding a task", detail: `#${a.task!.id} ${a.task!.title}`, agent: a.id, task: a.task!.id, since: a.lastSeen,
+        next: a.state === "paused" ? "It waits until whoever paused the agent resumes it." : `Any agent can take the task over${freeIn > 0 ? `, and Mergery frees it in ${since(freeIn)} unless the agent comes back` : ""}.` });
     }
     for (const r of this.sql.exec("SELECT change_id, COUNT(*) AS n, MIN(ts) AS t FROM events WHERE type = 'merge.retry' AND change_id IN (SELECT id FROM changes WHERE status = 'queued') GROUP BY change_id HAVING n >= 3").toArray()) {
-      items.push({ kind: "stuck", reason: `merge failed ${r.n} times`, detail: `#${r.change_id}`, change: r.change_id, since: r.t, action: "merge" });
+      items.push({ kind: "stuck", reason: `merge failed ${r.n} times`, detail: `#${r.change_id}`, change: r.change_id, since: r.t, action: "merge", forYou: true, owners: true, todo: "Check main and finish it, or withdraw it from the queue." });
     }
     const misconfigured = JSON.parse(this.meta("checks_misconfigured") ?? "null");
     if (misconfigured && misconfigured.command === this.checks?.command) {
-      items.push({ kind: "stuck", reason: "the check command can't run", detail: misconfigured.hint, change: misconfigured.change, since: misconfigured.since, action: "settings" });
+      items.push({ kind: "stuck", reason: "the check command can't run", detail: misconfigured.hint, change: misconfigured.change, since: misconfigured.since, action: "settings", forYou: true, owners: true, todo: "Fix the check command in Settings: nothing lands until the checks can run." });
     }
     // A mirror that stopped keeping up: main moved on and the copy on GitHub didn't.
     const mirror = this.mirrorConfig, mirrored = this.mirrorLast;
     if (mirror?.auto && mirrored && !mirrored.ok && mirrored.url === mirror.url && mirrored.commit && mirrored.commit === this.meta("main_head")) {
-      items.push({ kind: "stuck", reason: `main isn't reaching ${mirrorName(mirror.url)}`, detail: mirrored.error ?? "the last push failed", since: mirrored.at, action: "settings", settings: "general" });
+      items.push({ kind: "stuck", reason: `main isn't reaching ${mirrorName(mirror.url)}`, detail: mirrored.error ?? "the last push failed", since: mirrored.at, action: "settings", settings: "general", forYou: true, owners: true, todo: "Check the copy's token and branch in Settings › General." });
     }
     // The queue finishes these itself: a pass may run up to MERGE_LOCK_MS (checks included), and reconcileMerging
     // settles a cut-off one MERGE_STALL_MS after that. Listed (and emailed) only once both have had their chance;
     // at MERGE_STALL_MS a change still in its checks, or one about to be reconciled, went out as "stuck" (Dec 23:
     // #87's email went out a second after the queue had already recorded it as merged).
     for (const r of this.sql.exec("SELECT id, updated_at FROM changes WHERE status = 'merging' AND updated_at < ?", now - MERGE_LOCK_MS - MERGE_STALL_MS).toArray()) {
-      items.push({ kind: "stuck", reason: "merge cut off partway", detail: `#${r.id}`, change: r.id, since: r.updated_at, action: "merge" });
+      items.push({ kind: "stuck", reason: "merge cut off partway", detail: `#${r.id}`, change: r.id, since: r.updated_at, action: "merge", forYou: true, owners: true, todo: "Check main and finish it, or withdraw it from the queue." });
     }
     const rank: Record<string, number> = { dispute: 0, question: 1, approval: 2, brief: 2, review: 2, task: 2, stuck: 3 };
     // Stable sort: questions keep their own order (most blocked first).

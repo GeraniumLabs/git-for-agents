@@ -70,7 +70,7 @@ export function itemText(i: any, name: (id: string | null) => string | null): st
     case "review": return `${name(i.agent) ?? "An agent"} asked ${name(i.reviewer) ?? "a person"} to review #${i.change} "${i.title}"`;
     case "deliverable": return `${name(i.agent) ?? "An agent"} sent task #${i.task} "${i.title}" (revision ${i.revision}) for a person to approve or send back`;
     case "task": return `${name(i.by) ?? "Someone"} gave ${name(i.person) ?? "a person"} task #${i.task} "${i.title}"`;
-    default: return `Stuck: ${i.reason}${i.detail ? ` (${i.detail})` : ""}${i.agents?.length ? `; waiting on ${asker(i.agents)}` : ""}`;
+    default: return `Stuck: ${i.reason}${i.detail ? ` (${i.detail})` : ""}${i.agents?.length ? `; waiting on ${asker(i.agents)}` : ""}${i.forYou && i.todo ? `. To do: ${i.todo}` : i.next ? `. Nothing for you to do: ${i.next}` : ""}`;
   }
 }
 
