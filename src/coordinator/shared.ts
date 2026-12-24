@@ -91,3 +91,15 @@ export function explanationsOf(v: unknown): Record<string, string> {
 
 /** Event types that are noise in a feed: kept to the newest few. */
 export const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
+
+/** The project's check minutes for the day are used up; the merge queue waits until `until`. */
+export class CheckBudgetError extends Error {
+  constructor(readonly minutes: number, readonly until: number, message?: string) {
+    super(message ?? `This project used its ${minutes} minutes of checks for today. The merge queue waits until ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC, or its owner's plan can be raised.`);
+  }
+}
+
+export const MERGE_IDENTITY = { name: "Mergery merge queue", email: "merge-queue@mergery.dev" };
+
+/** A merge still "merging" this long after it started was cut off (the object restarted mid-merge): check main and finish it. */
+export const MERGE_STALL_MS = 5 * 60_000;
