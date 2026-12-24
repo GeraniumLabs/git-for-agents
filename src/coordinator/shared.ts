@@ -88,3 +88,6 @@ export function explanationsOf(v: unknown): Record<string, string> {
   if (Object.keys(out).length > 200) throw new HttpError(400, "explain at most 200 files");
   return out;
 }
+
+/** Event types that are noise in a feed: kept to the newest few. */
+export const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);

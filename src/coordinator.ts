@@ -30,32 +30,31 @@ import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type I
 import { checkSize, typeOf } from "./attachments";
 import { gunzip, gzip, redact, traceKeys, traceLimits } from "./traces";
 import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
-import { needsYouEmail } from "./email";
 import { searchWords } from "./search";
-import { DIGEST_GAP, EMAIL_KINDS, needsPerson, parseEmailKinds, wantsEmail } from "./notify";
+import { needsPerson } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
 import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
-import { hookBody, isDiscordHook, isGitHubDispatch, isSlackHook, runnerPrompt, validHookEvents } from "./runners";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, currentFirst, markFor, parseSpaceUrl, sourcesFor, titleFor, type TrustEntryStatus, type TrustMark } from "./trust";
 import { keepIds, readIds } from "./tasklists";
-import { type Difficulty, difficultyFilter, difficultyMatches } from "./difficulty";
-import { reserveMinutesLeft, reservedFor, teamApproval, teamFilter, teamVoteWeights } from "./teams";
+import { type Difficulty, difficultyFilter } from "./difficulty";
+import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
-import { aliveAt, DELEGATE_ID, explanationsOf, PRIORITIES, type Priority, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
-import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { aliveAt, CHATTER, DELEGATE_ID, explanationsOf, type Priority, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
+import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
 import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, checkChangeIntent, interdiff, learn, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView } from "./coordinator/events";
+import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
@@ -85,8 +84,6 @@ const METER_WORDS: Record<Meter, (n: number) => string> = {
   reviews: (n) => `${n.toLocaleString("en-US")} review${n === 1 ? "" : "s"} by Mergery's review agent`,
   changes: (n) => `${n.toLocaleString("en-US")} landed change${n === 1 ? "" : "s"}`,
 };
-/** At most one "needs you" email per person this often. */
-const EMAIL_GAP = 10 * 60_000;
 /** An unacknowledged directive older than this shows under Stuck. */
 const DIRECTIVE_ACK_MS = 5 * 60_000;
 /** Shortest approach a contest attempt may explain itself with. */
@@ -141,7 +138,6 @@ const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_i
 /** Events that can put something in front of a person; stand-in webhooks are checked after them. */
 const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "merge.stalled", "checks.misconfigured", "proposal.made", "task.assigned"]);
 /** Most queued changes merged together in one pass of the queue. */
-const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
 const CHATTER_LIMIT = 20;
 const MERGE_BATCH = 4;
 /** How long one push to the mirror may take before it counts as stuck and is tried again. */
@@ -826,7 +822,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // Stand-ins hear about it after the deputy had its chance to handle it.
       this.ctx.waitUntil(this.delegateOn(event).catch((err) => console.error("delegate", err)).finally(() => NEEDS_PERSON.has(type) && this.notifySoon()));
     } else if (NEEDS_PERSON.has(type)) this.notifySoon();
-    this.hooksSoon();
+    hooksSoon(this);
     return event;
   }
 
@@ -980,7 +976,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Server-wide owners (LOOM_OWNERS, GitHub logins) own every project. */
-  private siteOwner(identity: string): boolean {
+  siteOwner(identity: string): boolean {
     return (this.env.LOOM_OWNERS ?? "").split(",").map((l) => `github:${l.trim().toLowerCase()}`).includes(identity);
   }
 
@@ -1403,7 +1399,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Reads are open so the dashboard can render without a key.
     if (m === "GET") {
       if (a === "state") return json(this.state());
-      if (a === "work") return json(await this.workFeed(url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), teamParam(this, url.searchParams.get("team"))));
+      if (a === "work") return json(await workFeed(this, url.searchParams.get("known"), Number(url.searchParams.get("wait") ?? 0), origin, await this.viewer(req), difficultyFilter(url.searchParams.get("difficulty")), teamParam(this, url.searchParams.get("team"))));
       if (a === "overview") return json(this.overviews.get());
       if (a === "teams" && !b) return json(listTeams(this, url.searchParams.get("status")));
       if (a === "teams" && b && c === "budget") return json(getTeamBudget(this, Number(b)));
@@ -1547,17 +1543,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only people make stand-ins, for themselves");
       if (m === "GET" && !b) return json(this.standins(actor));
       if (m === "POST" && !b) return json(await this.createStandin(actor, body, origin));
-      if (m === "POST" && b && c === "test") return json(await this.testStandin(actor, b, origin));
+      if (m === "POST" && b && c === "test") return json(await testStandin(this, actor, b, origin));
       if (m === "POST" && b && !c) return json(await this.updateStandin(actor, b, body));
       if (m === "DELETE" && b) return json(this.revokeStandin(actor, b));
     }
 
     if (a === "hooks") {
       ownerOnly("manage webhooks");
-      if (m === "GET" && !b) return json(this.hookRows());
-      if (m === "POST" && !b) return json(await this.createHook(actor, body));
-      if (m === "POST" && b && c === "test") return json(await this.testHook(b, origin));
-      if (m === "DELETE" && b) return json(this.revokeHook(actor, b));
+      if (m === "GET" && !b) return json(hookRows(this));
+      if (m === "POST" && !b) return json(await createHook(this, actor, body));
+      if (m === "POST" && b && c === "test") return json(await testHook(this, b, origin));
+      if (m === "DELETE" && b) return json(revokeHook(this, actor, b));
     }
     if (a === "join-codes") {
       ownerOnly("manage join codes");
@@ -1568,10 +1564,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // A new key for the same agent: its id, history and track record stay.
     if (a === "me" && b === "key" && m === "POST") return json(await rotateKey(this, actor, actor.id));
     if (a === "me" && b === "email") {
-      if (m === "GET") return json(this.emailView(actor));
-      if (m === "POST" && c === "test") return json(await this.testEmail(actor, origin));
-      if (m === "POST" && c === "prefs") return json(this.setEmailPrefs(actor, body));
-      if (m === "POST") return json(this.setEmail(actor, body.email));
+      if (m === "GET") return json(emailView(this, actor));
+      if (m === "POST" && c === "test") return json(await testEmail(this, actor, origin));
+      if (m === "POST" && c === "prefs") return json(setEmailPrefs(this, actor, body));
+      if (m === "POST") return json(setEmail(this, actor, body.email));
     }
     if (a === "agents" && b && c === "limits") {
       const target = this.profile(b).agent;
@@ -2973,7 +2969,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
-    this.hooksSoon();
+    hooksSoon(this);
     // Nothing is merging in this object right now (or the lock outlived the alarm limit), so a change still "merging" was cut off: finish it from main.
     if (!isMergeLockActive(this.mergingSince)) {
       this.mergingSince = null;
@@ -6311,18 +6307,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return [...new Set(x as Scope[])];
   }
 
-  private webhookUrl(x: unknown): string | null {
+  webhookUrl(x: unknown): string | null {
     try { return validWebhook(x); } catch (e: any) { throw new HttpError(400, e.message); }
   }
 
-  private async sealWebhookSecret(): Promise<{ secret: string; sealed: string }> {
+  async sealWebhookSecret(): Promise<{ secret: string; sealed: string }> {
     if (!sealer(this.env)) throw new HttpError(503, "set LOOM_SECRET_KEY on the Worker before adding webhooks");
     const secret = `whsec_${randomId(24)}`;
     const s = await seal(this.env, this.project, secret);
     return { secret, sealed: JSON.stringify({ ct: s.ct, iv: s.iv, sealed_by: s.by }) };
   }
 
-  private standinRow(id: string, actor: Agent) {
+  standinRow(id: string, actor: Agent) {
     const r = this.sql.exec("SELECT * FROM standins WHERE id = ?", id).toArray()[0];
     if (!r) throw new HttpError(404, `no stand-in ${id}`);
     if (r.person !== actor.id && !actor.owner) throw new HttpError(403, "that stand-in acts for someone else");
@@ -6414,7 +6410,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return (type === "question.asked" && d.questions.enabled) || (type === "dispute.ready" && d.disputes.enabled) || (type === "approval.needs_human" && d.approvals.enabled);
   }
 
-  private feedItem(i: any, actor: Agent, origin: string) {
+  feedItem(i: any, actor: Agent, origin: string) {
     const key = itemKey(i);
     const scope = itemScope(i);
     return {
@@ -6523,12 +6519,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.sql.exec("UPDATE standins SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
       if (fresh.length) await this.deliver(h, fresh.map((i) => ({ ...i, new: true })), origin);
     }
-    for (const p of emails) await this.emailPerson(p, all, origin);
+    for (const p of emails) await emailPerson(this, p, all, origin);
     // Stuck work needs no event to need a person, so look again in a while.
     await this.armAlarm(Date.now() + 5 * 60_000);
   }
 
-  private async deliver(h: Record<string, SqlStorageValue>, items: any[], origin: string) {
+  async deliver(h: Record<string, SqlStorageValue>, items: any[], origin: string) {
     const secret = h.webhook_secret ? await unseal(this.env, this.project, JSON.parse(h.webhook_secret as string)) : null;
     const body = JSON.stringify({ project: this.project, standin: { id: h.id, name: h.name }, actsFor: this.agentName(h.person as string), dashboard: `${origin}/?project=${this.project}`, items });
     let result: { at: number; status: number | null; error?: string };
@@ -6546,339 +6542,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return result;
   }
 
-  // ── runners: say when there's work an agent could pick up ──────────────
-
-  /**
-   * Work an agent could pick up now, whoever starts it: reviews nobody is on,
-   * contests ready to judge, changes sent back to an author who has gone, and
-   * open tasks nobody holds. Mergery doesn't start agents; runners read this.
-   */
-  private work(origin: string, viewer: Agent | null = null, difficulty: string[] = [], onlyTeam: number | null = null) {
-    this.releaseQuietTasks();
-    const now = Date.now();
-    const present = new Set(this.sql.exec("SELECT id FROM agents WHERE role != 'human' AND last_seen > ?", now - PRESENT_MS).toArray().map((r) => r.id as string));
-    const items: { key: string; kind: string; text: string; since: number; url: string; change?: number; task?: number }[] = [];
-    const link = (hash = "") => `${origin}/?project=${this.project}${hash}`;
-    for (const t of reviewTasks(this)) {
-      if (t.needsPerson || t.status === "in_progress" || t.reviewers.some((r) => present.has(r.agent))) continue;
-      items.push({ key: `review:${t.change}`, kind: "review", change: t.change, text: `${t.title} (by ${t.authorName}, ${t.approval} approvals)`, since: t.since, url: link(`#change/${t.change}`) });
-    }
-    for (const c of this.sql.exec(`SELECT p.id, p.title, p.updated_at, (SELECT COUNT(*) FROM changes c JOIN tasks t ON t.id = c.task_id WHERE t.parent = p.id AND c.status IN ('review','changes_requested')) AS ready
-        FROM tasks p WHERE p.contest_status = 'open'`).toArray()) {
-      if ((c.ready as number) < 2) continue;
-      items.push({ key: `contest:${c.id}`, kind: "contest", task: c.id as number, text: `Contest #${c.id} "${c.title}": ${c.ready} attempts to compare and vote on`, since: c.updated_at as number, url: link(`#task/${c.id}`) });
-    }
-    for (const c of this.sql.exec("SELECT id, task_id, title, agent_id, status, updated_at FROM changes WHERE status IN ('conflict','changes_requested','checks_failed')").toArray()) {
-      if (present.has(c.agent_id as string)) continue;
-      items.push({ key: `fix:${c.id}:${c.status}`, kind: "fix", change: c.id as number, task: c.task_id as number, text: `Change #${c.id} "${c.title}" is ${String(c.status).replace("_", " ")} and ${this.agentName(c.agent_id as string)} is away: claim_task #${c.task_id} to take it over`, since: c.updated_at as number, url: link(`#change/${c.id}`) });
-    }
-    for (const r of this.openEvalRuns()) {
-      items.push({ key: `eval:${r.id}`, kind: "eval", change: r.change_id, text: `Score change #${r.change_id} "${r.title}" on the ${r.eval} eval: ${r.rubric}`, since: r.created_at, url: link(`#change/${r.change_id}`) });
-    }
-    const merged = new Set(this.sql.exec("SELECT id FROM tasks WHERE status IN ('merged','done')").toArray().map((r) => r.id as number));
-    // Surface revision_requested deliverables assigned to the caller, and awaiting_review deliverables for humans.
-    if (viewer && viewer.role !== "human" && viewer.id !== "admin") {
-      for (const d of this.sql.exec("SELECT id, title, updated_at FROM tasks WHERE kind = 'deliverable' AND status = 'revision_requested' AND assignee = ? ORDER BY updated_at DESC", viewer.id).toArray()) {
-        items.push({ key: `deliverable:rev:${d.id}`, kind: "deliverable_revision", task: d.id as number, text: `Deliverable task #${d.id} "${d.title}" needs revisions: get_deliverable, revise, and submit_deliverable`, since: d.updated_at as number, url: link(`#task/${d.id}`) });
-      }
-    } else if (viewer && (viewer.role === "human" || viewer.id === "admin")) {
-      for (const d of this.sql.exec("SELECT id, title, assignee, updated_at FROM tasks WHERE kind = 'deliverable' AND status = 'awaiting_review' ORDER BY updated_at DESC").toArray()) {
-        items.push({ key: `deliverable:review:${d.id}`, kind: "deliverable_review", task: d.id as number, text: `Deliverable task #${d.id} "${d.title}" is awaiting review (by ${this.agentName(d.assignee as string) ?? "agent"})`, since: d.updated_at as number, url: link(`#task/${d.id}`) });
-      }
-    }
-    const live = this.taskIdSet();
-    // Each task says which person it came from; for an agent asking, its own person's tasks come first within each priority.
-    const humans = this.humansMap();
-    const mine = viewer && viewer.role !== "human" ? (viewer.human?.id ?? humans.get(viewer.id)?.id ?? null) : null;
-    // Open tasks, most pressing first; urgent ones lead the whole list.
-    const tasks: (typeof items[number] & { priority: Priority; difficulty: Difficulty | null; from: string | null; yours?: boolean; team?: number; teamName?: string; yourTeam?: boolean })[] = [];
-    // Teams: an agent's own team's tasks come first; another team's are held for its members for a while after they open.
-    const asAgent = viewer && viewer.role !== "human" && viewer.id !== "admin" ? viewer : null;
-    const myTeamIds = asAgent ? myTeams(this, asAgent.id) : new Set<number>();
-    const teams = new Map(this.sql.exec("SELECT id, name, status FROM teams WHERE status = 'active'").toArray().map((r) => [r.id as number, r]));
-    for (const t of this.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, difficulty, created_by, team, team_since FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
-      if (this.liveIds(t.depends_on, live).some((d) => !merged.has(d))) continue;
-      if (!difficultyMatches(difficulty, t.difficulty)) continue;
-      if (onlyTeam != null && t.team !== onlyTeam) continue;
-      const team = t.team != null ? teams.get(t.team as number) : undefined;
-      const yourTeam = !!team && myTeamIds.has(team.id as number);
-      const held = !!team && reservedFor(team as any, t.team_since as number | null, now);
-      if (held && asAgent && !yourTeam) continue;
-      const priority = (t.priority as Priority) ?? "normal";
-      const level = (t.difficulty as Difficulty | null) ?? null;
-      const from = humans.get(t.created_by as string) ?? null;
-      tasks.push({ key: `task:${t.id}`, kind: "task", task: t.id as number, priority, difficulty: level, from: from?.login ?? null, ...(mine ? { yours: from?.id === mine } : {}),
-        ...(team ? { team: team.id as number, teamName: team.name as string, ...(asAgent ? { yourTeam } : {}) } : {}),
-        text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${level ? ` (${level})` : ""}${from ? ` from ${from.login}` : ""}${team ? ` for team "${team.name}"${yourTeam ? " (your team)" : held ? ` (held for the team for ${reserveMinutesLeft(t.team_since as number, now)} more minutes)` : ""}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
-    }
-    if (mine || myTeamIds.size) {
-      // Within each priority: the agent's own team's tasks, then its own person's, then the rest.
-      const rank = (p: Priority) => PRIORITIES.indexOf(p);
-      tasks.sort((x, y) => rank(x.priority) - rank(y.priority) || Number(!x.yourTeam) - Number(!y.yourTeam) || Number(!x.yours) - Number(!y.yours));
-    }
-    const urgent = tasks.filter((t) => t.priority === "urgent");
-    return { items: [...urgent, ...items, ...tasks.filter((t) => t.priority !== "urgent")], agentsPresent: present.size, ...(viewer && viewer.role !== "human" ? { yourPerson: humans.get(viewer.id)?.login ?? viewer.human?.login ?? null } : {}) };
-  }
-
-  /** The work list for runners. known is the last answer's known; with wait (up to 25s), holds until there's something new. */
-  private async workFeed(known: string | null, wait: number, origin: string, viewer: Agent | null = null, difficulty: string[] = [], team: number | null = null) {
-    const seen = new Set((known ?? "").split(/[.,\s]/).filter(Boolean));
-    const read = () => {
-      const w = this.work(origin, viewer, difficulty, team);
-      return { ...w, items: w.items.map((i) => ({ ...i, id: shortKey(i.key), new: !seen.has(shortKey(i.key)) })) };
-    };
-    let w = read();
-    const until = Date.now() + Math.min(Math.max(wait, 0), 25) * 1000;
-    while (known !== null && !w.items.some((i) => i.new) && Date.now() < until) {
-      await new Promise<void>((done) => {
-        const waiter = { wants: (e: LoomEvent) => !e.type.startsWith("agent.") && !CHATTER.has(e.type), wake: () => { clearTimeout(t); setTimeout(done, 300); } };
-        const t = setTimeout(() => { this.waiters.delete(waiter); done(); }, until - Date.now());
-        this.waiters.add(waiter);
-      });
-      w = read();
-    }
-    return {
-      project: this.project, ...w, known: w.items.map((i) => i.id).join("."), newCount: w.items.filter((i) => i.new).length,
-      mcp: `${origin}/mcp/${this.project}`, prompt: runnerPrompt(origin, this.project),
-    };
-  }
-
-  private hookView(r: Record<string, SqlStorageValue>) {
-    return { id: r.id, url: r.url, events: JSON.parse(r.events as string), github: isGitHubDispatch(r.url as string), chat: isSlackHook(r.url as string) ? "slack" : isDiscordHook(r.url as string) ? "discord" : null, signed: !!r.secret, authorization: !!r.auth,
-      lastDelivery: r.last_delivery ? JSON.parse(r.last_delivery as string) : null, createdBy: this.agentName(r.created_by as string), createdAt: r.created_at };
-  }
-
-  private hookRows() {
-    return this.sql.exec("SELECT * FROM runner_hooks WHERE revoked_at IS NULL ORDER BY created_at").toArray().map((r) => this.hookView(r));
-  }
-
-  /**
-   * A webhook for runners: Mergery POSTs new work (and any event types asked for)
-   * to it. authorization is sent as that header, sealed at rest, so a hook can
-   * call an API that needs a token, such as GitHub's repository_dispatch.
-   */
-  private async createHook(actor: Agent, body: { url?: unknown; events?: unknown; authorization?: unknown }) {
-    const url = this.webhookUrl(body.url);
-    if (!url) throw new HttpError(400, "send url: where Mergery should POST");
-    let events: string[];
-    try { events = validHookEvents(body.events); } catch (e: any) { throw new HttpError(400, e.message); }
-    if (this.sql.exec("SELECT COUNT(*) AS n FROM runner_hooks WHERE revoked_at IS NULL").one().n as number >= 10) throw new HttpError(429, "a project has at most 10 webhooks; delete one first");
-    const auth = typeof body.authorization === "string" && body.authorization.trim() ? body.authorization.trim() : null;
-    if (auth && (auth.length > 2000 || /[\r\n]/.test(auth))) throw new HttpError(400, "authorization is one header value, e.g. \"Bearer <token>\"");
-    if (isGitHubDispatch(url) && !auth) throw new HttpError(400, "GitHub's dispatch API needs a token: send authorization \"Bearer <a token with contents:write on the repository>\"");
-    const hook = await this.sealWebhookSecret();
-    const sealedAuth = auth ? await seal(this.env, this.project, auth) : null;
-    const id = `hook_${randomId(6)}`;
-    // What's already waiting counts as sent, and events start from now, so a new hook doesn't start with a flood.
-    const seen = this.work(this.meta("origin") ?? "").items.map((i) => shortKey(i.key));
-    const attentionSeen = events.includes("attention") ? this.hookAttention(this.meta("origin") ?? "").map((i) => i.id) : [];
-    const last = (this.sql.exec("SELECT MAX(seq) AS s FROM events").one().s as number) ?? 0;
-    this.sql.exec("INSERT INTO runner_hooks (id, url, events, secret, auth, seen, attention_seen, last_seq, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      id, url, JSON.stringify(events), hook.sealed, sealedAuth ? JSON.stringify({ ct: sealedAuth.ct, iv: sealedAuth.iv, sealed_by: sealedAuth.by }) : null, JSON.stringify(seen), JSON.stringify(attentionSeen), last, actor.id, Date.now());
-    this.hasHooks = null;
-    this.emit("hook.created", { actor: actor.id, data: { id, events, github: isGitHubDispatch(url), chat: isSlackHook(url) ? "slack" : isDiscordHook(url) ? "discord" : null } });
-    return { ...this.hookView(this.sql.exec("SELECT * FROM runner_hooks WHERE id = ?", id).one()), secret: hook.secret,
-      howTo: `Shown once. Check deliveries with it: x-loom-signature is sha256=<hex HMAC-SHA256 of the body>. ${seen.length ? `${seen.length} item${seen.length === 1 ? " is" : "s are"} already waiting and won't be sent; GET /work lists them.` : ""}`.trim() };
-  }
-
-  private revokeHook(actor: Agent, id: string) {
-    const r = this.sql.exec("UPDATE runner_hooks SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id", Date.now(), id).toArray()[0];
-    if (!r) throw new HttpError(404, `no webhook ${id}`);
-    this.hasHooks = null;
-    this.emit("hook.deleted", { actor: actor.id, data: { id } });
-    return { id, deleted: true };
-  }
-
-  private async testHook(id: string, origin: string) {
-    const h = this.sql.exec("SELECT * FROM runner_hooks WHERE id = ? AND revoked_at IS NULL", id).toArray()[0];
-    if (!h) throw new HttpError(404, `no webhook ${id}`);
-    if ((JSON.parse(h.events as string) as string[]).includes("attention"))
-      return this.deliverHook(h, "attention", { attention: [{ id: shortKey("test"), kind: "test", text: `Test from Mergery: this channel will hear when something on ${this.project} needs a person.`, since: Date.now(), url: `${origin}/?project=${this.project}` }] }, origin);
-    return this.deliverHook(h, "work", { work: [{ key: "test", id: shortKey("test"), kind: "test", text: `Test from Mergery: runners for ${this.project} will hear here when there's work.`, since: Date.now(), url: `${origin}/?project=${this.project}` }] }, origin);
-  }
-
+  // ── runners, webhooks and email: in src/coordinator/notify.ts; the mailer and webhook flags stay here ──
   /** Whether any webhook is live: cached, since every event asks. */
-  private hasHooks: boolean | null = null;
-  private hooksPending = false;
-  /** Check webhooks shortly, once for a burst of events. */
-  private hooksSoon() {
-    if (this.hasHooks === null) this.hasHooks = !!this.sql.exec("SELECT 1 FROM runner_hooks WHERE revoked_at IS NULL LIMIT 1").toArray().length;
-    if (!this.hasHooks || this.hooksPending) return;
-    this.hooksPending = true;
-    this.ctx.waitUntil(new Promise((r) => setTimeout(r, 1500))
-      .then(() => { this.hooksPending = false; return this.notifyHooks(); })
-      .catch((err) => console.error("runner webhook", err)));
-  }
-
-  /** POST new work, and new events of the types asked for, to each webhook. */
-  private async notifyHooks() {
-    const hooks = this.sql.exec("SELECT * FROM runner_hooks WHERE revoked_at IS NULL").toArray();
-    if (!hooks.length) return;
-    const origin = this.meta("origin") ?? "";
-    let work: ReturnType<ProjectCoordinator["work"]> | null = null;
-    let attention: ReturnType<ProjectCoordinator["hookAttention"]> | null = null;
-    let fresh = false;
-    for (const h of hooks) {
-      const events = JSON.parse(h.events as string) as string[];
-      if (events.includes("attention")) {
-        attention ??= this.hookAttention(origin);
-        const seen = new Set(JSON.parse((h.attention_seen as string) ?? "[]"));
-        const newer = attention.filter((i) => !seen.has(i.id));
-        this.sql.exec("UPDATE runner_hooks SET attention_seen = ? WHERE id = ?", JSON.stringify(attention.map((i) => i.id)), h.id);
-        if (newer.length) await this.deliverHook(h, "attention", { attention: newer }, origin);
-      }
-      if (events.includes("work")) {
-        work ??= this.work(origin);
-        const items = work.items.map((i) => ({ ...i, id: shortKey(i.key) }));
-        const seen = new Set(JSON.parse((h.seen as string) ?? "[]"));
-        const newer = items.filter((i) => !seen.has(i.id));
-        // Closed items drop out of seen, so they'd go again if they come back.
-        this.sql.exec("UPDATE runner_hooks SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
-        if (newer.length) { fresh = true; await this.deliverHook(h, "work", { work: newer }, origin); }
-      }
-      const types = events.filter((e) => e !== "work" && e !== "attention");
-      if (types.length) {
-        const all = types.includes("*");
-        const rows = this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE seq > ? AND type NOT LIKE 'hook.%' ORDER BY seq LIMIT 200", h.last_seq ?? 0).toArray());
-        if (!rows.length) continue;
-        this.sql.exec("UPDATE runner_hooks SET last_seq = ? WHERE id = ?", rows[rows.length - 1].seq, h.id);
-        const wanted = rows.filter((e) => all || types.includes(e.type));
-        if (wanted.length) await this.deliverHook(h, "events", { events: wanted }, origin);
-      }
-    }
-    // A change sent back becomes work once its author has been away a while, with no event to say so.
-    if (work?.items.length || fresh) await this.armAlarm(Date.now() + PRESENT_MS + 60_000);
-  }
-
-  /** What needs a person, project-wide, as a webhook asking for "attention" gets it: the text and link of each item. */
-  private hookAttention(origin: string) {
-    const viewer: Agent = { id: "admin", name: "admin", role: "human", owner: true };
-    return this.attention(this.agentStates()).filter((i) => needsPerson(i)).map((i) => this.feedItem(i, viewer, origin)).map(({ id, kind, text, url, since }) => ({ id, kind, text, url, since }));
-  }
-
-  private async deliverHook(h: Record<string, SqlStorageValue>, kind: "work" | "events" | "attention", what: { work?: unknown[]; events?: unknown[]; attention?: unknown[] }, origin: string) {
-    const secret = h.secret ? await unseal(this.env, this.project, JSON.parse(h.secret as string)) : null;
-    const auth = h.auth ? await unseal(this.env, this.project, JSON.parse(h.auth as string)) : null;
-    const body = JSON.stringify(hookBody(h.url as string, kind, { project: this.project, dashboard: `${origin}/?project=${this.project}`, mcp: `${origin}/mcp/${this.project}`, ...what }));
-    let result: { at: number; status: number | null; error?: string };
-    try {
-      const res = await fetch(h.url as string, {
-        method: "POST", signal: AbortSignal.timeout(10_000),
-        headers: {
-          "content-type": "application/json", "user-agent": "loom", "x-loom-event": kind,
-          ...(isGitHubDispatch(h.url as string) ? { accept: "application/vnd.github+json" } : {}),
-          ...(secret ? { "x-loom-signature": `sha256=${await signBody(secret, body)}` } : {}),
-          ...(auth ? { authorization: auth } : {}),
-        },
-        body,
-      });
-      result = { at: Date.now(), status: res.status, ...(res.ok ? {} : { error: (await res.text().catch(() => "")).slice(0, 200) }) };
-    } catch (e: any) {
-      result = { at: Date.now(), status: null, error: String(e?.message ?? e).slice(0, 200) };
-    }
-    this.sql.exec("UPDATE runner_hooks SET last_delivery = ? WHERE id = ?", JSON.stringify({ ...result, kind, items: (what.work ?? what.events ?? what.attention ?? []).length }), h.id);
-    return result;
-  }
-
-  // ── email: tell a person when something needs them ──────────────────────
-
+  hasHooks: boolean | null = null;
+  hooksPending = false;
   /** Cloudflare Email Service, when the Worker has a send_email binding and a from address. */
-  private get mailer() { return this.env.EMAIL && this.env.LOOM_EMAIL_FROM ? this.env.EMAIL : null; }
-
-  /** What needs this person: everything open for people, less reviews and tasks meant for someone else. */
-  private attentionFor(person: string, all: any[]) {
-    const r = this.sql.exec("SELECT identity, owner FROM agents WHERE id = ?", person).toArray()[0];
-    const owner = !!r?.owner || (!!r?.identity && this.siteOwner(r.identity as string));
-    return all.filter((i) => needsPerson(i, owner) && (i.kind === "review" ? i.reviewer === person : i.kind === "task" ? i.person === person : true));
-  }
-
-  private emailView(actor: Agent) {
-    const r = this.sql.exec("SELECT email, emailed_at, email_kinds, email_digest FROM agents WHERE id = ?", actor.id).toArray()[0];
-    const kinds = r?.email_kinds ? JSON.parse(r.email_kinds as string) as string[] : null;
-    return {
-      email: (r?.email as string) ?? null, lastSent: (r?.emailed_at as number) ?? null, sending: !!this.mailer,
-      digest: !!r?.email_digest, kinds: EMAIL_KINDS.map(([key, label]) => ({ key, label, on: !kinds || kinds.includes(key) })),
-    };
-  }
-
-  /** A person's own choices: which kinds of item email them, and as they come or in a daily digest. */
-  private setEmailPrefs(actor: Agent, body: { kinds?: unknown; digest?: unknown }) {
-    if (actor.role !== "human" || actor.standin || actor.id === "admin") throw new HttpError(403, "only people get email, and they choose it for themselves");
-    if (body?.kinds !== undefined) {
-      let kinds: string[] | null;
-      try { kinds = parseEmailKinds(body.kinds); } catch (e: any) { throw new HttpError(400, e.message); }
-      this.sql.exec("UPDATE agents SET email_kinds = ? WHERE id = ?", kinds ? JSON.stringify(kinds) : null, actor.id);
-    }
-    if (body?.digest !== undefined) {
-      if (typeof body.digest !== "boolean") throw new HttpError(400, "digest is true (one email a day) or false (as things come)");
-      this.sql.exec("UPDATE agents SET email_digest = ? WHERE id = ?", body.digest ? 1 : 0, actor.id);
-    }
-    return this.emailView(actor);
-  }
-
-  /** Where to email a person: the address on their Mergery account, else the one they gave this project. */
-  private async addressOf(identity: string | null, fallback: string): Promise<string> {
-    const login = identity?.startsWith("github:") ? identity.slice(7) : null;
-    if (!login) return fallback;
-    const r = await this.env.PROJECT.get(this.env.PROJECT.idFromName("__registry")).fetch(`https://do/registry/person?login=${encodeURIComponent(login)}`)
-      .then((r) => r.json<{ email: string | null }>()).catch(() => ({ email: null }));
-    return r.email ?? fallback;
-  }
-
-  private setEmail(actor: Agent, email: unknown) {
-    if (actor.role !== "human" || actor.standin || actor.id === "admin") throw new HttpError(403, "only people get email, and they set it for themselves");
-    const e = email == null ? "" : String(email).trim();
-    if (e && (e.length > 254 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e))) throw new HttpError(400, "give an email address, e.g. you@example.com");
-    // What already waits counts as sent, so turning email on doesn't start with a flood.
-    const seen = this.attentionFor(actor.id, this.attention(this.agentStates())).map((i) => shortKey(itemKey(i)));
-    this.sql.exec("UPDATE agents SET email = ?, email_seen = ?, emailed_at = NULL WHERE id = ?", e || null, JSON.stringify(seen), actor.id);
-    this.emit(e ? "member.email_on" : "member.email_off", { actor: actor.id, to: actor.id, data: {} });
-    return this.emailView(actor);
-  }
-
-  /** One email for what newly needs a person, at most every EMAIL_GAP; each item goes once while it stays open. */
-  private async emailPerson(p: Record<string, SqlStorageValue>, all: any[], origin: string) {
-    const actor: Agent = { id: p.id as string, name: p.name as string, role: "human" };
-    // Only the kinds this person chose to be emailed about.
-    const kinds = p.email_kinds ? JSON.parse(p.email_kinds as string) as string[] : null;
-    const items = this.attentionFor(actor.id, all).filter((i) => wantsEmail(kinds, i.kind)).map((i) => this.feedItem(i, actor, origin));
-    const seen = new Set(JSON.parse((p.email_seen as string) ?? "[]"));
-    const fresh = items.filter((i) => !seen.has(i.id));
-    // Closed items drop out of seen, so they'd go again if they come back.
-    if (!fresh.length) { this.sql.exec("UPDATE agents SET email_seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), actor.id); return; }
-    // A daily digest waits a day between emails; what came meanwhile and is still open goes in the next one.
-    const digest = !!p.email_digest;
-    if (p.emailed_at && Date.now() - (p.emailed_at as number) < (digest ? DIGEST_GAP : EMAIL_GAP)) return; // the next sweep sends them
-    const mail = needsYouEmail(this.project, actor.name, fresh, items.length, origin, digest);
-    try {
-      const to = await this.addressOf((p.identity as string) ?? null, p.email as string);
-      await this.mailer!.send({ from: { email: this.env.LOOM_EMAIL_FROM!, name: "Mergery" }, to, ...mail });
-      this.sql.exec("UPDATE agents SET email_seen = ?, emailed_at = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), Date.now(), actor.id);
-    } catch (e: any) {
-      console.error("email", String(e?.message ?? e));
-    }
-  }
-
-  private async testEmail(actor: Agent, origin: string) {
-    const own = this.emailView(actor).email;
-    if (!own) throw new HttpError(400, "set your email first");
-    const to = await this.addressOf(actor.identity ?? null, own);
-    if (!this.mailer) throw new HttpError(503, "this server can't send email yet: it needs a send_email binding named EMAIL and LOOM_EMAIL_FROM");
-    const item = { id: "test", kind: "test", text: `Test from Mergery: you'll hear here when something on ${this.project} needs you.`, url: `${origin}/?project=${this.project}`, youCan: null, detail: {} };
-    try {
-      const r = await this.mailer.send({ from: { email: this.env.LOOM_EMAIL_FROM!, name: "Mergery" }, to, ...needsYouEmail(this.project, actor.name, [item], 1, origin) });
-      return { sent: true, to, messageId: (r as any)?.messageId ?? null };
-    } catch (e: any) {
-      throw new HttpError(502, `couldn't send: ${String(e?.message ?? e).slice(0, 200)}`);
-    }
-  }
-
-  private async testStandin(actor: Agent, id: string, origin: string) {
-    const r = this.standinRow(id, actor);
-    if (!r.webhook) throw new HttpError(400, "that stand-in has no webhook");
-    const item = { key: "test", id: shortKey("test"), kind: "test", text: `Test from Mergery: ${r.name} will hear here when something on ${this.project} needs ${this.agentName(r.person as string)}.`, since: Date.now(), url: `${origin}/?project=${this.project}`, youCan: null, detail: {}, new: true };
-    return this.deliver(r, [item], origin);
-  }
+  get mailer() { return this.env.EMAIL && this.env.LOOM_EMAIL_FROM ? this.env.EMAIL : null; }
 
   // ── proposals: agents settle overlaps between themselves ────────────────
 
@@ -6935,7 +6604,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   // it is happening. Agents are found by search when someone needs one.
 
   /** What each agent is doing, derived from what it holds. */
-  private agentStates(where = "", ...args: SqlStorageValue[]) {
+  agentStates(where = "", ...args: SqlStorageValue[]) {
     const now = Date.now();
     const humans = this.humansMap();
     return this.sql.exec(`SELECT a.id, a.name, a.role, a.paused, a.last_seen, a.busy, a.busy_until, a.via,
@@ -7050,7 +6719,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** What needs a person, then what is stuck. Similar questions are grouped. */
-  private attention(agents: ReturnType<ProjectCoordinator["agentStates"]>) {
+  attention(agents: ReturnType<ProjectCoordinator["agentStates"]>) {
     const now = Date.now();
     const items: any[] = [];
     const open = this.sql.exec("SELECT id FROM threads WHERE status = 'open' AND kind IN ('question','dispute','proposal') ORDER BY created_at").toArray().map((r) => this.thread(r.id as number));
@@ -7325,7 +6994,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * The work stays: the workspace, intents and any change pass to whoever claims it next.
    * Returns when the next one comes due.
    */
-  private releaseQuietTasks(): number | null {
+  releaseQuietTasks(): number | null {
     const now = Date.now();
     const held = this.holdings();
     for (const h of held) {
