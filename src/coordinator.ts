@@ -7641,7 +7641,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (req.headers.get("upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
-    pair[1].send(JSON.stringify({ kind: "state", state: this.state() }));
+    // Pages ask for what they need ("overview") once open. Sending the full
+    // state() here cost about 1.2 MB and half a second per connect, and no
+    // client read it.
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
