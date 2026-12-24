@@ -19,6 +19,7 @@ import { READ_ONLY, SAMPLE_PROJECT, handleSample, sampleListing } from "./sample
 import { VERSION_PREFIX, assetVersion, serveVersioned } from "./assets";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
+export { MergeFlow } from "./mergeflow";
 
 const PROJECT_NAME = /^[a-z0-9][a-z0-9-]{1,40}$/;
 

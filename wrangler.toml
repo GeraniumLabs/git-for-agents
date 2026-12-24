@@ -95,6 +95,14 @@ jurisdiction = "eu"
 # bucket_name = "loom-context-fedramp"
 # jurisdiction = "fedramp"
 
+# Each merge of the queue runs as a Workflow (src/mergeflow.ts): the project's object still picks what
+# merges in what order, and the Workflow runs the merge's steps (fold, checks, land) as calls back into it,
+# so a reset partway reruns one step instead of cutting the merge off. Remove this to merge inline in the alarm.
+[[workflows]]
+name = "mergery-merge"
+binding = "MERGE_FLOW"
+class_name = "MergeFlow"
+
 # Artifacts event subscriptions: each workspace's pushes arrive here (src/events.ts).
 [[queues.consumers]]
 queue = "loom-artifacts-events"
@@ -154,6 +162,12 @@ name = "EMAIL"
 [[env.local.durable_objects.bindings]]
 name = "PROJECT"
 class_name = "ProjectCoordinator"
+
+# Workflows run locally under wrangler dev.
+[[env.local.workflows]]
+name = "mergery-merge-local"
+binding = "MERGE_FLOW"
+class_name = "MergeFlow"
 
 [[env.local.r2_buckets]]
 binding = "CONTEXT"

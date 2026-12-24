@@ -44,7 +44,8 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
-import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents } from "./coordinator/merge";
+import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents, type Landed, type Staged } from "./coordinator/merge";
+import { endFlow, flowAfter, flowChecks, flowFold, flowIds, flowLand, flowsOn, startFlow, watchFlow } from "./coordinator/mergeflow";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
@@ -2610,6 +2611,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** Backs the alarm off when a deadline stays due alarm after alarm (src/alarmbreaker.ts). */
   private breaker = newBreaker();
 
+  // The merge queue's Workflow calls these, one per step (src/mergeflow.ts, src/coordinator/mergeflow.ts).
+  // Each answers null for a run that isn't this project's current merge, so an old instance run again does nothing.
+  async mergeFlowFold(run: string, ids: number[]): Promise<Staged | null> { return flowFold(this, run, ids); }
+  async mergeFlowChecks(staged: Staged): Promise<Staged | null> { return flowChecks(this, staged); }
+  async mergeFlowLand(staged: Staged): Promise<Landed[] | null> { return flowLand(this, staged); }
+  async mergeFlowAfter(run: string, landed: Landed[]): Promise<void> { return flowAfter(this, run, landed); }
+  async mergeFlowEnd(run: string, failed?: string): Promise<void> { return endFlow(this, run, failed); }
+
   async alarm() {
     const alarmStarted = Date.now();
     const nextDeadline = Math.min(sweepReviewRequests(this) ?? Infinity, sweepQuestions(this) ?? Infinity, sweepAgentReviews(this) ?? Infinity, sweepAgentEvals(this) ?? Infinity, this.releaseQuietTasks() ?? Infinity);
@@ -2621,6 +2630,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
     hooksSoon(this);
+    // A merge running as a Workflow holds the queue until its last step ends it (or watchFlow finds it gone).
+    const flowing = await watchFlow(this).catch((e) => { console.error("merge workflow watch", e); return true; });
     // Nothing is merging in this object right now (or the lock outlived the alarm limit), so a change still "merging" was cut off: finish it from main.
     if (!isMergeLockActive(this.mergingSince)) {
       this.mergingSince = null;
@@ -2635,7 +2646,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const passStarted = Date.now();
     this.mergingSince = passStarted;
     try {
-      for (;;) {
+      for (;!flowing;) {
         // Another batch could run past the alarm's limit: leave it to the next alarm, which the
         // retry below arms right away, so each batch with checks gets a whole pass to itself.
         if (this.checks && Date.now() - passStarted > 60_000) break;
@@ -2651,6 +2662,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const batch = alone ? [alone] : ids;
         const due = this.checks ? holdOverBudget(this, batch) : batch;
         if (!due.length) continue;
+        // As a Workflow: this pass only starts it, and its last step brings the alarm back for the next batch.
+        if (flowsOn(this) && (await startFlow(this, due))) break;
         this.mergeDeadline = Date.now() + MERGE_PASS_MS;
         try {
           await mergeBatch(this, due);
@@ -2671,7 +2684,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // whose task waits on another task isn't due until that one merges, and
     // the merge that unblocks it picks it up in the loop above. Counting it
     // here re-armed the alarm every 100ms for as long as the wait lasted.
-    const retry = this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
+    // While a Workflow merge runs, queued changes wait for its end, which arms the alarm: counting them here
+    // would bring the alarm back every second for nothing.
+    const retry = this.meta("merge_flow") ? null : this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
       WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))`).one().t as number | null;
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
@@ -5206,7 +5221,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // settles a cut-off one MERGE_STALL_MS after that. Listed (and emailed) only once both have had their chance;
     // at MERGE_STALL_MS a change still in its checks, or one about to be reconciled, went out as "stuck" (Dec 23:
     // #87's email went out a second after the queue had already recorded it as merged).
+    const flowHolds = flowIds(this);
     for (const r of this.sql.exec("SELECT id, updated_at FROM changes WHERE status = 'merging' AND updated_at < ?", now - MERGE_LOCK_MS - MERGE_STALL_MS).toArray()) {
+      // A Workflow merge has no 15-minute limit (long checks), and watchFlow settles one that died.
+      if (flowHolds.has(r.id as number)) continue;
       items.push({ kind: "stuck", reason: "merge cut off partway", detail: `#${r.id}`, change: r.id, since: r.updated_at, action: "merge", forYou: true, owners: true, todo: "Check main and finish it, or withdraw it from the queue." });
     }
     const rank: Record<string, number> = { dispute: 0, question: 1, approval: 2, brief: 2, review: 2, task: 2, stuck: 3 };
