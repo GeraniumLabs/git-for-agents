@@ -81,6 +81,9 @@ async function main() {
   await bex.write(ws2, { "shout.js": (await bex.read("shout.js", ws2)).replaceAll("greet", "hello") }, "Use hello()");
   const again = await bex.req("POST", `/tasks/${t2.id}/checks`);
   log("bex", `run_checks: ${again.ok ? "pass" : "FAIL"}`);
+  // The sync kept the approval and put #2 back in the queue, which merges it again (and fails it again: the
+  // synced head still calls greet). Updating while it merges is refused, so let that merge finish first.
+  await waitFor(`#${c2.id} to finish its merge`, async () => !["queued", "merging"].includes((await admin.change(c2.id)).status));
   await bex.update(c2.id, "Add shout() on top of hello()");
   await rex.review(c2.id, "approve", "Fixed for the rename.");
   await waitFor(`#${c2.id} to land`, async () => (await admin.change(c2.id)).status === "merged");

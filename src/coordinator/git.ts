@@ -100,7 +100,11 @@ export function setGitServiceMode(co: Coord, mode: unknown) {
 
 /** The git service's state for settings and the admin: the mode, and the last time it fell back. */
 export function gitServiceStatus(co: Coord) {
-  return { mode: gitServiceMode(co), available: !!gitCaller(co.env, co.project), lastFallback: JSON.parse(co.meta("git_service_fallback") ?? "null") };
+  return { mode: gitServiceMode(co), available: !!gitCaller(co.env, co.project), lastFallback: fallbackOf(co) };
+}
+
+function fallbackOf(co: Coord): { at: number; purpose: string; error: string } | null {
+  try { return JSON.parse(co.meta("git_service_fallback") ?? "null"); } catch { return null; }
 }
 
 /**

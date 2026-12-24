@@ -14,7 +14,7 @@ each split follows.
 | `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
 | `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
 
-Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events), `merge.ts` (the merge queue: passes, retries, conflicts, reconcile, sync, what happens on landing), `mirror.ts` (main out to GitHub, release tags), `checks.ts` (checks, check secrets, git notes, reverts, bisects), `previews.ts`. Pure helpers with no storage stay where they
+Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events), `merge.ts` (the merge queue: passes, retries, conflicts, reconcile, sync, what happens on landing), `mergeflow.ts` (merges run as Workflows), `mirror.ts` (main out to GitHub, release tags), `checks.ts` (checks, check secrets, git notes, reverts, bisects), `previews.ts`. Pure helpers with no storage stay where they
 were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 `src/coordinator/` is the part that touched `this`.
 
@@ -29,6 +29,18 @@ and call git only through `git.ts`. `commits()` stays in the class (a hot spot)
 but reads through `readCommits`. `alarm()` stays too and calls `mergeBatch` and
 `reconcileMerging`.
 
+### Merges as Workflows
+
+With the `MERGE_FLOW` binding, `alarm()` still picks each batch from the SQL
+queue, but starts a `MergeFlow` Workflow (`src/mergeflow.ts`) instead of
+merging in the alarm. Its steps call the class's `mergeFlow*` methods, which
+run one step of `merge.ts` each (`foldMerge`, `checkMerge`, `landMerge`,
+`afterMerge`) through `mergeflow.ts`. Between steps the tip waits on a
+`mergery-merge/<run>-…` branch of main's repository, so every step reopens main
+with `openMain` and holds nothing in memory. One Workflow merge runs per project
+(`merge_flow` in meta); its `end` step clears it and re-arms the alarm, and the
+alarm's `watchFlow` settles one whose instance died. Without the binding,
+`mergeBatch` runs the same steps inline, carrying one checkout.
 
 ### The git service (task 118)
 
