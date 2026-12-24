@@ -3658,3 +3658,34 @@ test("a protected change an agent also asks a person to review is one card in Ne
   assert.deepEqual(detail.personAsk.map((a: any) => a.kind), ["approval"]);
   assert.match(detail.personAsk[0].why, /protected paths.*ada asked mia to review it/);
 });
+
+test("the inbox reads each project's digest from the registry: members see their projects, strangers don't, and new members appear", { skip: !url, timeout: 60_000 }, async () => {
+  const tag = Date.now().toString(36).slice(-5);
+  const signIn = async (login: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const [alice, bob] = [`ian${tag}`, `ibo${tag}`];
+  const as = (cookie: string) => (method: string, path: string, body?: unknown) => fetch(`${url}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const [A, B] = [as(await signIn(alice)), as(await signIn(bob))];
+  await fetch(`${url}/api/admin/creators`, { method: "POST", headers: { authorization: `Bearer ${env.LOOM_ADMIN_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ login: alice }) });
+  const name = project("e2e-inbox");
+  assert.equal((await A("POST", "/api/projects", { name, description: "inbox" })).status, 200);
+  const inProject = async (who: typeof A) => (await (await who("GET", "/api/inbox")).json()).projects.find((p: any) => p.name === name);
+  // Before its first digest the project is asked directly; afterwards the registry answers. Same answer either way.
+  const first = await inProject(A);
+  assert.equal(first.owner, true);
+  assert.equal(first.description, "inbox");
+  assert.equal(await inProject(B), undefined, "bob isn't a member");
+  assert.equal((await A("POST", `/api/projects/${name}/members`, { login: bob })).status, 200);
+  let seen: any;
+  for (let i = 0; i < 25 && !seen; i++) {
+    seen = await inProject(B);
+    if (!seen) await new Promise((r) => setTimeout(r, 1000));
+  }
+  assert.ok(seen, "bob sees the project once he's added");
+  assert.equal(seen.owner, false);
+  assert.equal(seen.summary.needsYou, seen.items.length);
+  // Once the digest is pushed (at most ~10 s after the last event), alice's view still reads the same.
+  await new Promise((r) => setTimeout(r, 11_000));
+  const later = await inProject(A);
+  assert.equal(later.owner, true);
+  assert.ok(later.items.every((i: any) => i.url.startsWith(url!)), "links carry the origin");
+});
