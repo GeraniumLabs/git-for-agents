@@ -4,10 +4,10 @@
 // into main through a queue. Main is only ever written by this object.
 import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
-import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileConflict, type FileChange, type Remote, type TagObject, type TagUpdate } from "./gitops";
+import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileChange, type TagObject, type TagUpdate } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern } from "./paths";
-import { MERGE_ATTEMPTS, MERGE_LOCK_MS, MERGE_PASS_MS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "./mergelock";
+import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
 import { makeStore, type RepoStore } from "./store";
 import { contextBucket, artifactsNamespace, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
 import { subscribePushes, unsubscribe, type Push } from "./events";
@@ -45,9 +45,10 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
+import { enqueue, mergeBatch, mergeMessage, reconcileMerging, recordConflict, sync, unblockDependents } from "./coordinator/merge";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, mainRemote, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
-import { aliveAt, DELEGATE_ID, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
-import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { aliveAt, CheckBudgetError, DELEGATE_ID, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, MERGE_IDENTITY, MERGE_STALL_MS } from "./coordinator/shared";
+import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
@@ -73,12 +74,6 @@ function explanationsOf(v: unknown): Record<string, string> {
 
 /** The longest an agent can say it is busy for in one heartbeat. */
 const BUSY_MAX_MIN = 120;
-/** The project's check minutes for the day are used up; the merge queue waits until `until`. */
-class CheckBudgetError extends Error {
-  constructor(readonly minutes: number, readonly until: number, message?: string) {
-    super(message ?? `This project used its ${minutes} minutes of checks for today. The merge queue waits until ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC, or its owner's plan can be raised.`);
-  }
-}
 /** A month as people say it: "December". */
 const monthName = (t: number) => new Date(t).toLocaleString("en-US", { month: "long", timeZone: "UTC" });
 /** Which plan to suggest when a pool runs out. */
@@ -123,7 +118,6 @@ const AUTO_BISECT_AFTER = 3;
 const MAX_APPROACH = 280;
 /** Sent on every response to an agent that has directives it hasn't acknowledged (URI-encoded JSON). */
 export const DIRECTIVES_HEADER = "x-loom-directives";
-const MERGE_IDENTITY = { name: "Mergery merge queue", email: "merge-queue@mergery.dev" };
 /** Project-wide events every agent hears about, whatever it is working on. */
 const STEERING = new Set(["directive", "main.frozen", "main.unfrozen", "paths.protected", "delegate.configured"]);
 /**
@@ -165,10 +159,6 @@ const MERGE_BATCH = 4;
 const MIRROR_PUSH_MS = 120_000;
 /** How long a passing check run stands for the same files: long enough for retries and queue order, short enough that a dependency that moved underneath gets tested again. */
 const CHECK_PASS_TTL_MS = 24 * 3_600_000;
-/** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
-const RECONCILE_HISTORY = 50;
-/** A merge still "merging" this long after it started was cut off (the object restarted mid-merge): check main and finish it. */
-const MERGE_STALL_MS = 5 * 60_000;
 /** How long a workspace outlives the change that landed (or closed) it, before its Artifacts repo is deleted. */
 const WORKSPACE_GRACE_MS = 10 * 60_000;
 
@@ -258,7 +248,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
     },
   });
-  private mergingSince: number | null = null;
+  mergingSince: number | null = null;
+
+  /** The Durable Object's state, for modules: `ctx` is protected on DurableObject, so Coord can't list it. */
+  get durable(): DurableObjectState {
+    return this.ctx;
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -643,7 +638,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return JSON.parse(this.meta("no_review_paths") ?? "[]");
   }
   /** Whether every file in a change is on a no-review path (protected paths still need their person). */
-  private skipsReview(files: FileChange[]): boolean {
+  skipsReview(files: FileChange[]): boolean {
     const free = this.noReviewPaths;
     return free.length > 0 && files.length > 0 && files.every((f) => free.some((p) => matches(p, f.path)));
   }
@@ -679,7 +674,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The project's check command (e.g. `npm ci && npm test`), run before anything lands. Empty: no checks. */
-  private get checks(): { command: string; timeoutSec: number; size: CheckSize } | null {
+  get checks(): { command: string; timeoutSec: number; size: CheckSize } | null {
     const command = this.meta("checks_command");
     return command ? { command, timeoutSec: Number(this.meta("checks_timeout") ?? "600"), size: this.checkSize } : null;
   }
@@ -715,7 +710,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * asks whether any is left, add counts what was used. Null when the plan
    * meters nothing. A registry hiccup never stops the work: it fails open.
    */
-  private async meter(meter: Meter, opts: { gate?: boolean; add?: number }): Promise<{ ok: boolean; used: number; cap: number; month: string; resets: number } | null> {
+  async meter(meter: Meter, opts: { gate?: boolean; add?: number }): Promise<{ ok: boolean; used: number; cap: number; month: string; resets: number } | null> {
     const plan = this.meta("plan");
     if (!metered(this.env, plan)) return null;
     const cap = this.limits[METER_CAP[meter]];
@@ -1098,7 +1093,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       explained: c.explained ? JSON.parse(c.explained as string) : {},
     } as any;
   }
-  private activeIntents(excludeAgent?: string) {
+  activeIntents(excludeAgent?: string) {
     return this.sql
       .exec("SELECT * FROM intents WHERE released_at IS NULL")
       .toArray()
@@ -1751,7 +1746,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "changes" && b && c === "withdraw" && m === "POST") return json(this.withdrawChange(actor, Number(b), body.reason));
     if (a === "changes" && b && c === "reconcile" && m === "POST") {
       ownerOnly("check main and finish a merge");
-      const [r] = await this.reconcileMerging([Number(b)], actor);
+      const [r] = await reconcileMerging(this, [Number(b)], actor);
       return json({ ...(r ?? { id: Number(b), outcome: "nothing to do" }), change: this.change(Number(b)).status });
     }
     if (a === "changes" && b && c === "preview" && m === "POST") return json(await this.requestPreview(actor, Number(b)));
@@ -1764,9 +1759,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "changes" && b && c === "revert" && m === "POST") return json(await this.revertChange(actor, Number(b), body));
     if (a === "bisects" && m === "POST" && !b) return json(await this.startBisect(actor, body));
     if (a === "bisects" && m === "GET") return json(b ? this.bisectView(Number(b)) : { bisects: this.sql.exec("SELECT id FROM bisects ORDER BY id DESC LIMIT 20").toArray().map((r) => this.bisectView(r.id as number)) });
-    if (a === "changes" && b && c === "sync") return json(await this.sync(actor, { changeId: Number(b) }, body.resolutions));
+    if (a === "changes" && b && c === "sync") return json(await sync(this, actor, { changeId: Number(b) }, body.resolutions));
     if (a === "tasks" && b && c === "checks" && m === "POST") return json(await this.checkWorkspace(actor, Number(b)));
-    if (a === "tasks" && b && c === "sync") return json(await this.sync(actor, { taskId: Number(b) }, body.resolutions));
+    if (a === "tasks" && b && c === "sync") return json(await sync(this, actor, { taskId: Number(b) }, body.resolutions));
     if (a === "messages" && m === "POST") return json(this.message(actor, body));
     if (a === "threads" && !b && m === "POST") {
       const t = this.openThread(actor, body);
@@ -2363,7 +2358,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // the context is saved; then there's nothing left to ask for or enqueue.
     const current = this.change(id).status;
     if (current === "review") this.requestReview(id, actor.id);
-    else if (current === "queued" && status === "queued") await this.enqueue(id);
+    else if (current === "queued" && status === "queued") await enqueue(this, id);
     this.queueEvals(id);
     const contest = this.openContest(body.taskId);
     if (contest) this.contestEntered(contest.id as number);
@@ -2419,7 +2414,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.requestReview(id, actor.id);
         this.askAgainAfterRework(ch, actor);
       }
-    } else await this.enqueue(id);
+    } else await enqueue(this, id);
     this.queueEvals(id);
     const contest = this.openContest(ch.task_id);
     if (contest) await this.settleContest(contest.id as number);
@@ -2525,7 +2520,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return filterStackUndeclared(files.map((f) => f.path), declared, parentFiles, isHousekeeping);
   }
 
-  private requestReview(id: number, author: string) {
+  requestReview(id: number, author: string) {
     const reviewers = this.sql.exec("SELECT id FROM agents WHERE role = 'reviewer' AND id NOT IN (?, ?)", author, REVIEW_AGENT_ID).toArray();
     // If nobody takes it in time, Mergery's review agent will.
     if (this.reviewAgent.enabled) void this.armAlarm(Date.now() + this.reviewAgent.afterMinutes * 60_000 + 1000);
@@ -2883,7 +2878,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (ch.status !== "review") return;
     const contest = this.openContest(ch.task_id);
     if (contest) return this.settleContest(contest.id as number);
-    if (this.approval(id).ok) await this.enqueue(id);
+    if (this.approval(id).ok) await enqueue(this, id);
   }
 
   // ── track records: how each agent's work and judgment turned out ─────────
@@ -3135,15 +3130,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.maybeEnqueue(winner);
   }
 
-  // ── merge queue ──────────────────────────────────────────────────────────
-
-  private async enqueue(id: number) {
-    this.setMeta(`merge_attempts:${id}`, null);
-    this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), id);
-    const position = this.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE status IN ('queued','merging') AND id <= ?", id).one().n;
-    this.emit("change.queued", { change: id, task: this.change(id).task_id, data: { position } });
-    await this.ctx.storage.setAlarm(Date.now());
-  }
+  // ── the alarm: drives the merge queue (src/coordinator/merge.ts) and every sweep ──
 
   /** Backs the alarm off when a deadline stays due alarm after alarm (src/alarmbreaker.ts). */
   private breaker = newBreaker();
@@ -3162,7 +3149,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Nothing is merging in this object right now (or the lock outlived the alarm limit), so a change still "merging" was cut off: finish it from main.
     if (!isMergeLockActive(this.mergingSince)) {
       this.mergingSince = null;
-      await this.reconcileMerging().catch((e) => console.error("reconcile", e));
+      await reconcileMerging(this).catch((e) => console.error("reconcile", e));
     }
     if (isMergeLockActive(this.mergingSince)) {
       // Re-arm for when the current pass would be stale, so a cut-off pass that leaves this isolate alive still recovers.
@@ -3191,7 +3178,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (!due.length) continue;
         this.mergeDeadline = Date.now() + MERGE_PASS_MS;
         try {
-          await this.mergeBatch(due);
+          await mergeBatch(this, due);
         } finally {
           this.mergeDeadline = null;
           // The merge fetched each change's workspace into main's objects. Kept as the seed, those packs
@@ -3221,89 +3208,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }, alarmStarted);
     if (trip) console.error(`alarm loop: the ${trip} deadline stayed due for ${this.breaker.streak} quick alarms in a row; backing off`);
     if (at != null) await this.ctx.storage.setAlarm(at);
-  }
-
-  /**
-   * Merge a batch of queued changes into main in one pass: fetch main once,
-   * fold each change in on top of the previous one (a commit per change, so
-   * history stays per change), and push once. A change that conflicts with
-   * main or with an earlier change in the batch is routed back to its agent;
-   * the rest still land. With many agents this is what keeps the queue moving:
-   * the cost of a pass is mostly fetching and pushing main.
-   */
-  private async mergeBatch(ids: number[]) {
-    const now = () => Date.now();
-    for (const id of ids) {
-      this.sql.exec("UPDATE changes SET status = 'merging', updated_at = ? WHERE id = ?", now(), id);
-      this.emit("merge.started", { change: id, task: this.change(id).task_id, data: { batch: ids.length } });
-    }
-    // If this object is cut off mid-merge (after main moved, say), nothing would ever finish these:
-    // come back and reconcile them with main.
-    await this.armAlarm(now() + MERGE_STALL_MS + 10_000);
-    let landed: { ch: any; before: string; commit: string }[] = [];
-    let w: Workspace, mainW: Remote, main: string;
-    try {
-      mainW = await mainRemote(this, "write");
-      w = await openMain(this, "write", mainW, MERGE_HISTORY);
-      main = (await w.head())!;
-    } catch (e: any) {
-      return this.retryMerge(ids, e);
-    }
-    let tip = main;
-    for (const id of ids) {
-      const ch = this.change(id);
-      try {
-        const head = await w.fetchFrom(`ws${id}`, remote(this, ch.workspace, await token(this, ch.workspace, "read")), "main", WS_DEPTH);
-        if (head !== ch.head) {
-          // The agent pushed after review. Approval covered a different commit.
-          this.sql.exec("UPDATE changes SET status = 'review', head = ?, updated_at = ? WHERE id = ?", head, now(), id);
-          this.emit("change.updated", { change: id, task: ch.task_id, data: { head, reason: "workspace moved after approval; review again" } });
-          this.requestReview(id, ch.agent_id);
-          continue;
-        }
-        let commit: string;
-        if (await w.isAncestor(head, tip)) commit = tip;
-        else if (await w.isAncestor(tip, head)) commit = head;
-        else {
-          const result = await w.merge(tip, head);
-          if (!result.tree) { this.recordConflict(ch, result.conflicts); continue; }
-          commit = await w.commit(result.tree, [tip, head], this.mergeMessage(ch), MERGE_IDENTITY);
-        }
-        landed.push({ ch, before: tip, commit });
-        tip = commit;
-      } catch (e: any) {
-        await this.retryMerge([id], e);
-      }
-    }
-    if (!landed.length) return;
-    if (this.checks && tip !== main) {
-      try {
-        ({ landed, tip } = await this.checkBatch(w, main, landed));
-      } catch (e: any) {
-        // The runner itself failed (not the tests): try again shortly.
-        return this.retryMerge(landed.map((l) => l.ch.id), e);
-      }
-      if (!landed.length) return;
-    }
-    try {
-      if (tip !== main) await w.push(mainW, tip);
-    } catch (e: any) {
-      return this.retryMerge(landed.map((l) => l.ch.id), e);
-    }
-    // Main has moved: record every landed change before anything else can go wrong. Files and the
-    // rest come after, so a cut-off here leaves records that say merged, not "merging" forever.
-    let version = this.mainVersion;
-    const versions = landed.map(({ before, commit }) => (commit !== before ? ++version : version));
-    for (const [n, { ch, before, commit }] of landed.entries()) this.markMerged(ch, before, commit, versions[n], true);
-    for (const [n, { ch, before, commit }] of landed.entries()) {
-      const files = await w.changes(before, commit);
-      const unreviewed = this.skipsReview(ch.files) && !this.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? LIMIT 1", ch.id).toArray().length;
-      await this.afterMerged(ch, commit, versions[n], files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
-    }
-    // Why each change landed travels with the repository, as git notes on main.
-    const notes = landed.filter((l) => l.commit !== l.before).map(({ ch, commit }) => ({ id: ch.id as number, oid: commit }));
-    this.notesChain = this.notesChain.then(() => this.writeGitNotes(notes)).catch((e) => console.error("git notes", e));
-    this.ctx.waitUntil(this.notesChain);
   }
 
   // ── main out to GitHub: a mirror that keeps up, and one-off exports (src/mirror.ts) ──
@@ -3419,7 +3323,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The mirror keeping up: after a landing, push main if the mirror is on. Landings close together share one push. */
-  private mirrorSoon() {
+  mirrorSoon() {
     const c = this.mirrorConfig;
     if (!c?.auto || this.mirrorQueued) return;
     this.mirrorQueued = true;
@@ -3504,7 +3408,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return run;
   }
 
-  private notesChain: Promise<void> = Promise.resolve();
+  notesChain: Promise<void> = Promise.resolve();
 
   // Trust add-on (src/trust.ts): mirrors notes, decisions and merges into a Trust space when the
   // project connected its own space, or the server has TRUST_URL, and an owner turned it on. Mergery's notes stay
@@ -3640,7 +3544,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       },
     });
   }
-  private trust(label: string, work: (t: TrustLink) => Promise<unknown>) {
+  trust(label: string, work: (t: TrustLink) => Promise<unknown>) {
     if (!this.trustOn) return;
     const link = this.trustClient();
     this.trustChain = this.trustChain
@@ -3744,61 +3648,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
       items.push({ local, status: m.status, text: m.text });
     }
     return { counts, items: items.reverse().slice(0, 20) };
-  }
-
-  /**
-   * The records that say a change landed, in one synchronous step (a Durable
-   * Object can't be cut off between these): the change, its task, its
-   * intents, its workspace, and main's version. Tasks that depend on it can
-   * be claimed from here on.
-   */
-  private markMerged(ch: any, before: string, commit: string, version: number, advanceMain: boolean) {
-    const t = Date.now();
-    this.sql.exec("UPDATE changes SET status = 'merged', merged_commit = ?, merged_version = ?, merged_before = ?, updated_at = ? WHERE id = ?", commit, version, before, t, ch.id);
-    this.sql.exec("UPDATE tasks SET status = 'merged', updated_at = ? WHERE id = ?", t, ch.task_id);
-    this.sql.exec("UPDATE tasks SET status = 'merged', updated_at = ? WHERE winner = ?", t, ch.id);
-    for (const team of this.sql.exec("SELECT id FROM teams WHERE goal_task = ? AND status = 'active'", ch.task_id).toArray()) endTeam(this, team.id as number, ch.agent_id, `its goal, task #${ch.task_id}, landed`);
-    this.sql.exec("UPDATE intents SET released_at = ? WHERE task_id = ? AND released_at IS NULL", t, ch.task_id);
-    this.sql.exec("UPDATE workspaces SET status = 'merged', done_at = ? WHERE name = ?", t, ch.workspace);
-    this.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND status IN ('open','accepted')", t, ch.id);
-    this.setMeta(`merge_attempts:${ch.id}`, null);
-    if (advanceMain && version >= this.mainVersion) {
-      this.setMeta("main_version", String(version));
-      this.setMeta("main_head", commit);
-      this.readCache.mainMoved(this.mainRepo);
-    }
-    this.readCache.drop(ch.workspace);
-  }
-
-  /** What follows a landing: the event, memory, stale-workspace advice, unblocked tasks. */
-  private async afterMerged(ch: any, commit: string, version: number, files: FileChange[], data: Record<string, unknown>) {
-    this.emit("change.merged", { actor: ch.agent_id, change: ch.id, task: ch.task_id, data: { commit, version, files, ...data } });
-    await this.meter("changes", { add: 1 });
-    this.mirrorSoon();
-    // A tag git turned away earlier gets another try.
-    if (this.tagsPending("git")) this.ctx.waitUntil(this.serialTags(() => this.syncTags("git")).catch((e) => console.error("tags", e)));
-    if (files.some((f) => isTest(f.path))) this.mainTestsStale = true;
-    this.learn(ch.agent_id, "wrote", files, ch.symbols ?? {});
-    await this.notesFromContext(ch).catch((e) => console.error("notes", e));
-    this.adviseStale(ch.id, files.map((f) => f.path));
-    this.trust(`merge of #${ch.id}`, async (t) => {
-      const { flagged } = await t.merged(ch.agent_id, commit, `#${ch.id} ${ch.title ?? ""}`.trim(), files.map((f) => f.path));
-      this.setMeta("trust_last_merge", JSON.stringify({ change: ch.id, commit, stale: flagged.length }));
-      if (flagged.length) this.sql.exec("UPDATE trust_links SET status = 'stale', note = ? WHERE entry IN (SELECT value FROM json_each(?))", `#${ch.id}`, JSON.stringify(flagged));
-    });
-    this.unblockDependents(ch.task_id as number);
-    // Rebuild the repo skills index when a landing touched a guide or skill, so the next agent gets the new text.
-    if (files.some((f) => isRuleFile(f.path))) this.ctx.waitUntil(this.skillIndex().catch((e) => console.error("skills", e)));
-  }
-
-  /** Emit task.unblocked for tasks waiting on a completed code or deliverable task. */
-  private unblockDependents(completedTaskId: number) {
-    const unblocked = new Set<number>();
-    for (const r of this.sql.exec("SELECT id FROM tasks WHERE waits_for = ? AND status NOT IN ('merged','done','closed')", completedTaskId).toArray()) unblocked.add(r.id as number);
-    for (const r of this.sql.exec("SELECT id, depends_on FROM tasks WHERE status = 'open' AND depends_on != '[]'").toArray()) {
-      if (readIds(r.depends_on).includes(completedTaskId)) unblocked.add(r.id as number);
-    }
-    for (const id of unblocked) this.emit("task.unblocked", { task: id, data: { after: completedTaskId } });
   }
 
   // ── deliverables: non-code task outputs and human review ────────────────
@@ -4000,7 +3849,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.sql.exec("UPDATE deliverables SET status = 'approved', updated_at = ? WHERE id = ?", now, latest.id);
       this.sql.exec("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?", now, taskId);
       this.emit("deliverable.approved", { actor: actor.id, task: taskId, to: latest.agent_id as string, data: { deliverableId: latest.id, revision: latest.revision, title: latest.title, feedback } });
-      this.unblockDependents(taskId);
+      unblockDependents(this, taskId);
     } else {
       this.sql.exec("UPDATE deliverables SET status = 'revision_requested', updated_at = ? WHERE id = ?", now, latest.id);
       this.sql.exec("UPDATE tasks SET status = 'revision_requested', updated_at = ? WHERE id = ?", now, taskId);
@@ -4011,83 +3860,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /**
-   * Finish merges that were cut off: a change still "merging" with no merge
-   * running. Main is the truth. If main already contains the change's head,
-   * the change landed: record it, at the commit that brought it in. If not,
-   * it goes back in the queue. Runs from the alarm, and for an owner's
-   * "Check main and finish".
-   */
-  private async reconcileMerging(only?: number[], by?: Agent): Promise<{ id: number; outcome: string; commit?: string }[]> {
-    const stale = Date.now() - MERGE_STALL_MS;
-    // Open changes whose workspace is gone can never land: withdraw them rather than retry forever.
-    for (const r of this.sql.exec("SELECT c.id, c.workspace FROM changes c JOIN workspaces w ON w.name = c.workspace WHERE c.status NOT IN ('merged','closed','abandoned','merging') AND w.status = 'deleted'").toArray()) {
-      this.withdraw(r.id as number, null, `its workspace ${r.workspace} was deleted, so it can't land; push the work to a new task if it's still needed`);
-    }
-    const rows = only?.length
-      ? this.sql.exec("SELECT id FROM changes WHERE id IN (SELECT value FROM json_each(?)) AND status NOT IN ('closed','abandoned')", JSON.stringify(only)).toArray()
-      : this.sql.exec("SELECT id FROM changes WHERE status = 'merging' AND updated_at < ?", stale).toArray();
-    if (!rows.length) return [];
-    const out: { id: number; outcome: string; commit?: string }[] = [];
-    let w: Workspace;
-    try {
-      w = await openMain(this, "read", undefined, MERGE_HISTORY);
-    } catch (e) {
-      console.error("reconcile: can't read main", e);
-      return [];
-    }
-    const tip = (await w.head())!;
-    for (const r of rows) {
-      const ch = this.change(r.id as number);
-      if (ch.status === "merging" && isMergeLockActive(this.mergingSince)) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
-      let onMain = false;
-      // A change cut off after main moved landed in the last few commits: look that far back, not through
-      // all of history, which is what a "no" (the usual answer) would otherwise fetch.
-      try { onMain = !!ch.head && (await w.isAncestor(ch.head, tip, RECONCILE_HISTORY)); } catch { onMain = false; /* main never received the commit */ }
-      if (!onMain) {
-        if (ch.status === "merging") {
-          // Count it like any failed attempt: a merge that is cut off every time (checks that outlast
-          // the alarm, say) otherwise loops forever, paying for a machine each round.
-          // A cut-off is the queue's trouble (the object ran out of memory or was restarted), not the change's:
-          // count it like any failed attempt, which slows the retries down past MERGE_ATTEMPTS, and keep the approval.
-          const attempts = this.countMergeFailure(ch, "the merge was cut off before main moved; trying again", true);
-          await this.armAlarm(Date.now() + mergeRetryDelay(attempts));
-        }
-        out.push({ id: ch.id, outcome: ch.status === "merging" ? "requeued" : "not on main" });
-        continue;
-      }
-      // The commit that brought the change in: the queue's merge commit with the head as a later
-      // parent, or the head itself when main fast-forwarded to it. Main's first-parent line can't
-      // say: a later workspace merge may have fast-forwarded main past the queue's merge commit.
-      const history = await w.log(tip, 1000);
-      const merge = history.find((c) => c.message.startsWith(`Merge change #${ch.id}:`) && c.parents.slice(1).includes(ch.head))
-        ?? history.find((c) => c.parents.slice(1).includes(ch.head));
-      const landing: string = merge?.oid ?? ch.head;
-      const before: string | null = merge ? merge.parents[0] : ((await w.parents(ch.head))[0] ?? null);
-      // Already merged (an owner asked again): only correct where it says it landed.
-      if (ch.status === "merged") {
-        if (ch.merged_commit !== landing) this.sql.exec("UPDATE changes SET merged_commit = ?, merged_before = ? WHERE id = ?", landing, before, ch.id);
-        out.push({ id: ch.id, outcome: ch.merged_commit !== landing ? "corrected" : "already merged", commit: landing });
-        continue;
-      }
-      const same = this.sql.exec("SELECT merged_version FROM changes WHERE merged_commit = ? AND status = 'merged' AND id != ? LIMIT 1", landing, ch.id).toArray()[0];
-      const prior = this.sql.exec("SELECT MAX(merged_version) AS v FROM changes WHERE status = 'merged' AND updated_at <= ?", ch.updated_at).one().v as number | null;
-      // Versions count main's moves; one cut off mid-merge never got its number, so it shares its neighbour's.
-      const version = (same?.merged_version as number | undefined) ?? (prior ?? 0) + 1;
-      this.markMerged(ch, before ?? landing, landing, version, false);
-      const files = await w.changes(before, landing).catch(() => ch.files as FileChange[]);
-      await this.afterMerged(ch, landing, version, files, { reconciled: true, by: by?.name ?? "Mergery" });
-      this.emit("merge.reconciled", { actor: by?.id ?? null, change: ch.id, task: ch.task_id, data: { commit: landing, version, why: `main already contained the change's head ${String(ch.head).slice(0, 7)}; its merge had been cut off` } });
-      out.push({ id: ch.id, outcome: "merged", commit: landing });
-    }
-    return out;
-  }
-
-  /**
    * Take a change out of review and the queue for good: its author (or an
    * owner) withdrew it, or it can't land (its workspace is gone). Its task
    * goes back to whoever holds it, or to the open list.
    */
-  private withdraw(id: number, actor: Agent | null, reason: string) {
+  withdraw(id: number, actor: Agent | null, reason: string) {
     const ch = this.change(id);
     if (["merged", "closed", "abandoned"].includes(ch.status)) return { id, status: ch.status, unchanged: true };
     if (ch.status === "merging") throw new HttpError(409, `change ${id} is landing right now; if it stays merging, an owner can check main and finish it`);
@@ -4110,10 +3887,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const ch = this.change(id);
     if (ch.agent_id !== actor.id && !actor.owner && actor.id !== "admin") throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id)}'s; only its author or an owner can withdraw it`);
     return this.withdraw(id, actor, reason?.trim() || `${actor.name} withdrew it`);
-  }
-
-  private mergeMessage(ch: any) {
-    return `Merge change #${ch.id}: ${ch.title}\n\nTask #${ch.task_id}, by ${this.agentName(ch.agent_id)}.\n\n${ch.summary ?? ""}`.trim();
   }
 
   // ── checks: the project's tests run on what would land, before main moves ──
@@ -5093,7 +4866,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (hold) {
       this.emit("approval.needs_human", { change: rid, task: taskId, data: { paths: [], reason: `Mergery found that change #${id} broke the checks and opened this revert; a person decides whether it lands` } });
     }
-    if (byPerson && this.change(rid).status === "review") await this.enqueue(rid);
+    if (byPerson && this.change(rid).status === "review") await enqueue(this, rid);
     this.emit("change.reverting", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { revert: rid, title: ch.title, reason, queued: byPerson, auto: hold } });
     return { ...this.change(rid), reverts: id, note: hold ? "Mergery opened it by itself, so it waits for a person to approve." : byPerson ? "A person asked for it, so it goes straight to the merge queue; the checks still run." : "It needs review like any change: request_review." };
   }
@@ -5181,7 +4954,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private tagChain: Promise<unknown> = Promise.resolve();
 
   /** One tag sync at a time, so two never race over what's pending. */
-  private serialTags<T>(work: () => Promise<T>): Promise<T> {
+  serialTags<T>(work: () => Promise<T>): Promise<T> {
     const next = this.tagChain.then(work, work);
     this.tagChain = next.catch(() => {});
     return next;
@@ -5205,7 +4978,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Whether git or the mirror has tag work waiting. Asked before any network call, so a landing with nothing to do costs nothing. */
-  private tagsPending(target: "git" | "mirror"): boolean {
+  tagsPending(target: "git" | "mirror"): boolean {
     if (target === "mirror") {
       const c = this.mirrorConfig;
       if (!c) return false;
@@ -5224,7 +4997,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * Bring git's or the mirror's tags in line with Mergery's: send the tags it lacks, remove the ones that were deleted.
    * A tag of the same name that Mergery didn't make is left alone. Never throws: each tag records how it went.
    */
-  private async syncTags(target: "git" | "mirror"): Promise<void> {
+  async syncTags(target: "git" | "mirror"): Promise<void> {
     const mirror = this.mirrorConfig;
     if (target === "mirror") {
       if (!mirror) return;
@@ -5510,7 +5283,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * a change that breaks main only together with another is caught, and the
    * rest still land.
    */
-  private async checkBatch(w: Workspace, main: string, landed: { ch: any; before: string; commit: string }[]) {
+  async checkBatch(w: Workspace, main: string, landed: { ch: any; before: string; commit: string }[]) {
     const ids = landed.map((l) => l.ch.id as number);
     this.emit("checks.started", { data: { changes: ids, command: this.checks!.command } });
     const whole = await this.checkCommit(w, landed[landed.length - 1].commit, false, undefined, true);
@@ -5534,8 +5307,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       else if (await w.isAncestor(tip, ch.head)) commit = ch.head;
       else {
         const result = await w.merge(tip, ch.head);
-        if (!result.tree) { this.recordConflict(ch, result.conflicts); continue; }
-        commit = await w.commit(result.tree, [tip, ch.head], this.mergeMessage(ch), MERGE_IDENTITY);
+        if (!result.tree) { recordConflict(this, ch, result.conflicts); continue; }
+        commit = await w.commit(result.tree, [tip, ch.head], mergeMessage(this, ch), MERGE_IDENTITY);
       }
       const r = await this.checkCommit(w, commit, false, undefined, true);
       chargeChecks(this, [ch.agent_id as string], r.ms);
@@ -5635,7 +5408,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return lines.join("\n").slice(0, 6000);
   }
 
-  private async writeGitNotes(landed: { id: number; oid: string }[]) {
+  async writeGitNotes(landed: { id: number; oid: string }[]) {
     if (!landed.length) return;
     const notes = await Promise.all(landed.map(async (l) => ({ oid: l.oid, text: await this.gitNote(l.id) })));
     const remote = await mainRemote(this, "write");
@@ -5782,133 +5555,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.keyCache.clear();
     this.migrate();
     return { deleted: name, repos: repos.length, objects };
-  }
-
-  private async retryMerge(ids: number[], e: any) {
-    if (e instanceof CheckBudgetError) {
-      // Out of check minutes for today: hold the queue until tomorrow (UTC), and say so once.
-      for (const id of ids) this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", e.until, id);
-      if (this.meta("checks_budget_hit") !== String(e.until)) {
-        this.setMeta("checks_budget_hit", String(e.until));
-        this.emit("checks.budget", { data: { minutes: e.minutes, until: e.until, waiting: ids, advice: e.message } });
-      }
-      return;
-    }
-    console.error("merge failed", e);
-    const error = String(e?.message ?? e);
-    for (const id of ids) {
-      const ch = this.change(id);
-      // The workspace is gone: no retry can bring it back.
-      const ws = this.sql.exec("SELECT status FROM workspaces WHERE name = ?", ch.workspace).toArray()[0];
-      if (ws?.status === "deleted" || (/repository not found/i.test(error) && error.includes(ch.workspace))) {
-        this.withdraw(id, null, `its workspace ${ch.workspace} no longer exists, so it can't land (${error})`);
-        continue;
-      }
-      this.countMergeFailure(ch, error);
-    }
-  }
-
-  /**
-   * A merge attempt failed for the queue's own reasons: put the change back
-   * in the queue, approval and all, a little later each time (5 s, 10 s, 20 s,
-   * … up to 5 minutes). From MERGE_ATTEMPTS on it is tried every
-   * MERGE_SLOW_RETRY_MS, and merge.stalled tells people and the author once,
-   * since retrying alone isn't fixing it. Returns the attempt's number.
-   */
-  private countMergeFailure(ch: any, error: string, reconciled = false): number {
-    const attempts = Number(this.meta(`merge_attempts:${ch.id}`) ?? 0) + 1;
-    this.setMeta(`merge_attempts:${ch.id}`, String(attempts));
-    const wait = mergeRetryDelay(attempts);
-    this.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now() + wait, ch.id);
-    this.emit("merge.retry", { change: ch.id, task: ch.task_id, data: { error, ...(reconciled ? { reconciled } : {}), attempt: attempts, of: MERGE_ATTEMPTS, retryIn: wait } });
-    if (attempts === MERGE_ATTEMPTS) {
-      this.emit("merge.stalled", { change: ch.id, task: ch.task_id, to: ch.agent_id, data: { error, attempts, retryEveryMinutes: MERGE_SLOW_RETRY_MS / 60_000,
-        advice: `Merging failed ${attempts} times for reasons outside the change (${error}). It keeps its approval and stays queued, tried again every ${MERGE_SLOW_RETRY_MS / 60_000} minutes. Nothing to fix in the change; withdraw_change if it's no longer needed.` } });
-    }
-    return attempts;
-  }
-
-  /** Main moved: tell every other active agent whose work touches what landed. */
-  private adviseStale(mergedChange: number, paths: string[]) {
-    const intents = this.activeIntents();
-    const notified = new Set<string>();
-    for (const i of intents) {
-      const hit = paths.filter((p) => i.paths.some((pat: string) => matches(pat, p)));
-      if (!hit.length || notified.has(i.agent_id)) continue;
-      notified.add(i.agent_id);
-      this.emit("workspace.stale", { to: i.agent_id, task: i.task_id, change: mergedChange, data: { paths: hit, advice: "Main changed files you are working on. Call sync_workspace to merge main into your workspace now, while the gap is small." } });
-    }
-  }
-
-  /** Attach to each conflict the merged changes (since `sinceVersion`) that touched the same file. */
-  private explain(conflicts: FileConflict[], sinceVersion: number) {
-    const causes = this.sql.exec("SELECT id, task_id, agent_id, title, summary, files FROM changes WHERE status = 'merged' AND merged_version > ?", sinceVersion).toArray();
-    return conflicts.map((c) => ({
-      ...c,
-      causedBy: causes
-        .filter((x) => (JSON.parse(x.files as string) as FileChange[]).some((f) => f.path === c.path))
-        .map((x) => ({ change: x.id as number, task: x.task_id, agent: x.agent_id, agentName: this.agentName(x.agent_id as string), title: x.title, summary: x.summary })),
-    }));
-  }
-
-  private recordConflict(ch: any, conflicts: FileConflict[]) {
-    const explained = this.explain(conflicts, ch.base_version ?? 0);
-    this.sql.exec("UPDATE changes SET status = 'conflict', conflicts = ?, updated_at = ? WHERE id = ?", JSON.stringify(explained), Date.now(), ch.id);
-    this.sql.exec("UPDATE tasks SET status = 'conflict', updated_at = ? WHERE id = ?", Date.now(), ch.task_id);
-    this.emit("change.conflict", {
-      change: ch.id, task: ch.task_id, to: ch.agent_id,
-      data: { conflicts: explained.map((c) => ({ path: c.path, kind: c.kind, hunks: c.hunks.length, causedBy: c.causedBy.map((x) => `#${x.change} ${x.title} (${x.agentName})`) })), advice: "Call sync_workspace to see the conflicting hunks, then call it again with resolutions." },
-    });
-  }
-
-  /**
-   * Merge main into a task's workspace. Without resolutions this reports
-   * conflicts (with base/ours/theirs hunks and the change that caused each).
-   * With resolutions, it writes the merge commit to the workspace and, if the
-   * task has a change in flight, puts it back in line.
-   */
-  private async sync(actor: Agent, target: { taskId?: number; changeId?: number }, resolutions?: Record<string, string | null>) {
-    const open = target.taskId ? this.sql.exec("SELECT id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", target.taskId).toArray()[0] : undefined;
-    const ch = target.changeId ? this.change(target.changeId) : open ? this.change(open.id as number) : null;
-    if (ch?.status === "merging") throw new HttpError(409, "this change is being merged right now; wait for the result");
-    const taskId = ch?.task_id ?? target.taskId!;
-    const task = this.task(taskId);
-    if (task.assignee !== actor.id && actor.id !== "admin") throw new HttpError(403, "not your task");
-    if (!task.workspace) throw new HttpError(400, "task has no workspace yet; claim it first");
-    const wsRow = this.sql.exec("SELECT * FROM workspaces WHERE name = ?", task.workspace).one() as any;
-    const wsRemote = remote(this, task.workspace, await token(this, task.workspace, "write"));
-    const w = await Workspace.open(wsRemote, "main", seed(this), MERGE_HISTORY);
-    const ours = (await w.head())!;
-    const main = await w.fetchFrom("main", await mainRemote(this, "read"), "main", MERGE_HISTORY);
-    if (await w.isAncestor(main, ours)) return { status: "up-to-date", head: ours };
-    const result = await w.merge(ours, main, resolutions ?? {});
-    if (!result.tree) {
-      const conflicts = this.explain(result.conflicts, wsRow.base_version ?? 0);
-      if (!resolutions) {
-        this.emit("workspace.conflict", {
-          actor: actor.id, task: taskId, change: ch?.id ?? null, to: task.assignee,
-          data: { conflicts: conflicts.map((c) => ({ path: c.path, kind: c.kind, hunks: c.hunks.length, causedBy: c.causedBy.map((x) => `#${x.change} ${x.title} (${x.agentName})`) })) },
-        });
-      }
-      return {
-        status: "conflict",
-        conflicts,
-        instructions: "For each path, write the full merged file content and call again with resolutions: { path: content }. Use null to delete a file.",
-      };
-    }
-    const author = actor.id === "admin" ? { name: "admin", email: "admin@mergery.dev" } : { name: actor.name, email: `${actor.id}@agents.mergery.dev` };
-    const commit = await w.commit(result.tree, [ours, main], `Merge main into workspace${resolutions ? " (conflicts resolved)" : ""}`, author);
-    this.setMeta(`pushed:${task.workspace}`, commit);
-    await w.push(wsRemote, commit);
-    this.sql.exec("UPDATE workspaces SET base_commit = ?, base_version = ? WHERE name = ?", main, this.mainVersion, task.workspace);
-    this.emit("workspace.synced", { actor: actor.id, change: ch?.id ?? null, task: taskId, data: { commit, resolved: Object.keys(resolutions ?? {}) } });
-    if (ch && !["merged", "merging"].includes(this.change(ch.id).status)) {
-      this.sql.exec("UPDATE changes SET base_version = ? WHERE id = ?", this.mainVersion, ch.id);
-      this.sql.exec("UPDATE tasks SET status = 'in_review' WHERE id = ?", taskId);
-      const owner = actor.id === "admin" ? { id: ch.agent_id, name: this.agentName(ch.agent_id)!, role: "builder" as Role } : actor;
-      await this.updateChange(owner, ch.id, { summary: ch.summary });
-    }
-    return { status: "synced", head: commit, change: ch ? this.change(ch.id) : null };
   }
 
   // ── steering: how humans intervene ───────────────────────────────────────
@@ -6641,7 +6287,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * How many test files main has: null until counted. A project with none
    * hears it once, on the project, instead of on every change's brief.
    */
-  private mainTestsStale = false;
+  mainTestsStale = false;
   private countingTests = false;
   private get mainTests(): number | null {
     const v = this.meta("main_tests");
@@ -7453,7 +7099,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   // ── reviewers: who already knows this code ─────────────────────────────
 
   /** Note that an agent wrote or reviewed these files and symbols. */
-  private learn(agent: string, kind: "wrote" | "reviewed", files: FileChange[], symbols: Record<string, string[]>) {
+  learn(agent: string, kind: "wrote" | "reviewed", files: FileChange[], symbols: Record<string, string[]>) {
     const now = Date.now();
     for (const f of files) {
       for (const sym of ["", ...(symbols[f.path] ?? [])]) {
@@ -7619,7 +7265,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Wake for whichever comes first: a queued merge retry or a review request deadline. */
-  private async armAlarm(at: number) {
+  async armAlarm(at: number) {
     const current = await this.ctx.storage.getAlarm();
     if (!current || current > at) await this.ctx.storage.setAlarm(at);
   }
@@ -8265,7 +7911,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** When a change lands, the notes its author left in its context become the project's. */
-  private async notesFromContext(ch: any) {
+  async notesFromContext(ch: any) {
     const ctx = await this.context.get(`${this.project}/changes/${ch.id}/context.json`);
     const saved = ctx ? ((await ctx.json()) as any) : null;
     const raw = saved?.context?.notes;
