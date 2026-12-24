@@ -16,7 +16,8 @@ import { type Push, subscribePushes } from "../events";
 import { FilesShapeError, normalizeFiles } from "../files";
 import { aliasUrl } from "../gitalias";
 import { loginCommands } from "../gitlogin";
-import { type FileChange, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
+import { type FileChange, type GitRepo, HISTORY, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
+import { RemoteWorkspace, gitCaller } from "../gitservice";
 import { readKey } from "../readcache";
 import { readSymbol, sliceLines } from "../readrange";
 import { summary as skillSummary } from "../reposkills";
@@ -77,20 +78,68 @@ export function seed(co: Coord): Workspace | null {
 }
 
 /**
- * A workspace on main. Each operation gets its own (refs are per
- * operation), but it starts from the objects the last one fetched, so only
- * what changed since comes over the network.
+ * Which engine runs a project's git: "off" keeps everything on isomorphic-git
+ * in this object; "reads" sends reads (file and commit lists, blame, archives,
+ * reading a pushed commit) to the git service; "all" sends merges, workspace
+ * writes and mirror pushes there too. Set by an owner (settings.gitService).
  */
+export type GitServiceMode = "off" | "reads" | "all";
+/** What a checkout is for: the mode decides which go to the git service. */
+export type GitPurpose = "read" | "write" | "mirror";
+
+export function gitServiceMode(co: Coord): GitServiceMode {
+  const v = co.meta("git_service");
+  return v === "reads" || v === "all" ? v : "off";
+}
+
+export function setGitServiceMode(co: Coord, mode: unknown) {
+  if (mode !== "off" && mode !== "reads" && mode !== "all") throw new HttpError(400, "gitService is off, reads or all");
+  if (mode !== "off" && !gitCaller(co.env, co.project)) throw new HttpError(409, "this server has no git service: it needs the GIT container binding");
+  co.setMeta("git_service", mode === "off" ? null : mode);
+}
+
+/** The git service's state for settings and the admin: the mode, and the last time it fell back. */
+export function gitServiceStatus(co: Coord) {
+  return { mode: gitServiceMode(co), available: !!gitCaller(co.env, co.project), lastFallback: JSON.parse(co.meta("git_service_fallback") ?? "null") };
+}
+
 /**
+ * A checkout of `origin` for `purpose`, from whichever engine the project's
+ * gitService mode picks. When the git service can't open it (no container,
+ * a failed start), isomorphic-git does the job and the fallback is recorded,
+ * so a bad service slows a project down rather than stopping it.
+ */
+export async function openRepo(co: Coord, origin: Remote, purpose: GitPurpose, depth = MERGE_HISTORY): Promise<GitRepo> {
+  const mode = gitServiceMode(co);
+  if (mode === "all" || (mode === "reads" && purpose === "read")) {
+    const call = gitCaller(co.env, co.project);
+    if (call) {
+      try {
+        return await RemoteWorkspace.open(call, origin);
+      } catch (e: any) {
+        console.error("git service: falling back to isomorphic-git", purpose, e);
+        co.setMeta("git_service_fallback", JSON.stringify({ at: Date.now(), purpose, error: String(e?.message ?? e).slice(0, 300) }));
+      }
+    }
+  }
+  return Workspace.open(origin, "main", seed(co), depth);
+}
+
+/**
+ * A workspace on main. Each operation gets its own (refs are per
+ * operation), but on isomorphic-git it starts from the objects the last one
+ * fetched, so only what changed since comes over the network; the git
+ * service keeps its objects itself.
+ *
  * Main, MERGE_HISTORY deep unless the caller needs history (blame, the
  * commit list, bisect). A cold checkout at HISTORY ran the object out of
  * memory, and after every merge pass there is no seed, so the next page
  * read was cold too (Dec 23: resets kept coming after merges went shallow).
  * Reads of an older commit deepen as needed (Workspace.ensure).
  */
-export async function openMain(co: Coord, mode: "read" | "write", remote?: Remote, depth = MERGE_HISTORY): Promise<Workspace> {
-  const w = await Workspace.open(remote ?? (await mainRemote(co, mode)), "main", seed(co), depth);
-  co.mainSeed = w;
+export async function openMain(co: Coord, mode: "read" | "write", remote?: Remote, depth = MERGE_HISTORY): Promise<GitRepo> {
+  const w = await openRepo(co, remote ?? (await mainRemote(co, mode)), mode === "write" ? "write" : "read", depth);
+  if (w instanceof Workspace) co.mainSeed = w;
   return w;
 }
 
@@ -106,7 +155,7 @@ export async function commitToWorkspace(co: Coord, actor: Agent, name: string, b
   const files = fileWrites(co, body.files);
   assertInScope(co, actor, Object.keys(files), "write");
   const wsRemote = remote(co, name, await token(co, name, "write"));
-  const w = await Workspace.open(wsRemote, "main", seed(co), MERGE_HISTORY);
+  const w = await openRepo(co, wsRemote, "write");
   const parent = await w.head();
   const task = ws.task_id ? co.sql.exec("SELECT title FROM tasks WHERE id = ?", ws.task_id).toArray()[0] : null;
   const message = body.message?.trim() || (task ? `${task.title} (task #${ws.task_id})` : `Update ${Object.keys(files).slice(0, 3).join(", ")}${Object.keys(files).length > 3 ? ` and ${Object.keys(files).length - 3} more` : ""}`);
@@ -201,7 +250,7 @@ export async function gitCredential(co: Coord, actor: Agent, repo: string) {
 
 export async function readCommits(co: Coord, repo: string, limit: number, merged: Record<string, SqlStorageValue> | null) {
   // A change's own commits are a few; 20 deep keeps a cold checkout small (at HISTORY it ran the object out of memory).
-  const w = await Workspace.open(remote(co, repo, await token(co, repo, "read")), "main", seed(co), Math.min(limit, 20) + 1);
+  const w = await openRepo(co, remote(co, repo, await token(co, repo, "read")), "read", Math.min(limit, 20) + 1);
   let head = await w.head();
   if (!head) return { repo, commits: [] };
   let mainHead: string | null = null;
@@ -241,7 +290,7 @@ export async function readCommits(co: Coord, repo: string, limit: number, merged
 export async function blame(co: Coord, path: string) {
   path = path.replace(/^\/+/, "");
   if (!path) throw new HttpError(400, "path is required");
-  const w = await Workspace.open(await mainRemote(co, "read"), "main", seed(co));
+  const w = await openRepo(co, await mainRemote(co, "read"), "read", HISTORY);
   const head = await w.head();
   if (!head) throw new HttpError(404, "main has no commits yet");
   const b = await w.blame(head, path);
@@ -268,7 +317,7 @@ export async function blame(co: Coord, path: string) {
 /** The files of main, a workspace or a change as a zip. */
 export async function archive(co: Coord, q: URLSearchParams) {
   const { repo, label, at } = repoFor(co, { workspace: q.get("workspace"), change: q.get("change") });
-  const w = await Workspace.open(remote(co, repo, await token(co, repo, "read")), "main", seed(co), MERGE_HISTORY);
+  const w = await openRepo(co, remote(co, repo, await token(co, repo, "read")), "read");
   const flat = await w.flatten(at ?? (await w.head()));
   const files: { path: string; data: Uint8Array }[] = [];
   let size = 0;
@@ -313,7 +362,7 @@ export async function readFiles(co: Coord, q: URLSearchParams) {
   const path = q.get("path");
   if (path && at) {
     // A landed change: read the file as main had it at that commit.
-    const w = await Workspace.open(remote(co, repo, await token(co, repo, "read")), "main", seed(co), MERGE_HISTORY);
+    const w = await openRepo(co, remote(co, repo, await token(co, repo, "read")), "read");
     const e = (await w.flatten(at)).get(path);
     if (!e) throw new HttpError(404, `${path} not found in ${where}`);
     return { ...read, path, ...part(path, await w.readText(e.oid), q, where) };
@@ -325,7 +374,7 @@ export async function readFiles(co: Coord, q: URLSearchParams) {
   }
   const key = at ? readKey(`landed:${at}`) : readKey(await co.headOf(repo));
   const files = await co.readCache.through(repo, "files", key, async () => {
-    const w = await Workspace.open(remote(co, repo, await token(co, repo, "read")), "main", seed(co), MERGE_HISTORY);
+    const w = await openRepo(co, remote(co, repo, await token(co, repo, "read")), "read");
     const flat = await w.flatten(at ?? (await w.head()));
     return [...flat.keys()].sort();
   });
@@ -383,7 +432,7 @@ export async function submitOnPush(co: Coord, ws: any, p: Push) {
   if (!owner) return { change: null };
   let message = "";
   try {
-    const w = await Workspace.open(remote(co, ws.name, await token(co, ws.name, "read")), "main", seed(co), MERGE_HISTORY);
+    const w = await openRepo(co, remote(co, ws.name, await token(co, ws.name, "read")), "read");
     message = (await w.log(p.after, 1))[0]?.message ?? "";
   } catch (e) {
     console.error("reading the pushed commit", ws.name, e);

@@ -7,14 +7,14 @@
 
 import type { Agent, Role } from "../coordinator";
 import type { Coord } from "./context";
-import { mainRemote, openMain, remote, seed, token } from "./git";
+import { mainRemote, openMain, openRepo, remote, token } from "./git";
 import { mirrorSoon, serialTags, syncTags, tagsPending } from "./mirror";
 import { learn } from "./reviews";
 import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS } from "./shared";
 import { endTeam } from "./teams";
 import { checkBatch, writeGitNotes } from "./checks";
 import { isTest } from "../brief";
-import { type FileChange, type FileConflict, MERGE_HISTORY, type Remote, WS_DEPTH, Workspace } from "../gitops";
+import { type FileChange, type FileConflict, type GitRepo, MERGE_HISTORY, type Remote, WS_DEPTH } from "../gitops";
 import { MERGE_ATTEMPTS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "../mergelock";
 import { matches } from "../paths";
 import { isRuleFile } from "../reposkills";
@@ -50,7 +50,7 @@ export async function mergeBatch(co: Coord, ids: number[]) {
   // come back and reconcile them with main.
   await co.armAlarm(now() + MERGE_STALL_MS + 10_000);
   let landed: { ch: any; before: string; commit: string }[] = [];
-  let w: Workspace, mainW: Remote, main: string;
+  let w: GitRepo, mainW: Remote, main: string;
   try {
     mainW = await mainRemote(co, "write");
     w = await openMain(co, "write", mainW, MERGE_HISTORY);
@@ -188,7 +188,7 @@ export async function reconcileMerging(co: Coord, only?: number[], by?: Agent): 
     : co.sql.exec("SELECT id FROM changes WHERE status = 'merging' AND updated_at < ?", stale).toArray();
   if (!rows.length) return [];
   const out: { id: number; outcome: string; commit?: string }[] = [];
-  let w: Workspace;
+  let w: GitRepo;
   try {
     w = await openMain(co, "read", undefined, MERGE_HISTORY);
   } catch (e) {
@@ -339,7 +339,7 @@ export async function sync(co: Coord, actor: Agent, target: { taskId?: number; c
   if (!task.workspace) throw new HttpError(400, "task has no workspace yet; claim it first");
   const wsRow = co.sql.exec("SELECT * FROM workspaces WHERE name = ?", task.workspace).one() as any;
   const wsRemote = remote(co, task.workspace, await token(co, task.workspace, "write"));
-  const w = await Workspace.open(wsRemote, "main", seed(co), MERGE_HISTORY);
+  const w = await openRepo(co, wsRemote, "write");
   const ours = (await w.head())!;
   const main = await w.fetchFrom("main", await mainRemote(co, "read"), "main", MERGE_HISTORY);
   if (await w.isAncestor(main, ours)) return { status: "up-to-date", head: ours };

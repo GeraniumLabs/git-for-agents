@@ -4,7 +4,7 @@
 // into main through a queue. Main is only ever written by this object.
 import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
-import { MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, unifiedDiff, type FileChange } from "./gitops";
+import { type GitRepo, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, unifiedDiff, type FileChange } from "./gitops";
 import { mirrorName, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern } from "./paths";
 import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
@@ -44,7 +44,7 @@ import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
-import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
+import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
 import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents } from "./coordinator/merge";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
@@ -1661,6 +1661,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (body.noReviewPaths !== undefined) this.setNoReviewPaths(actor, body.noReviewPaths);
       if (body.visibility !== undefined) await this.setVisibility(actor, body.visibility);
       if (body.checks !== undefined) this.setChecks(body.checks);
+      if (body.gitService !== undefined) setGitServiceMode(this, body.gitService);
       if (body.autoBisect !== undefined) this.setMeta("auto_bisect", body.autoBisect ? "on" : "off");
       if (body.preview !== undefined) setPreview(this, body.preview);
       if (body.resolveThreads !== undefined) this.setMeta("resolve_threads", body.resolveThreads ? "on" : "off");
@@ -1674,7 +1675,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.setMeta("approval_mode", body.approvalMode);
       }
       this.auditSettings(actor, before, this.auditedSettings());
-      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
+      return json({ requiredApprovals: this.requiredApprovals, protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, visibility: this.isPrivate ? "private" : "public", displayName: this.displayName, approvalMode: this.approvalMode, checks: this.checks, gitService: gitServiceStatus(this), autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, resolveThreads: this.threadsMustResolve, questions: this.questionRules, model: this.modelOptions, reviewAgent: this.reviewAgent, traces: this.traceSettings, trust: this.trustStatus });
     }
     if (a === "import" && b === "issues" && m === "POST") {
       ownerOnly("import issues");
@@ -2317,7 +2318,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * the change landed. Only when a rule file changed, reading only rule-file
    * text; a lint that throws never fails the submit (it reports nothing).
    */
-  private async lintSkills(w: Workspace, H: Map<string, { oid: string }>, changed: FileChange[], head: string): Promise<string | null> {
+  private async lintSkills(w: GitRepo, H: Map<string, { oid: string }>, changed: FileChange[], head: string): Promise<string | null> {
     if (!changed.some((f) => isRuleFile(f.path))) return null;
     try {
       const paths = [...H.keys()];
@@ -3749,12 +3750,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * map has seen are read; main's is built right after a landing (see emit), so agents don't wait on it.
    */
   async codeMap(changeId?: number | null): Promise<CodeMap> {
-    let head: string, open: () => Promise<Workspace>;
+    let head: string, open: () => Promise<GitRepo>;
     if (changeId) {
       const { repo, at } = repoFor(this, { change: changeId });
       head = at ?? (await this.headOf(repo)) ?? "";
       if (!head) throw new HttpError(503, `couldn't read the head of ${repo}; try again`);
-      open = async () => Workspace.open(remote(this, repo, await token(this, repo, "read")), "main", seed(this), MERGE_HISTORY);
+      open = async () => openRepo(this, remote(this, repo, await token(this, repo, "read")), "read");
     } else {
       head = this.meta("main_head") ?? "";
       if (this.mapCache?.head === head) return this.mapCache;
@@ -3765,7 +3766,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (building) return building;
     const job = (async () => {
       const t0 = Date.now();
-      let w: Workspace | null = null;
+      let w: GitRepo | null = null;
       const ws = async () => (w ??= await open());
       const { map, stats } = await this.codeMaps.build(key, {
         flatten: async () => { const x = await ws(); return x.flatten(head || (await x.head())); },
@@ -4972,7 +4973,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       this.countingTests = true;
       this.mainTestsStale = false;
       this.ctx.waitUntil((async () => {
-        const w = await Workspace.open(remote(this, this.mainRepo, await token(this, this.mainRepo, "read")), "main", seed(this), MERGE_HISTORY);
+        const w = await openRepo(this, remote(this, this.mainRepo, await token(this, this.mainRepo, "read")), "read");
         this.setMeta("main_tests", String(countTests(await w.flatten(this.meta("main_head")))));
       })().catch((e) => console.error("count tests", e)).finally(() => { this.countingTests = false; }));
     }

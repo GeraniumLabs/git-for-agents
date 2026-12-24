@@ -11,7 +11,7 @@ import { chargeChecks } from "./quotas";
 import { HttpError, MERGE_IDENTITY } from "./shared";
 import { typeOf } from "../attachments";
 import { runCheck, untar } from "../checks";
-import { WS_DEPTH, Workspace } from "../gitops";
+import { type GitRepo, WS_DEPTH } from "../gitops";
 
 const WEB_TYPES: Record<string, string> = { js: "text/javascript", mjs: "text/javascript", css: "text/css", html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", map: "application/json", ico: "image/x-icon", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", txt: "text/plain; charset=utf-8", webmanifest: "application/manifest+json" };
 const previewType = (path: string) => WEB_TYPES[path.split(".").pop()?.toLowerCase() ?? ""] ?? typeOf(path);
@@ -65,7 +65,7 @@ export function queuePreview(co: Coord, id: number) {
 }
 
 /** What a change would land as: main with its workspace merged in (or the workspace alone when they conflict). */
-export async function landingCommit(co: Coord, w: Workspace, ch: any): Promise<string> {
+export async function landingCommit(co: Coord, w: GitRepo, ch: any): Promise<string> {
   const main = (await w.head())!;
   const fetched = await w.fetchFrom("ws", remote(co, ch.workspace, await token(co, ch.workspace, "read")), "main", WS_DEPTH);
   const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);

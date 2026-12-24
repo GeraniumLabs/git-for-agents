@@ -13,7 +13,7 @@ import { enqueue, mergeMessage, recordConflict } from "./merge";
 import { assertCheckQuota, chargeChecks } from "./quotas";
 import { CheckBudgetError, HttpError, LIVE_TRACE, MERGE_IDENTITY, randomId, sha256, since } from "./shared";
 import { claim } from "./tasks";
-import { type FileChange, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat } from "../gitops";
+import { type FileChange, type GitRepo, HISTORY, MERGE_HISTORY, WS_DEPTH, diffFlat } from "../gitops";
 import { seal, sealer } from "../secrets";
 
 /** A bisect runs the checks at most this many times, and is taken for dead after this long. */
@@ -82,7 +82,7 @@ export async function secretsFor(co: Coord, onDemand: boolean): Promise<Record<s
  * files: no container, or a commit that isn't on top of main (a bisect step),
  * whose push would carry its whole tree.
  */
-export async function checkSource(co: Coord, w: Workspace, commit: string): Promise<{ source: CheckSource; done: () => Promise<void> } | null> {
+export async function checkSource(co: Coord, w: GitRepo, commit: string): Promise<{ source: CheckSource; done: () => Promise<void> } | null> {
   if (!co.env.CHECKS && !co.env.ARTIFACTS_SHIM_URL) return null;
   const main = await w.head();
   if (!main || !(await w.isAncestor(main, commit).catch(() => false))) return null;
@@ -93,7 +93,7 @@ export async function checkSource(co: Coord, w: Workspace, commit: string): Prom
   return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
 }
 
-export async function checkCommit(co: Coord, w: Workspace, commit: string, onDemand = false, commandOverride?: string, reusePass = false): Promise<CheckResult> {
+export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDemand = false, commandOverride?: string, reusePass = false): Promise<CheckResult> {
   await w.ensure(commit);
   const flat = await w.flatten(commit);
   // Only the file list and package.json here: the container fetches the code itself, so a
@@ -162,7 +162,7 @@ export async function checkCommit(co: Coord, w: Workspace, commit: string, onDem
  * a change that breaks main only together with another is caught, and the
  * rest still land.
  */
-export async function checkBatch(co: Coord, w: Workspace, main: string, landed: { ch: any; before: string; commit: string }[]) {
+export async function checkBatch(co: Coord, w: GitRepo, main: string, landed: { ch: any; before: string; commit: string }[]) {
   const ids = landed.map((l) => l.ch.id as number);
   co.emit("checks.started", { data: { changes: ids, command: co.checks!.command } });
   const whole = await checkCommit(co, w, landed[landed.length - 1].commit, false, undefined, true);
@@ -296,7 +296,7 @@ export async function writeGitNotes(co: Coord, landed: { id: number; oid: string
 }
 
 /** What main was just before a change landed. Older changes didn't record it: the merge commit's first parent, or the change landed before it. */
-export async function mergedBefore(co: Coord, w: Workspace, ch: any): Promise<string | null> {
+export async function mergedBefore(co: Coord, w: GitRepo, ch: any): Promise<string | null> {
   if (ch.merged_before) return ch.merged_before as string;
   const parents = await w.parents(ch.merged_commit as string);
   if (parents.length > 1) return parents[0];

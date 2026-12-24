@@ -280,3 +280,35 @@ test("a remote that is itself shallow (an import) still opens", async () => {
   assert.equal(await r.head(), head);
   assert.deepEqual([...(await r.flatten(head))], [...(await (await Workspace.open(remote("shallow"))).flatten(head))]);
 });
+
+test("openRepo picks the engine by the project's gitService mode, and falls back when the service is down", async () => {
+  const { openRepo, openMain, gitServiceMode, setGitServiceMode } = await import("../src/coordinator/git.ts");
+  const meta = new Map<string, string>();
+  const co: any = {
+    project: "p", mainSeed: null, mainRepo: "main",
+    env: { GIT_SERVICE_URL: svcUrl },
+    meta: (k: string) => meta.get(k) ?? null,
+    setMeta: (k: string, v: string | null) => (v === null ? meta.delete(k) : meta.set(k, v)),
+  };
+  const origin = remote("main");
+  assert.equal(gitServiceMode(co), "off");
+  assert.ok((await openRepo(co, origin, "read")) instanceof Workspace);
+  setGitServiceMode(co, "reads");
+  assert.ok((await openRepo(co, origin, "read")) instanceof RemoteWorkspace);
+  assert.ok((await openRepo(co, origin, "write")) instanceof Workspace);
+  setGitServiceMode(co, "all");
+  for (const p of ["read", "write", "mirror"] as const) assert.ok((await openRepo(co, origin, p)) instanceof RemoteWorkspace);
+  // openMain keeps a seed only for the in-Worker engine.
+  assert.ok((await openMain(co, "write", origin)) instanceof RemoteWorkspace);
+  assert.equal(co.mainSeed, null);
+  assert.throws(() => setGitServiceMode(co, "sometimes"), /off, reads or all/);
+  // The service is unreachable: isomorphic-git does the job, and the fallback is on record.
+  co.env.GIT_SERVICE_URL = "http://127.0.0.1:9";
+  assert.ok((await openRepo(co, origin, "read")) instanceof Workspace);
+  assert.equal(JSON.parse(meta.get("git_service_fallback")!).purpose, "read");
+  // No service at all: it can't be turned on.
+  co.env = {};
+  assert.throws(() => setGitServiceMode(co, "all"), /no git service/);
+  setGitServiceMode(co, "off");
+  assert.equal(gitServiceMode(co), "off");
+});

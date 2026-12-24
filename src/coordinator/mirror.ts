@@ -7,9 +7,9 @@
 
 import type { Agent } from "../coordinator";
 import type { Coord } from "./context";
-import { mainRemote, openMain, seed, token } from "./git";
+import { mainRemote, openMain, openRepo, token } from "./git";
 import { HttpError } from "./shared";
-import { DivergedError, MERGE_HISTORY, type TagObject, type TagUpdate, Workspace, pushTags, remoteTags, tagOid } from "../gitops";
+import { DivergedError, type TagObject, type TagUpdate, Workspace, pushTags, remoteTags, tagOid } from "../gitops";
 import { type MirrorConfig, type MirrorRun, mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError } from "../mirror";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "../releases";
 import { seal, sealer, unseal } from "../secrets";
@@ -156,7 +156,7 @@ export async function pushMain(co: Coord, url: string, branch: string, token: st
   const base = { url, branch, commit, by, at: Date.now() };
   if (!commit) return recordMirror(co, { ...base, before: null, ok: false, error: "main has no commits yet" });
   try {
-    const w = await Workspace.open(await mainRemote(co, "read"), "main", seed(co), MERGE_HISTORY);
+    const w = await openRepo(co, await mainRemote(co, "read"), "mirror");
     const r = await w.pushOut(url, token, commit, branch, force);
     const run = recordMirror(co, { ...base, before: r.before, ok: true, upToDate: !r.pushed, forced: r.forced || undefined, at: Date.now() });
     // The mirror's tags follow main: a tag made since, or one whose commit only just got there.
