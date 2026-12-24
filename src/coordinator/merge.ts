@@ -12,6 +12,7 @@ import { mirrorSoon, serialTags, syncTags, tagsPending } from "./mirror";
 import { learn } from "./reviews";
 import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS } from "./shared";
 import { endTeam } from "./teams";
+import { checkBatch, writeGitNotes } from "./checks";
 import { isTest } from "../brief";
 import { type FileChange, type FileConflict, MERGE_HISTORY, type Remote, WS_DEPTH, Workspace } from "../gitops";
 import { MERGE_ATTEMPTS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "../mergelock";
@@ -86,7 +87,7 @@ export async function mergeBatch(co: Coord, ids: number[]) {
   if (!landed.length) return;
   if (co.checks && tip !== main) {
     try {
-      ({ landed, tip } = await co.checkBatch(w, main, landed));
+      ({ landed, tip } = await checkBatch(co, w, main, landed));
     } catch (e: any) {
       // The runner itself failed (not the tests): try again shortly.
       return retryMerge(co, landed.map((l) => l.ch.id), e);
@@ -110,7 +111,7 @@ export async function mergeBatch(co: Coord, ids: number[]) {
   }
   // Why each change landed travels with the repository, as git notes on main.
   const notes = landed.filter((l) => l.commit !== l.before).map(({ ch, commit }) => ({ id: ch.id as number, oid: commit }));
-  co.notesChain = co.notesChain.then(() => co.writeGitNotes(notes)).catch((e) => console.error("git notes", e));
+  co.notesChain = co.notesChain.then(() => writeGitNotes(co, notes)).catch((e) => console.error("git notes", e));
   co.waitUntil(co.notesChain);
 }
 

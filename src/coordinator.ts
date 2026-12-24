@@ -4,7 +4,7 @@
 // into main through a queue. Main is only ever written by this object.
 import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
-import { HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, unifiedDiff, type FileChange } from "./gitops";
+import { MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, unifiedDiff, type FileChange } from "./gitops";
 import { mirrorName, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern } from "./paths";
 import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
@@ -16,14 +16,14 @@ import { DEFAULT_DELEGATE, decideApproval, decideDispute, decideFlagged, decideQ
 import { PRESENT_MS, sameQuestion, similarity, type Decision } from "./memory";
 import { GONE_MS, RELEASE_MS, byName, nextRelease, releaseNow, type Holding } from "./presence";
 import { symbolsTouched } from "./familiarity";
-import { isOomKill, runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
+import { type CheckSize } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
-import { checkHint, countTests, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
+import { countTests, isHousekeeping, isTest, suggestCheck } from "./brief";
 import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
-import { checkSize, typeOf } from "./attachments";
+import { checkSize } from "./attachments";
 import { gunzip, gzip, redact, traceKeys, traceLimits } from "./traces";
 import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
 import { searchWords } from "./search";
@@ -42,10 +42,12 @@ import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
-import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, mainRemote, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
-import { enqueue, mergeBatch, mergeMessage, reconcileMerging, recordConflict, sync, unblockDependents } from "./coordinator/merge";
+import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
+import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents } from "./coordinator/merge";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
-import { aliveAt, CHATTER, CheckBudgetError, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
+import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
+import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
+import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
@@ -53,7 +55,7 @@ import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, re
 import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, checkChangeIntent, interdiff, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView } from "./coordinator/events";
 import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
-import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
+import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
 
@@ -90,19 +92,9 @@ export function scoreOf(output: string, ok: boolean): number {
   return Math.max(0, Math.min(1, Math.round(v * 1000) / 1000));
 }
 
-const WEB_TYPES: Record<string, string> = { js: "text/javascript", mjs: "text/javascript", css: "text/css", html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", map: "application/json", ico: "image/x-icon", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", txt: "text/plain; charset=utf-8", webmanifest: "application/manifest+json" };
-const previewType = (path: string) => WEB_TYPES[path.split(".").pop()?.toLowerCase() ?? ""] ?? typeOf(path);
-/** A preview is at most this big. */
-const MAX_PREVIEW_FILES = 2000;
-const MAX_PREVIEW_BYTES = 50 * 1024 * 1024;
-/** A bisect runs the checks at most this many times, and is taken for dead after this long. */
-const MAX_BISECT_RUNS = 16;
 /** Questions a project's people may ask Mergery a day: each is one model call. */
 const ASKS_PER_DAY = 100;
 const WEEK_MS = 7 * 86_400_000;
-const BISECT_STALE_MS = 60 * 60_000;
-/** Changes by different agents failing the checks in a row before Mergery checks main itself. */
-const AUTO_BISECT_AFTER = 3;
 const MAX_APPROACH = 280;
 /** Sent on every response to an agent that has directives it hasn't acknowledged (URI-encoded JSON). */
 export const DIRECTIVES_HEADER = "x-loom-directives";
@@ -131,8 +123,6 @@ const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER_LIMIT = 20;
 const MERGE_BATCH = 4;
-/** How long a passing check run stands for the same files: long enough for retries and queue order, short enough that a dependency that moved underneath gets tested again. */
-const CHECK_PASS_TTL_MS = 24 * 3_600_000;
 /** How long a workspace outlives the change that landed (or closed) it, before its Artifacts repo is deleted. */
 const WORKSPACE_GRACE_MS = 10 * 60_000;
 
@@ -656,7 +646,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The machine checks run on: basic (1 GiB, 1/4 vCPU) unless an owner asks for standard (4 GiB, 1/2 vCPU), whose minutes count three times. */
-  private get checkSize(): CheckSize {
+  get checkSize(): CheckSize {
     return this.meta("checks_size") === "standard" ? "standard" : "basic";
   }
 
@@ -705,7 +695,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Minutes a run counts against the month's pool: the larger machine's count more. */
-  private checkMinutesOf(ms: number) {
+  checkMinutesOf(ms: number) {
     return (ms / 60_000) * (this.checkSize === "standard" ? STANDARD_CHECK_WEIGHT : 1);
   }
 
@@ -1324,7 +1314,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "artifacts-event" && m === "POST") return json(await onPush(this, body));
 
     // A preview is reached by its link alone (it carries a token), so it works in a private project too.
-    if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await this.servePreview(Number(b), c ?? "", parts.slice(3).join("/"));
+    if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await servePreview(this, Number(b), c ?? "", parts.slice(3).join("/"));
     // From the Worker's /git/<repo>.git alias: where the repository really is (never routed from outside).
     if (a === "git-remote" && m === "GET" && url.hostname === "do") return json({ remote: remoteUrl(this, url.searchParams.get("repo") ?? "") || null });
     // A private project shows nothing, not even that it exists, to anyone
@@ -1524,9 +1514,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "check-secrets") {
       ownerOnly("manage check secrets");
-      if (m === "GET" && !b) return json(this.checkSecretsView());
-      if (m === "POST" && !b) return json(await this.saveCheckSecret(actor, body));
-      if (m === "DELETE" && b) return json(this.removeCheckSecret(actor, decodeURIComponent(b)));
+      if (m === "GET" && !b) return json(checkSecretsView(this));
+      if (m === "POST" && !b) return json(await saveCheckSecret(this, actor, body));
+      if (m === "DELETE" && b) return json(removeCheckSecret(this, actor, decodeURIComponent(b)));
     }
     if (a === "agent-limits") {
       if (m === "GET") return json({ defaults: this.defaultLimits });
@@ -1597,7 +1587,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (body.visibility !== undefined) await this.setVisibility(actor, body.visibility);
       if (body.checks !== undefined) this.setChecks(body.checks);
       if (body.autoBisect !== undefined) this.setMeta("auto_bisect", body.autoBisect ? "on" : "off");
-      if (body.preview !== undefined) this.setPreview(body.preview);
+      if (body.preview !== undefined) setPreview(this, body.preview);
       if (body.resolveThreads !== undefined) this.setMeta("resolve_threads", body.resolveThreads ? "on" : "off");
       if (body.questions !== undefined) this.setQuestionRules(body.questions ?? {});
       if (body.reviewAgent !== undefined) this.setReviewAgent(body.reviewAgent ?? {});
@@ -1725,18 +1715,18 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const [r] = await reconcileMerging(this, [Number(b)], actor);
       return json({ ...(r ?? { id: Number(b), outcome: "nothing to do" }), change: this.change(Number(b)).status });
     }
-    if (a === "changes" && b && c === "preview" && m === "POST") return json(await this.requestPreview(actor, Number(b)));
+    if (a === "changes" && b && c === "preview" && m === "POST") return json(await requestPreview(this, actor, Number(b)));
     if (a === "evals" && !b && m === "GET") return json(this.evalsView());
     if (a === "evals" && m === "POST" && !b) { ownerOnly("define evals"); return json(this.saveEval(actor, body)); }
     if (a === "evals" && b && m === "DELETE") { ownerOnly("remove evals"); return json(this.removeEval(actor, decodeURIComponent(b))); }
     if (a === "changes" && b && c === "evals" && !d && m === "GET") return json({ evals: this.changeEvals(Number(b)) });
     if (a === "changes" && b && c === "evals" && d && url.pathname.endsWith("/take") && m === "POST") return json(this.takeEval(actor, Number(b), decodeURIComponent(d)));
     if (a === "changes" && b && c === "evals" && d && m === "POST") return json(await this.scoreEval(actor, Number(b), decodeURIComponent(d), body));
-    if (a === "changes" && b && c === "revert" && m === "POST") return json(await this.revertChange(actor, Number(b), body));
-    if (a === "bisects" && m === "POST" && !b) return json(await this.startBisect(actor, body));
-    if (a === "bisects" && m === "GET") return json(b ? this.bisectView(Number(b)) : { bisects: this.sql.exec("SELECT id FROM bisects ORDER BY id DESC LIMIT 20").toArray().map((r) => this.bisectView(r.id as number)) });
+    if (a === "changes" && b && c === "revert" && m === "POST") return json(await revertChange(this, actor, Number(b), body));
+    if (a === "bisects" && m === "POST" && !b) return json(await startBisect(this, actor, body));
+    if (a === "bisects" && m === "GET") return json(b ? bisectView(this, Number(b)) : { bisects: this.sql.exec("SELECT id FROM bisects ORDER BY id DESC LIMIT 20").toArray().map((r) => bisectView(this, r.id as number)) });
     if (a === "changes" && b && c === "sync") return json(await sync(this, actor, { changeId: Number(b) }, body.resolutions));
-    if (a === "tasks" && b && c === "checks" && m === "POST") return json(await this.checkWorkspace(actor, Number(b)));
+    if (a === "tasks" && b && c === "checks" && m === "POST") return json(await checkWorkspace(this, actor, Number(b)));
     if (a === "tasks" && b && c === "sync") return json(await sync(this, actor, { taskId: Number(b) }, body.resolutions));
     if (a === "messages" && m === "POST") return json(message(this, actor, body));
     if (a === "threads" && !b && m === "POST") {
@@ -2059,7 +2049,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const check = this.checkBaseChange(id, baseChangeId);
       if (!check.ok) throw new HttpError(400, check.error);
     }
-    const status = (this.requiredApprovals > 0 && !this.skipsReview(analysis.files)) || this.guardedFiles(analysis.files).length || this.openContest(ch.task_id) || this.personApproves(id) ? "review" : "queued";
+    const status = (this.requiredApprovals > 0 && !this.skipsReview(analysis.files)) || this.guardedFiles(analysis.files).length || this.openContest(ch.task_id) || personApproves(this, id) ? "review" : "queued";
     this.adoptIntents(ch.task_id, ch.agent_id, analysis.files);
     const explained = { ...ch.explained, ...explanationsOf(body.explanations) };
     this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, skill_lint = ?, updated_at = ? WHERE id = ?",
@@ -2279,7 +2269,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const text = patch ? await patch.text() : "";
     return {
       ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
-      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? this.revertOf(id) : null, evals: this.changeEvals(id), preview: await this.previewView(id),
+      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, evals: this.changeEvals(id), preview: await previewView(this, id),
       patch: text, context: ctx ? await ctx.json() : null,
       threads: reviewThreads(this, id), brief: briefFor(this, ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
       traceCount: traceCount(this, id),
@@ -2400,7 +2390,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const { approvers, outsideNeeded } = teamApproval(rows.map((r) => ({ agent: r.reviewer as string, name: this.agentName(r.reviewer as string), human: r.role === "human" || r.reviewer === "admin", weight: this.weightOf(r.reviewer as string) })), mates, needed);
     const weight = Math.round(approvers.reduce((sum, a) => sum + a.weight, 0) * 100) / 100;
     const guarded = this.guardedFiles(ch.files);
-    const humanNeeded = (guarded.length > 0 || this.personApproves(id)) && !approvers.some((a) => a.human);
+    const humanNeeded = (guarded.length > 0 || personApproves(this, id)) && !approvers.some((a) => a.human);
     const openThreads = this.threadsMustResolve ? openBlockingThreads(this, id) : 0;
     // An agent that said it's reviewing gets to finish (until its deadline):
     // in gemma-4-kaggle a change merged a second after its first approval
@@ -3201,11 +3191,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.withdraw(id, actor, reason?.trim() || `${actor.name} withdrew it`);
   }
 
-  // ── checks: the project's tests run on what would land, before main moves ──
+  // ── checks: the project's tests run on what would land, before main moves; in src/coordinator/checks.ts with check secrets, reverts, bisects and git notes ──
+  // The check secrets' cache stays here: traces mask them too.
 
-  // ── check secrets: env vars the check command gets, sealed at rest, masked in output ──
-
-  private secretCache: { name: string; value: string; onDemand: boolean }[] | null = null;
+  secretCache: { name: string; value: string; onDemand: boolean }[] | null = null;
   async checkSecrets(): Promise<{ name: string; value: string; onDemand: boolean }[]> {
     if (this.secretCache) return this.secretCache;
     const out = [];
@@ -3214,58 +3203,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (value !== null) out.push({ name: r.name as string, value, onDemand: !!r.on_demand });
     }
     return (this.secretCache = out);
-  }
-
-  private checkSecretsView() {
-    return {
-      canSave: !!sealer(this.env),
-      secrets: this.sql.exec("SELECT name, on_demand, created_by, created_at, updated_at, sealed_by FROM check_secrets ORDER BY name").toArray().map((r) => ({
-        name: r.name, onDemand: !!r.on_demand, setBy: this.agentName(r.created_by as string) ?? r.created_by, updatedAt: r.updated_at,
-        readable: !!this.env[r.sealed_by === "secret" ? "LOOM_SECRET_KEY" : "LOOM_ADMIN_TOKEN"],
-      })),
-    };
-  }
-
-  private async saveCheckSecret(actor: Agent, body: any) {
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || name.length > 64) throw new HttpError(400, "a secret's name is an env var name: capitals, digits and _, up to 64 characters (e.g. NPM_TOKEN)");
-    if (["CI", "HOME", "PATH"].includes(name)) throw new HttpError(400, `${name} is set by Mergery`);
-    const existing = this.sql.exec("SELECT name FROM check_secrets WHERE name = ?", name).toArray()[0];
-    const value = body.value;
-    if (existing && value === undefined) {
-      this.sql.exec("UPDATE check_secrets SET on_demand = ?, updated_at = ? WHERE name = ?", body.onDemand ? 1 : 0, Date.now(), name);
-    } else {
-      if (typeof value !== "string" || value.length < 4) throw new HttpError(400, "a secret's value is a string of at least 4 characters");
-      if (value.length > 16_384) throw new HttpError(400, "a secret is at most 16 KB");
-      if (!existing && (this.sql.exec("SELECT COUNT(*) AS n FROM check_secrets").one().n as number) >= 50) throw new HttpError(409, "a project has at most 50 check secrets");
-      let sealed;
-      try { sealed = await seal(this.env, this.project, value); } catch (e: any) { throw new HttpError(503, e.message); }
-      const t = Date.now();
-      this.sql.exec(`INSERT INTO check_secrets (name, ct, iv, sealed_by, on_demand, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (name) DO UPDATE SET ct = excluded.ct, iv = excluded.iv, sealed_by = excluded.sealed_by, on_demand = excluded.on_demand, created_by = excluded.created_by, updated_at = excluded.updated_at`,
-        name, sealed.ct, sealed.iv, sealed.by, body.onDemand ? 1 : 0, actor.id, t, t);
-    }
-    this.secretCache = null;
-    this.emit("settings.check_secret_saved", { actor: actor.id, data: { name, onDemand: !!body.onDemand } });
-    return this.checkSecretsView();
-  }
-
-  private removeCheckSecret(actor: Agent, name: string) {
-    this.sql.exec("DELETE FROM check_secrets WHERE name = ?", name);
-    this.secretCache = null;
-    this.emit("settings.check_secret_removed", { actor: actor.id, data: { name } });
-    return this.checkSecretsView();
-  }
-
-  /**
-   * The secrets a check run gets. The merge queue's checks get all of them;
-   * an agent's on-demand run_checks only the ones marked onDemand, because
-   * code an agent wrote can print or send whatever it is given.
-   */
-  private async secretsFor(onDemand: boolean): Promise<Record<string, string>> {
-    const env: Record<string, string> = {};
-    for (const s of await this.checkSecrets()) if (!onDemand || s.onDemand) env[s.name] = s.value;
-    return env;
   }
 
   // ── asking Mergery: answers cited to the steps and events they came from ──
@@ -3349,7 +3286,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async incident(q: URLSearchParams) {
     let from = 0, to = this.mainVersion, verdict: string | null = null, runs: any[] = [], suspectId: number | null = null, command = this.checks?.command ?? null, bisectId: number | null = null;
     if (q.get("bisect")) {
-      const b = this.bisectView(Number(q.get("bisect")));
+      const b = bisectView(this, Number(q.get("bisect")));
       bisectId = b.id; verdict = b.verdict; runs = b.steps; command = b.command; suspectId = b.culprit?.id ?? null;
       const good = b.steps.filter((s: any) => s.ok).map((s: any) => s.version);
       const bad = b.steps.filter((s: any) => !s.ok).map((s: any) => s.version);
@@ -3367,7 +3304,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       files: (this.filesOf(c.files)).map((f) => f.path),
       reviews: this.sql.exec("SELECT reviewer, verdict FROM reviews WHERE change_id = ? AND verdict != 'comment' ORDER BY id", c.id).toArray().map((r) => ({ reviewer: r.reviewer, reviewerName: this.agentName(r.reviewer as string), verdict: r.verdict })),
       traces: this.linkedTraces(c.id).map((t) => ({ id: t.id, agent: t.agent_id, agentName: this.agentName(t.agent_id) })),
-      revertedBy: this.revertOf(c.id),
+      revertedBy: revertOf(this, c.id),
       suspect: c.id === suspectId,
     }));
     let suspect: any = null;
@@ -3388,7 +3325,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         id: suspectId, title: ch.title, author: ch.agent_id, authorName: this.agentName(ch.agent_id), failing, filesNamed: named,
         ranChecks: ranChecks ? JSON.parse(ranChecks.data as string)?.ok ?? null : null,
         approvedBy: this.sql.exec("SELECT reviewer FROM reviews WHERE change_id = ? AND verdict = 'approve'", suspectId).toArray().map((r) => this.agentName(r.reviewer as string)),
-        knew, revertedBy: this.revertOf(suspectId),
+        knew, revertedBy: revertOf(this, suspectId),
       };
     }
     return { bisect: bisectId, command, verdict, from, to, runs, changes, suspect };
@@ -3421,7 +3358,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const rounds = count("SELECT COUNT(*) AS n FROM reviews WHERE change_id = ? AND verdict = 'request_changes'", c.id);
       const failed = count("SELECT COUNT(*) AS n FROM events WHERE change_id = ? AND type = 'checks.failed'", c.id);
       const conflicts = count("SELECT COUNT(*) AS n FROM events WHERE change_id = ? AND type = 'change.conflict'", c.id);
-      const reverted = c.status === "merged" && !!this.revertOf(c.id);
+      const reverted = c.status === "merged" && !!revertOf(this, c.id);
       const models = [...(modelsOf.get(c.id) ?? [])];
       for (const k of [card("agent", c.agent_id, this.agentName(c.agent_id) ?? c.agent_id), ...(models.length ? models : ["no trace"]).map((m) => card("model", m, m))]) {
         k.changes++;
@@ -3469,7 +3406,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       id: c.id, title: c.title, agent: c.agent_id, agentName: this.agentName(c.agent_id) ?? c.agent_id, status: c.status,
       rounds: this.sql.exec("SELECT COUNT(*) AS n FROM reviews WHERE change_id = ? AND verdict = 'request_changes'", c.id).one().n as number,
       checksFailed: this.sql.exec("SELECT COUNT(*) AS n FROM events WHERE change_id = ? AND type = 'checks.failed'", c.id).one().n as number,
-      reverted: c.status === "merged" && !!this.revertOf(c.id),
+      reverted: c.status === "merged" && !!revertOf(this, c.id),
       models: [...new Set(this.linkedTraces(c.id).flatMap((t) => JSON.parse(t.models ?? "[]") as string[]))],
     }));
     const failures = this.sql.exec("SELECT change_id, data FROM events WHERE type = 'checks.failed' AND ts >= ?", from).toArray().map((e) => ({ change: e.change_id as number, output: String(JSON.parse(e.data as string)?.output ?? "") }));
@@ -3608,11 +3545,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       .map((r: any) => ({ id: r.id as number, eval: r.eval as string, change_id: r.change_id as number, created_at: r.created_at as number, rubric: String(r.rubric ?? "").slice(0, 160), title: r.title as string, author: r.author as string }));
   }
 
-  private evalChain: Promise<void> = Promise.resolve();
+  evalChain: Promise<void> = Promise.resolve();
 
   /** A new version of a change: every eval gets a run for it, and command evals start. */
   private queueEvals(id: number) {
-    if (this.previewSettings) this.queuePreview(id);
+    if (this.previewSettings) queuePreview(this, id);
     const evals = this.sql.exec("SELECT * FROM evals").toArray() as any[];
     if (!evals.length) return;
     const ch = this.change(id);
@@ -3639,7 +3576,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const r of runs) {
       let score: number | null = null, notes: string, ms = 0;
       try {
-        const out = await this.checkCommit(w, commit, true, r.command);
+        const out = await checkCommit(this, w, commit, true, r.command);
         ms = out.ms;
         chargeChecks(this, [ch.agent_id], out.ms);
         score = scoreOf(out.output, out.ok);
@@ -3986,202 +3923,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       .slice(0, 20);
   }
 
-  // ── previews: a link per change to see what it builds, before it lands ──
+  // ── previews: a link per change to see what it builds, before it lands; settings here, built and served in src/coordinator/previews.ts ──
 
   get previewSettings(): { command: string | null; dir: string } | null {
     const raw = this.meta("preview");
     return raw ? JSON.parse(raw) : null;
   }
 
-  private setPreview(p: any) {
-    if (!p) { this.sql.exec("DELETE FROM meta WHERE key = 'preview'"); return; }
-    const command = typeof p.command === "string" && p.command.trim() ? p.command.trim().slice(0, 2000) : null;
-    const dir = String(p.dir ?? "").trim().replace(/^\/+|\/+$/g, "");
-    if (dir.split("/").includes("..")) throw new HttpError(400, "the preview folder is a path inside the repository");
-    if (command && !this.checks) throw new HttpError(409, "a preview with a build command runs in the check container: set a check command first");
-    this.setMeta("preview", JSON.stringify({ command, dir }));
-  }
-
-  /** The link's token: who has the link can see the preview, as with an unlisted page. */
-  private async previewToken(id: number): Promise<string> {
-    const secret = this.env.LOOM_SECRET_KEY ?? this.env.LOOM_ADMIN_TOKEN ?? "loom-dev";
-    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`preview:${this.project}:${id}`)));
-    return [...mac.subarray(0, 10)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  }
-
-  private async previewUrl(id: number): Promise<string> {
-    const origin = this.env.LOOM_PREVIEW_ORIGIN ?? this.meta("origin") ?? "";
-    return `${origin}/preview/${this.project}/${id}/${await this.previewToken(id)}/`;
-  }
-
-  private async previewView(id: number) {
-    const r = this.sql.exec("SELECT * FROM previews WHERE change_id = ?", id).toArray()[0] as any;
-    if (!r) return this.previewSettings ? { status: "none" } : null;
-    return { status: r.status, head: r.head, files: r.files, bytes: r.bytes, error: r.error, ms: r.ms, builtAt: r.built_at, url: r.status === "ready" ? await this.previewUrl(id) : null, current: r.head === this.change(id).head };
-  }
-
-  private async requestPreview(actor: Agent, id: number) {
-    if (!this.previewSettings) throw new HttpError(409, "this project has no previews; an owner turns them on in Settings");
-    const ch = this.change(id);
-    if (["merged", "closed", "abandoned"].includes(ch.status as string)) throw new HttpError(409, `change ${id} is ${ch.status}`);
-    this.queuePreview(id);
-    return { ...(await this.previewView(id)), note: "Building; preview.ready says when it's up" };
-  }
-
-  private queuePreview(id: number) {
-    const ch = this.change(id);
-    this.sql.exec("INSERT INTO previews (change_id, head, status) VALUES (?, ?, 'building') ON CONFLICT (change_id) DO UPDATE SET head = excluded.head, status = 'building', error = NULL", id, ch.head);
-    this.evalChain = this.evalChain.then(() => this.buildPreview(id, ch.head as string)).catch((e) => {
-      this.sql.exec("UPDATE previews SET status = 'failed', error = ? WHERE change_id = ?", String(e?.message ?? e).slice(0, 500), id);
-    });
-    this.ctx.waitUntil(this.evalChain);
-  }
-
-  /** What a change would land as: main with its workspace merged in (or the workspace alone when they conflict). */
-  private async landingCommit(w: Workspace, ch: any): Promise<string> {
-    const main = (await w.head())!;
-    const fetched = await w.fetchFrom("ws", remote(this, ch.workspace, await token(this, ch.workspace, "read")), "main", WS_DEPTH);
-    const merged = await w.isAncestor(main, fetched) ? null : await w.merge(main, fetched);
-    return merged?.tree ? w.commit(merged.tree, [main, fetched], "preview", MERGE_IDENTITY) : fetched;
-  }
-
-  private async buildPreview(id: number, head: string) {
-    const ch = this.change(id);
-    const settings = this.previewSettings;
-    if (!settings || ch.head !== head) return;
-    const started = Date.now();
-    const w = await openMain(this, "read");
-    const commit = await this.landingCommit(w, ch);
-    const flat = await w.flatten(commit);
-    let files = new Map<string, Uint8Array>();
-    if (settings.command) {
-      const all = new Map<string, { bytes: Uint8Array; mode: string }>();
-      for (const [path, { oid, mode }] of flat) all.set(path, { bytes: await w.readBytes(oid), mode });
-      const pool = await this.meter("checks", { gate: true });
-      if (pool && !pool.ok) throw new Error(this.poolEmpty("checks", pool, "previews don't build"));
-      const r = await runCheck(this.env, this.project, all, settings.command, this.checks?.timeoutSec ?? 600, await this.secretsFor(true), settings.dir || ".", this.checkSize);
-      chargeChecks(this, [ch.agent_id], r.ms);
-      await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
-      if (!r.ok || !r.archive) throw new Error(`the build failed:\n${r.output.slice(-1200)}`);
-      files = untar(r.archive);
-    } else {
-      const pre = settings.dir ? `${settings.dir}/` : "";
-      for (const [path, { oid }] of flat) if (!pre || path.startsWith(pre)) files.set(path.slice(pre.length), await w.readBytes(oid));
-    }
-    let bytes = 0;
-    for (const b of files.values()) bytes += b.byteLength;
-    if (files.size > MAX_PREVIEW_FILES) throw new Error(`a preview is at most ${MAX_PREVIEW_FILES} files; this one has ${files.size}`);
-    if (bytes > MAX_PREVIEW_BYTES) throw new Error(`a preview is at most ${MAX_PREVIEW_BYTES / 1024 / 1024} MB; this one is ${(bytes / 1024 / 1024).toFixed(1)} MB`);
-    const base = `${this.project}/previews/${id}/${head}/`;
-    for (const [path, b] of files) await this.context.put(base + path, b, { httpMetadata: { contentType: previewType(path) } });
-    if (this.change(id).head !== head) return; // a newer version is on its way
-    // The previous version's files go.
-    const old = await this.context.list({ prefix: `${this.project}/previews/${id}/` });
-    const stale = old.objects.map((o) => o.key).filter((k) => !k.startsWith(base));
-    if (stale.length) await this.context.delete(stale.slice(0, 1000));
-    this.sql.exec("UPDATE previews SET status = 'ready', head = ?, files = ?, bytes = ?, error = NULL, ms = ?, built_at = ? WHERE change_id = ?", head, files.size, bytes, Date.now() - started, Date.now(), id);
-    this.emit("preview.ready", { change: id, task: ch.task_id, to: ch.agent_id, data: { url: await this.previewUrl(id), files: files.size } });
-  }
-
-  /**
-   * Serve a preview's file. It's code an agent wrote, so it gets an opaque
-   * origin (a sandbox CSP): it can't read Mergery's cookies or act as the viewer.
-   * Set LOOM_PREVIEW_ORIGIN to serve previews from a separate domain as well.
-   */
-  private async servePreview(id: number, token: string, path: string): Promise<Response> {
-    if (!id || token !== (await this.previewToken(id))) return new Response("no such preview", { status: 404 });
-    const r = this.sql.exec("SELECT head, status FROM previews WHERE change_id = ?", id).toArray()[0] as any;
-    if (!r || r.status !== "ready") return new Response(r?.status === "building" ? "This preview is still building; reload in a moment." : "no preview for this change yet", { status: r?.status === "building" ? 503 : 404, headers: { "retry-after": "5" } });
-    const base = `${this.project}/previews/${id}/${r.head}/`;
-    const clean = decodeURIComponent(path).replace(/^\/+/, "");
-    if (clean.split("/").includes("..")) return new Response("bad path", { status: 400 });
-    const tries = !clean || clean.endsWith("/") ? [`${clean}index.html`] : [clean, `${clean}/index.html`, `${clean}.html`];
-    let obj: R2ObjectBody | null = null;
-    for (const t of tries) if ((obj = await this.context.get(base + t))) break;
-    // A single-page app routes on the client: unknown paths get its index.html.
-    if (!obj && !/\.[a-z0-9]+$/i.test(clean)) obj = await this.context.get(`${base}index.html`);
-    if (!obj) return new Response("not found in this preview", { status: 404 });
-    return new Response(obj.body, {
-      headers: {
-        "content-type": obj.httpMetadata?.contentType ?? "application/octet-stream",
-        "content-security-policy": "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
-        "x-robots-tag": "noindex, nofollow, noarchive, nosnippet", "referrer-policy": "no-referrer", "cache-control": "private, max-age=30", "x-content-type-options": "nosniff",
-      },
-    });
-  }
-
   // ── main's objects, kept between operations: opened in src/coordinator/git.ts ──
 
   mainSeed: Workspace | null = null;
-
-  // ── reverts and bisects: undo a landed change in one call, and find which one broke main ──
-
-  /** What main was just before a change landed. Older changes didn't record it: the merge commit's first parent, or the change landed before it. */
-  private async mergedBefore(w: Workspace, ch: any): Promise<string | null> {
-    if (ch.merged_before) return ch.merged_before as string;
-    const parents = await w.parents(ch.merged_commit as string);
-    if (parents.length > 1) return parents[0];
-    const prev = this.sql.exec("SELECT merged_commit FROM changes WHERE merged_version < ? AND merged_commit IS NOT NULL AND merged_commit != ? ORDER BY merged_version DESC, id DESC LIMIT 1", ch.merged_version, ch.merged_commit).toArray()[0];
-    return (prev?.merged_commit as string | undefined) ?? (ch.base as string | null) ?? null;
-  }
-
-  /**
-   * Undo a landed change: a task and a change that take it back out of main,
-   * through the merge queue like anything else, so the checks still run. A
-   * person's revert goes straight to the queue; an agent's needs review.
-   */
-  /** A change only a person can approve, whatever the approval count: a revert Mergery opened by itself. */
-  private personApproves(id: number): boolean {
-    const task = this.sql.exec("SELECT task_id FROM changes WHERE id = ?", id).toArray()[0]?.task_id;
-    return task != null && this.meta(`person_approves:t${task}`) === "1";
-  }
-
-  /** hold: a revert Mergery opens by itself, which waits for a person's approval instead of going straight to the queue. */
-  private async revertChange(actor: Agent, id: number, body: { reason?: string }, hold = false) {
-    const ch = this.change(id);
-    if (ch.status !== "merged" || !ch.merged_commit) throw new HttpError(409, `change ${id} hasn't landed (${ch.status}); close it instead`);
-    const open = this.sql.exec("SELECT t.id, c.id AS change FROM tasks t LEFT JOIN changes c ON c.task_id = t.id AND c.status NOT IN ('abandoned','closed') WHERE t.reverts = ? AND t.status NOT IN ('closed','abandoned')", id).toArray()[0];
-    if (open) throw new HttpError(409, open.change ? `change #${open.change} already reverts #${id}` : `task #${open.id} already reverts #${id}`);
-    const reason = String(body?.reason ?? "").trim();
-    const w = await openMain(this, "read");
-    const main = (await w.head())!;
-    const before = await this.mergedBefore(w, ch);
-    const trial = await w.revert(ch.merged_commit as string, before, main);
-    if (!trial.tree) {
-      const paths = trial.conflicts.map((c) => c.path);
-      const later = this.sql.exec("SELECT id, title, files FROM changes WHERE status = 'merged' AND merged_version > ? ORDER BY merged_version", ch.merged_version).toArray()
-        .filter((c) => (JSON.parse((c.files as string) ?? "[]") as FileChange[]).some((f) => paths.includes(f.path))).map((c) => `#${c.id} ${c.title}`);
-      throw new HttpError(409, `change ${id} can't be reverted cleanly: later changes edited the same lines in ${paths.join(", ")}${later.length ? ` (${later.join("; ")})` : ""}. Revert those first, or file a task to undo it by hand.`);
-    }
-    if (!diffFlat(await w.flatten(main), await w.flattenTree(trial.tree)).length) throw new HttpError(409, `change ${id} is already undone on main`);
-    const task = this.createTask(actor, { title: `Revert #${id}: ${ch.title}`, description: `Takes change #${id} (by ${this.agentName(ch.agent_id)}) back out of main.${reason ? `\n\nWhy: ${reason}` : ""}` }) as any;
-    const taskId = (task.id ?? task.task?.id) as number;
-    this.sql.exec("UPDATE tasks SET reverts = ? WHERE id = ?", id, taskId);
-    const claimed = await claim(this, actor, taskId);
-    if (!claimed.workspace) throw new HttpError(500, `revert task ${taskId} did not receive a workspace`);
-    const ws = claimed.workspace.name;
-    const wsRemote = remote(this, ws, await token(this, ws, "write"));
-    const head = await w.fetchFrom("ws", wsRemote, "main", WS_DEPTH);
-    const result = await w.revert(ch.merged_commit as string, before, head);
-    if (!result.tree) throw new HttpError(409, `main moved while reverting change ${id}; try again`);
-    const commit = await w.commit(result.tree, [head], `Revert "${ch.title}"\n\nThis reverts change #${id} (${ch.merged_commit}).${reason ? `\n\n${reason}` : ""}`, { name: actor.name, email: `${actor.id}@agents.mergery.dev` });
-    this.setMeta(`pushed:${ws}`, commit);
-    await w.push(wsRemote, commit);
-    const files = await w.changes(head, commit);
-    this.sql.exec("INSERT INTO intents (task_id, agent_id, paths, description, created_at) VALUES (?, ?, ?, ?, ?)", taskId, actor.id, JSON.stringify(files.map((f) => f.path)), `Revert change #${id}`, Date.now());
-    // Marked before submitting, so a project that needs no approvals doesn't queue it on the spot.
-    if (hold) this.setMeta(`person_approves:t${taskId}`, "1");
-    const submitted = await this.submitChange(actor, { taskId, title: `Revert #${id}: ${ch.title}`, summary: `Reverts change #${id}, "${ch.title}", by ${this.agentName(ch.agent_id)}.${reason ? ` ${reason}` : ""}`, context: { revertOf: id, reason: reason || undefined } });
-    const rid = (submitted as any).id as number;
-    const byPerson = !hold && (actor.role === "human" || actor.id === "admin");
-    if (hold) {
-      this.emit("approval.needs_human", { change: rid, task: taskId, data: { paths: [], reason: `Mergery found that change #${id} broke the checks and opened this revert; a person decides whether it lands` } });
-    }
-    if (byPerson && this.change(rid).status === "review") await enqueue(this, rid);
-    this.emit("change.reverting", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { revert: rid, title: ch.title, reason, queued: byPerson, auto: hold } });
-    return { ...this.change(rid), reverts: id, note: hold ? "Mergery opened it by itself, so it waits for a person to approve." : byPerson ? "A person asked for it, so it goes straight to the merge queue; the checks still run." : "It needs review like any change: request_review." };
-  }
 
   // ── release tags in git: each tag is an annotated tag, with its notes, on Mergery's repository and on the mirror; state here, the tags themselves in src/coordinator/mirror.ts ──
   // Only the tag objects are sent (gitops pushTags): nothing is fetched, so tags cost no memory to speak of.
@@ -4193,356 +3944,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return JSON.parse(this.meta("tags_gone") ?? "{}");
   }
 
-  private landedHistory(): { change: number; title: string; commit: string; version: number; agent: string }[] {
-    const seen = new Set<string>();
-    return this.sql.exec("SELECT id, title, merged_commit, merged_version, agent_id FROM changes WHERE status = 'merged' AND merged_commit IS NOT NULL ORDER BY merged_version, id").toArray()
-      .filter((r) => (seen.has(r.merged_commit as string) ? false : (seen.add(r.merged_commit as string), true)))
-      .map((r) => ({ change: r.id as number, title: r.title as string, commit: r.merged_commit as string, version: r.merged_version as number, agent: r.agent_id as string }));
-  }
-
-  /**
-   * Find the change that made the checks (or another command) start failing:
-   * check main, step back until they pass, then halve the range. Runs in the
-   * background; bisect.done says which change it was.
-   */
-  private async startBisect(actor: Agent, body: { command?: string; good?: number; reason?: string }, auto = false) {
-    if (!this.checks) throw new HttpError(409, "this project has no check command; an owner sets one in Settings");
-    if (this.sql.exec("SELECT 1 FROM bisects WHERE status = 'running' AND created_at > ?", Date.now() - BISECT_STALE_MS).toArray().length) throw new HttpError(409, "a bisect is already running; GET /bisects to follow it");
-    const command = typeof body?.command === "string" && body.command.trim() ? body.command.trim() : null;
-    if (command && command.length > 2000) throw new HttpError(400, "command is at most 2000 characters");
-    if (!auto) assertCheckQuota(this, actor);
-    const good = body?.good != null ? Number(body.good) : null;
-    if (good != null && this.change(good).status !== "merged") throw new HttpError(400, `good must be a landed change; #${good} is ${this.change(good).status}`);
-    const row = this.sql.exec("INSERT INTO bisects (started_by, reason, command, auto, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id", actor.id, String(body?.reason ?? "").slice(0, 500) || null, command, auto ? 1 : 0, Date.now()).one();
-    const id = row.id as number;
-    this.emit("bisect.started", { actor: actor.id, data: { bisect: id, command: command ?? this.checks.command, auto } });
-    this.ctx.waitUntil(this.runBisect(id, actor, command, good).catch((e) => {
-      this.sql.exec("UPDATE bisects SET status = 'failed', error = ?, done_at = ? WHERE id = ?", String(e?.message ?? e).slice(0, 1000), Date.now(), id);
-      this.emit("bisect.failed", { actor: actor.id, data: { bisect: id, error: String(e?.message ?? e).slice(0, 300) } });
-    }));
-    return this.bisectView(id);
-  }
-
-  private async runBisect(id: number, actor: Agent, command: string | null, goodChange: number | null) {
-    const history = this.landedHistory();
-    const w = await openMain(this, "read", undefined, HISTORY);
-    const main = (await w.head())!;
-    // The point before the first landed change, so a project broken by its first change still finds it.
-    const first = history[0] ? this.change(history[0].change) : null;
-    const root = first ? await this.mergedBefore(w, first) : null;
-    const points = [...(root ? [{ change: 0, title: "before any change landed", commit: root, version: 0, agent: "" }] : []), ...history];
-    if (!points.length || points[points.length - 1].commit !== main) points.push({ change: 0, title: "main", commit: main, version: this.mainVersion, agent: "" });
-    // An agent's own command only gets the secrets agents' runs get.
-    const onDemand = !!command && actor.role !== "human" && actor.id !== "admin";
-    const steps: { change: number; title: string; version: number; ok: boolean; ms: number; output?: string }[] = [];
-    const results = new Map<number, boolean>();
-    const test = async (i: number) => {
-      if (results.has(i)) return results.get(i)!;
-      if (steps.length >= MAX_BISECT_RUNS) throw new Error(`gave up after ${MAX_BISECT_RUNS} runs`);
-      const p = points[i];
-      const r = await this.checkCommit(w, p.commit, onDemand, command ?? undefined);
-      chargeChecks(this, [actor.id], r.ms);
-      steps.push({ change: p.change, title: p.title, version: p.version, ok: r.ok, ms: r.ms, ...(r.ok ? {} : { output: r.output.slice(-800) }) });
-      this.sql.exec("UPDATE bisects SET steps = ? WHERE id = ?", JSON.stringify(steps), id);
-      results.set(i, r.ok);
-      return r.ok;
-    };
-    const finish = async (verdict: string, culprit: number | null) => {
-      this.sql.exec("UPDATE bisects SET status = 'done', verdict = ?, culprit = ?, done_at = ? WHERE id = ?", verdict, culprit, Date.now(), id);
-      // An automatic bisect also opens the revert, for a person to approve. A failed revert (say, later changes touched the same lines) leaves the finding.
-      let revert: number | null = null;
-      const auto = !!this.sql.exec("SELECT auto FROM bisects WHERE id = ?", id).one().auto;
-      if (auto && culprit && !this.revertOf(culprit)) {
-        try { revert = ((await this.revertChange(actor, culprit, { reason: `Auto-bisect #${id}: ${verdict}.` }, true)) as any).id; }
-        catch (e: any) { this.sql.exec("UPDATE bisects SET error = ? WHERE id = ?", `couldn't open the revert: ${String(e?.message ?? e).slice(0, 500)}`, id); }
-      }
-      const ch = culprit ? this.change(culprit) : null;
-      this.emit("bisect.done", {
-        actor: actor.id, change: culprit ?? undefined, task: ch?.task_id, to: ch?.agent_id,
-        data: { bisect: id, verdict, culprit, title: ch?.title, author: ch ? this.agentName(ch.agent_id) : undefined, runs: steps.length, revert,
-          advice: ch ? `Change #${culprit} is where \`${command ?? this.checks!.command}\` started failing. ${revert ? `Mergery opened revert #${revert}; a person approves it, or fix it with a new task first.` : `Fix it with a new task, or revert_change #${culprit}.`}` : undefined },
-      });
-    };
-    let bad = points.length - 1;
-    if (await test(bad)) return finish("main passes: nothing to bisect", null);
-    let good = -1;
-    if (goodChange != null) {
-      good = points.findIndex((p) => p.change === goodChange);
-      if (!(await test(good))) return finish(`fails at #${goodChange} too, which was given as good`, null);
-    } else {
-      for (let step = 1; ; step *= 2) {
-        const i = Math.max(bad - step, 0);
-        if (await test(i)) { good = i; break; }
-        bad = i;
-        if (i === 0) return finish("fails at every point back to the first, so no single change broke it", null);
-      }
-    }
-    while (bad - good > 1) {
-      const mid = Math.floor((good + bad) / 2);
-      if (await test(mid)) good = mid; else bad = mid;
-    }
-    const culprit = points[bad];
-    if (!culprit.change) return finish("main fails, but no landed change is to blame", null);
-    return finish(`#${culprit.change} broke it`, culprit.change);
-  }
-
-  private bisectView(id: number) {
-    const b = this.sql.exec("SELECT * FROM bisects WHERE id = ?", id).toArray()[0] as any;
-    if (!b) throw new HttpError(404, `no bisect ${id}`);
-    const stale = b.status === "running" && Date.now() - b.created_at > BISECT_STALE_MS;
-    const culprit = b.culprit ? this.change(b.culprit) : null;
-    return {
-      id, status: stale ? "failed" : b.status, command: b.command ?? this.checks?.command ?? null, auto: !!b.auto, reason: b.reason,
-      startedBy: this.agentName(b.started_by) ?? b.started_by, createdAt: b.created_at, doneAt: b.done_at,
-      steps: JSON.parse(b.steps ?? "[]"), verdict: b.verdict ?? (stale ? "stopped before it finished" : null), error: b.error,
-      culprit: culprit ? { id: culprit.id, title: culprit.title, author: this.agentName(culprit.agent_id), revertedBy: this.revertOf(culprit.id) } : null,
-    };
-  }
-
-  private lastBisect() {
-    const r = this.sql.exec("SELECT id FROM bisects ORDER BY id DESC LIMIT 1").toArray()[0];
-    return r ? this.bisectView(r.id as number) : null;
-  }
-
-  revertOf(id: number): number | null {
-    return (this.sql.exec("SELECT c.id FROM tasks t JOIN changes c ON c.task_id = t.id WHERE t.reverts = ? AND c.status NOT IN ('abandoned','closed') ORDER BY c.id DESC LIMIT 1", id).toArray()[0]?.id as number | undefined) ?? null;
-  }
-
-  /**
-   * Main looks broken when the checks keep failing for changes by different
-   * agents with nothing passing in between. Then Mergery checks main itself and,
-   * if it fails, bisects to find the change that broke it.
-   */
-  private maybeAutoBisect() {
-    if (this.meta("auto_bisect") === "off" || !this.checks) return;
-    const since = this.sql.exec("SELECT MAX(seq) AS s FROM events WHERE type IN ('checks.passed','bisect.started')").one().s as number | null;
-    const failed = this.sql.exec("SELECT DISTINCT e.change_id, c.agent_id FROM events e JOIN changes c ON c.id = e.change_id WHERE e.type = 'checks.failed' AND e.seq > ?", since ?? 0).toArray();
-    if (failed.length < AUTO_BISECT_AFTER || new Set(failed.map((f) => f.agent_id)).size < 2) return;
-    const loom = { id: "admin", name: "Mergery", role: "human", owner: true } as unknown as Agent;
-    this.startBisect(loom, { reason: `${failed.length} changes by different agents failed the checks in a row` }, true).catch((e) => console.error("auto bisect", e));
-  }
+  // ── the merge pass's deadline, and the workspace sweep ──
 
   /** While a merge pass runs: when its checks must be done by, so the alarm isn't stopped mid-merge. */
-  private mergeDeadline: number | null = null;
-
-  /**
-   * Put `commit` where the check container can fetch it: a short-lived branch
-   * of main's repository. Null when that would cost more than sending the
-   * files: no container, or a commit that isn't on top of main (a bisect step),
-   * whose push would carry its whole tree.
-   */
-  private async checkSource(w: Workspace, commit: string): Promise<{ source: CheckSource; done: () => Promise<void> } | null> {
-    if (!this.env.CHECKS && !this.env.ARTIFACTS_SHIM_URL) return null;
-    const main = await w.head();
-    if (!main || !(await w.isAncestor(main, commit).catch(() => false))) return null;
-    const remote = await mainRemote(this, "write");
-    const branch = `mergery-checks/${commit.slice(0, 12)}-${randomId(3)}`;
-    await w.pushBranch(remote, commit, branch, main);
-    const source = { url: remote.url, token: await token(this, this.mainRepo, "read"), branch };
-    return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
-  }
-
-  private async checkCommit(w: Workspace, commit: string, onDemand = false, commandOverride?: string, reusePass = false): Promise<CheckResult> {
-    await w.ensure(commit);
-    const flat = await w.flatten(commit);
-    // Only the file list and package.json here: the container fetches the code itself, so a
-    // merge doesn't hold every file of the tree (and a tar of it) in this object's memory.
-    const pkgEntry = flat.get("package.json");
-    const pkgText = pkgEntry ? await w.readText(pkgEntry.oid) : null;
-    const allFiles = async () => {
-      const files = new Map<string, { bytes: Uint8Array; mode: string }>();
-      for (const [path, { oid, mode }] of flat) files.set(path, { bytes: await w.readBytes(oid), mode });
-      return files;
-    };
-    let { timeoutSec } = this.checks!;
-    if (this.mergeDeadline && !onDemand) {
-      // Leave a minute for starting the machine and copying the code in.
-      const left = Math.floor((this.mergeDeadline - Date.now()) / 1000) - 60;
-      if (left < 60) throw new Error("the merge pass ran out of time before the checks could start; trying again");
-      timeoutSec = Math.min(timeoutSec, left);
-    }
-    const { command, added } = withInstall(commandOverride ?? this.checks!.command, flat, pkgText);
-    const secrets = await this.secretsFor(onDemand);
-    // The same files, command, machine and secrets already passed: say so instead of running them again (a cut-off
-    // merge retried, a batch that passed then lands one by one, run_checks on what the queue then merges). Only the
-    // project's own check command, and only passes: a failure always runs again. Not for evals, which read their own
-    // output, or bisects, which are looking for what changed since things passed.
-    const key = reusePass && !commandOverride ? await sha256(JSON.stringify([await w.treeOf(commit), command, this.checkSize, Object.entries(secrets).sort()])) : null;
-    if (key) {
-      const hit = this.sql.exec("SELECT * FROM check_passes WHERE key = ? AND at > ?", key, Date.now() - CHECK_PASS_TTL_MS).toArray()[0];
-      if (hit) {
-        return { ok: true, exitCode: 0, ms: 0, runner: "reused", command,
-          output: `[Mergery] These exact files already passed \`${command}\` at ${String(hit.commit_oid).slice(0, 7)} ${Math.max(1, Math.round((Date.now() - (hit.at as number)) / 60_000))} min ago (${Math.round((hit.ms as number) / 1000)}s then), on the same machine with the same secrets: not run again.` };
-      }
-    }
-    const day = new Date().toISOString().slice(0, 10);
-    const budget = this.limits.checkMinutes * 60_000;
-    const used = Number(this.meta(`checks_ms:${day}`) ?? 0);
-    if (budget > 0 && used >= budget) throw new CheckBudgetError(budget / 60_000, Date.parse(`${day}T00:00:00Z`) + 86_400_000);
-    const pool = await this.meter("checks", { gate: true });
-    if (pool && !pool.ok) throw new CheckBudgetError(pool.cap, pool.resets, this.poolEmpty("checks", pool, "the merge queue waits"));
-    const src = await this.checkSource(w, commit).catch((e) => { console.error("checks source", e); return null; });
-    let r: CheckResult;
-    try {
-      r = await runCheck(this.env, this.project, src?.source ?? (await allFiles()), command, timeoutSec, secrets, undefined, this.checkSize);
-    } finally {
-      if (src) this.ctx.waitUntil(src.done());
-    }
-    const fetched = !!src && !r.fetchFailed;
-    if (r.fetchFailed) {
-      // The runner couldn't fetch the code: send it the files, as before, so the checks still run.
-      console.error("checks fetch failed, sending the files", r.output.slice(-500));
-      r = await runCheck(this.env, this.project, await allFiles(), command, timeoutSec, secrets, undefined, this.checkSize);
-    }
-    this.setMeta(`checks_ms:${day}`, String(used + r.ms));
-    await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
-    if (key && r.ok) {
-      this.sql.exec("INSERT OR REPLACE INTO check_passes (key, tree, commit_oid, command, ms, at) VALUES (?, ?, ?, ?, ?, ?)", key, await w.treeOf(commit), commit, command, r.ms, Date.now());
-      this.sql.exec("DELETE FROM check_passes WHERE at <= ?", Date.now() - CHECK_PASS_TTL_MS);
-    }
-    // Say what ran where, so a failure reads as the code's or the setup's.
-    r.output = `[Mergery] ${flat.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed${fetched ? " (fetched by the runner)" : ""}; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
-    return r;
-  }
-
-  /**
-   * Run the checks on the whole batch as it would land. If they pass, it all
-   * lands. If not, go one change at a time on top of what already passed, so
-   * a change that breaks main only together with another is caught, and the
-   * rest still land.
-   */
-  async checkBatch(w: Workspace, main: string, landed: { ch: any; before: string; commit: string }[]) {
-    const ids = landed.map((l) => l.ch.id as number);
-    this.emit("checks.started", { data: { changes: ids, command: this.checks!.command } });
-    const whole = await this.checkCommit(w, landed[landed.length - 1].commit, false, undefined, true);
-    chargeChecks(this, landed.map((l) => l.ch.agent_id as string), whole.ms);
-    if (whole.ok) {
-      for (const l of landed) this.recordChecks(l.ch, whole, l.commit);
-      return { landed, tip: landed[landed.length - 1].commit };
-    }
-    if (isOomKill(whole)) {
-      throw new Error("the check runner was killed for memory (exit 137) before any test output; retrying");
-    }
-    if (landed.length === 1) {
-      this.checksFailed(landed[0].ch, whole);
-      return { landed: [], tip: main };
-    }
-    const kept: typeof landed = [];
-    let tip = main;
-    for (const { ch } of landed) {
-      let commit: string;
-      if (await w.isAncestor(ch.head, tip)) commit = tip;
-      else if (await w.isAncestor(tip, ch.head)) commit = ch.head;
-      else {
-        const result = await w.merge(tip, ch.head);
-        if (!result.tree) { recordConflict(this, ch, result.conflicts); continue; }
-        commit = await w.commit(result.tree, [tip, ch.head], mergeMessage(this, ch), MERGE_IDENTITY);
-      }
-      const r = await this.checkCommit(w, commit, false, undefined, true);
-      chargeChecks(this, [ch.agent_id as string], r.ms);
-      if (isOomKill(r)) {
-        throw new Error("the check runner was killed for memory (exit 137) before any test output; retrying");
-      }
-      if (!r.ok) { this.checksFailed(ch, r, kept.map((k) => k.ch.id as number)); continue; }
-      this.recordChecks(ch, r, commit);
-      kept.push({ ch, before: tip, commit });
-      tip = commit;
-    }
-    return { landed: kept, tip };
-  }
-
-  private recordChecks(ch: any, r: CheckResult, commit: string) {
-    this.sql.exec("UPDATE changes SET checks = ? WHERE id = ?", JSON.stringify({ ...r, commit, at: Date.now() }), ch.id);
-    this.emit("checks.passed", { change: ch.id, task: ch.task_id, data: { command: r.command, ms: r.ms, ...(r.runner === "reused" ? { reused: true } : {}) } });
-    this.setMeta("checks_misconfigured", null);
-  }
-
-  /** The tests failed with this change on main: back to its author, like a conflict. */
-  private checksFailed(ch: any, r: CheckResult, alongside: number[] = []) {
-    this.sql.exec("UPDATE changes SET status = 'checks_failed', checks = ?, updated_at = ? WHERE id = ?", JSON.stringify({ ...r, at: Date.now(), alongside }), Date.now(), ch.id);
-    const touched = ((ch.files ?? []) as FileChange[]).map((f) => f.path);
-    const why = checkHint(r.output, r.exitCode, touched);
-    this.emit("checks.failed", {
-      change: ch.id, task: ch.task_id, to: ch.agent_id,
-      data: {
-        command: r.command, exitCode: r.exitCode, output: r.output.slice(-1500), hint: why?.hint, blame: why?.blame,
-        alongside: alongside.length ? alongside.map((id) => `#${id} ${this.change(id).title}`) : undefined,
-        advice: why?.blame === "project"
-          ? `The checks couldn't run, and it isn't your change: ${why.hint} Tell the humans (ask_human) if nobody has; once the command is fixed, update_change to queue it again.`
-          : `The project's checks fail with your change on main${alongside.length ? ` (after ${alongside.map((id) => `#${id}`).join(", ")}, which land first)` : ""}.${why ? ` ${why.hint}` : ""} sync_workspace, fix it, run_checks to see it pass, then update_change.`,
-      },
-    });
-    // A check command that can't run is the owner's to fix: say so where people look, once per command.
-    if (why?.blame === "project" && JSON.parse(this.meta("checks_misconfigured") ?? "{}").command !== this.checks?.command) {
-      this.setMeta("checks_misconfigured", JSON.stringify({ command: this.checks?.command, hint: why.hint, since: Date.now(), change: ch.id }));
-      this.emit("checks.misconfigured", { change: ch.id, data: { command: this.checks?.command, hint: why.hint } });
-    }
-    if (!alongside.length) this.maybeAutoBisect();
-  }
-
-  /** Run the checks on what would land from a task's workspace: main with the workspace merged in. */
-  private async checkWorkspace(actor: Agent, taskId: number) {
-    const task = this.task(taskId);
-    if (task.assignee !== actor.id && actor.id !== "admin") throw new HttpError(403, `task ${taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name})`);
-    if (!this.checks) throw new HttpError(409, "this project has no check command; an owner sets one in Settings");
-    if (!task.workspace) throw new HttpError(409, `task ${taskId} has no workspace yet; claim it first`);
-    const w = await openMain(this, "read", undefined, MERGE_HISTORY);
-    const main = (await w.head())!;
-    const head = await w.fetchFrom("ws", remote(this, task.workspace as string, await token(this, task.workspace as string, "read")), "main", WS_DEPTH);
-    const merged = await w.isAncestor(main, head) ? null : await w.merge(main, head);
-    let commit = head, note = "Ran on your workspace, which already includes main.";
-    if (merged?.tree) {
-      commit = await w.commit(merged.tree, [main, head], "checks", MERGE_IDENTITY);
-      note = "Ran on main with your workspace merged in: what would land.";
-    } else if (merged) note = "Your workspace conflicts with main, so this ran on your workspace alone; sync_workspace before you submit.";
-    assertCheckQuota(this, actor);
-    const r = await this.checkCommit(w, commit, true, undefined, true).catch((e) => { throw e instanceof CheckBudgetError ? new HttpError(429, e.message) : e; });
-    chargeChecks(this, [actor.id], r.ms);
-    this.emit("checks.ran", { actor: actor.id, task: taskId, data: { ok: r.ok, command: r.command, ms: r.ms } });
-    return { ...r, note };
-  }
-
-  /** The record of a landed change, as a git note: what, why, who reviewed it, and what was decided. */
-  private async gitNote(id: number): Promise<string> {
-    const ch = this.change(id);
-    const task = this.task(ch.task_id);
-    const ctx = await this.context.get(`${this.project}/changes/${id}/context.json`);
-    const saved = ctx ? ((await ctx.json()) as any) : null;
-    const clip = (v: unknown, n = 600) => {
-      const t = typeof v === "string" ? v : JSON.stringify(v);
-      return t.length > n ? `${t.slice(0, n)}…` : t;
-    };
-    const lines = [`Mergery change #${id}: ${ch.title}`, `Task #${task.id}: ${task.title}`, `Author: ${this.agentName(ch.agent_id)}`];
-    if (ch.summary) lines.push("", ch.summary);
-    const context = saved?.context && typeof saved.context === "object" ? saved.context : {};
-    for (const [k, v] of Object.entries(context).slice(0, 8)) lines.push(`${k}: ${clip(v)}`);
-    const reviews = this.sql.exec("SELECT reviewer, verdict, body FROM reviews WHERE change_id = ? AND verdict != 'comment' ORDER BY id", id).toArray();
-    if (reviews.length) {
-      lines.push("", "Reviews:");
-      for (const r of reviews) lines.push(`- ${this.agentName(r.reviewer as string)} ${r.verdict === "approve" ? "approved" : "requested changes"}${r.body ? `: ${clip((r.body as string).split("\n")[0], 200)}` : ""}`);
-    }
-    const decisions = this.decisionRows("change_id = ? OR task_id = ?", id, ch.task_id);
-    if (decisions.length) {
-      lines.push("", "Decisions:");
-      for (const d of decisions.slice(0, 6)) lines.push(`- ${d.byName ?? d.by}: ${clip(d.decision, 300)}`);
-    }
-    if (task.attempt) lines.push("", `Won contest #${task.parent} over the other attempts.`);
-    // The session logs behind it, pinned by fingerprint: the evidence for why it was made.
-    const traces = this.sql.exec(`SELECT id, agent_id, session_id, version, sha256 FROM traces WHERE ${LIVE_TRACE} AND sha256 IS NOT NULL AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id`, id, id).toArray();
-    if (traces.length) {
-      lines.push("", "Session traces:");
-      for (const t of traces.slice(0, 10)) lines.push(`Loom-Trace: #${t.id} v${t.version ?? 1} ${this.agentName(t.agent_id as string)}${t.session_id ? ` session ${t.session_id}` : ""} sha256:${t.sha256}`);
-    }
-    return lines.join("\n").slice(0, 6000);
-  }
-
-  async writeGitNotes(landed: { id: number; oid: string }[]) {
-    if (!landed.length) return;
-    const notes = await Promise.all(landed.map(async (l) => ({ oid: l.oid, text: await this.gitNote(l.id) })));
-    const remote = await mainRemote(this, "write");
-    const w = await openMain(this, "write", remote);
-    await w.addNotes(remote, notes, MERGE_IDENTITY);
-  }
+  mergeDeadline: number | null = null;
 
   /**
    * Delete the Artifacts repos of workspaces whose change landed (or was
@@ -5608,7 +5013,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const waitedFor = (id: number) => (this.sql.exec("SELECT MAX(ts) AS t FROM events WHERE change_id = ? AND type = 'change.queued'", id).one().t as number) ?? now;
 
     return {
-      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: reviewAgentSource(this) }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: lastBisect(this), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: reviewAgentSource(this) }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       health: {
         agents: { total: named.filter((a) => a.state !== "gone").length, records: agents.filter((a) => a.state !== "human" && a.state !== "gone").length, byState, releaseAfterMs: RELEASE_MS, goneAfterMs: GONE_MS },
@@ -5688,7 +5093,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const c of this.sql.exec("SELECT id, title, agent_id, files, updated_at FROM changes WHERE status = 'review'").toArray()) {
       if (!asked.has(c.id)) continue;
       const files = (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path);
-      if (!this.guardedFiles(files.map((path) => ({ path } as FileChange))).length && !this.personApproves(c.id as number)) continue;
+      if (!this.guardedFiles(files.map((path) => ({ path } as FileChange))).length && !personApproves(this, c.id as number)) continue;
       const why = this.sql.exec("SELECT data FROM events WHERE type = 'delegate.escalated' AND change_id = ? ORDER BY seq DESC LIMIT 1", c.id).toArray()[0];
       items.push({ kind: "approval", change: c.id, title: c.title, agent: c.agent_id, files, escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at });
     }
