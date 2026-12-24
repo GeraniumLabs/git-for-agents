@@ -10,6 +10,7 @@ import { markSeen, openBlockingThreads, reviewTasks } from "./reviews";
 import { HttpError, PRIORITIES, PRIORITY_RANK } from "./shared";
 import { teamTodo } from "./teams";
 import { attachmentsWhere } from "./traces";
+import { revertOf } from "./checks";
 import { difficultyFilter } from "../difficulty";
 import { type FileChange } from "../gitops";
 import { RELEASE_MS } from "../presence";
@@ -274,7 +275,7 @@ export function listChanges(co: Coord, q: URLSearchParams, viewer: Agent | null)
       createdAt: c.created_at, updatedAt: c.updated_at, mergedCommit: c.merged_commit ?? null,
       checks: c.status === "checks_failed" ? "failed" : checks ? (checks.runner === "reused" ? "reused" : "passed") : null,
       approval: ap ? { ok: ap.ok, needed: ap.needed, weight: ap.weight, approvers: ap.approvers.length, humanNeeded: ap.humanNeeded, outsideNeeded: ap.outsideNeeded, team: ap.team, openThreads: ap.openThreads, noReview: ap.noReview } : null,
-      revertedBy: c.status === "merged" ? co.revertOf(c.id as number) : null,
+      revertedBy: c.status === "merged" ? revertOf(co, c.id as number) : null,
     };
   });
   return { show, changes: list, more: rows.length > limit, counts, signedIn: !!viewer };

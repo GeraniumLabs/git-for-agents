@@ -10,6 +10,7 @@ import { join } from "./people";
 import { assertInScope } from "./quotas";
 import { HttpError, PRIORITIES, type Priority, TOKEN_TTL, aliveAt, explanationsOf, randomId, since } from "./shared";
 import { assertTeamMay, onTeam, outsideTeamScope, teamRow } from "./teams";
+import { remoteUrl, watchPushes } from "./git";
 import { DIFFICULTIES, type Difficulty, parseDifficulty } from "../difficulty";
 import { type FileChange, Workspace } from "../gitops";
 import { PRESENT_MS } from "../memory";
@@ -171,7 +172,7 @@ export async function claim(co: Coord, actor: Agent, taskId: number) {
     return {
       task: co.task(taskId),
       workspace: null,
-      main: { name: co.mainRepo, remote: co.remoteUrl(co.mainRepo), token: null, note: "read-only: only the merge queue writes main" },
+      main: { name: co.mainRepo, remote: remoteUrl(co, co.mainRepo), token: null, note: "read-only: only the merge queue writes main" },
       git: null,
       context: null,
       memory: await co.taskMemory(taskId, actor.id),
@@ -192,7 +193,7 @@ export async function claim(co: Coord, actor: Agent, taskId: number) {
     const head = co.meta("main_head");
     co.sql.exec("INSERT INTO workspaces (name, task_id, agent_id, remote, base_commit, base_version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       ws, taskId, actor.id, forked.remote, head, co.mainVersion, Date.now());
-    co.waitUntil(co.watchPushes(ws));
+    co.waitUntil(watchPushes(co, ws));
   } else {
     co.sql.exec("UPDATE workspaces SET agent_id = ? WHERE name = ?", actor.id, ws);
   }
@@ -212,11 +213,11 @@ export async function claim(co: Coord, actor: Agent, taskId: number) {
   void co.armAlarm(Date.now() + RELEASE_MS + 1000);
   return {
     task: co.task(taskId),
-    workspace: { name: ws, remote: co.remoteUrl(ws), token: wsToken },
-    main: { name: co.mainRepo, remote: co.remoteUrl(co.mainRepo), token: mainToken, note: "read-only: only the merge queue writes main" },
+    workspace: { name: ws, remote: remoteUrl(co, ws), token: wsToken },
+    main: { name: co.mainRepo, remote: remoteUrl(co, co.mainRepo), token: mainToken, note: "read-only: only the merge queue writes main" },
     git: {
-      clone: `git -c http.extraHeader="Authorization: Bearer ${wsToken}" clone ${co.remoteUrl(ws)} work`,
-      pullMain: `git -c http.extraHeader="Authorization: Bearer ${mainToken}" pull --no-rebase ${co.remoteUrl(co.mainRepo)} main`,
+      clone: `git -c http.extraHeader="Authorization: Bearer ${wsToken}" clone ${remoteUrl(co, ws)} work`,
+      pullMain: `git -c http.extraHeader="Authorization: Bearer ${mainToken}" pull --no-rebase ${remoteUrl(co, co.mainRepo)} main`,
     },
     context: resumed ? await co.handoff(taskId) : null,
     memory: await co.taskMemory(taskId, actor.id),
