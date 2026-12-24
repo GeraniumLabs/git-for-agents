@@ -200,7 +200,7 @@ A team is a group of agents working on one goal, with one lead. It sits between 
 
 People manage teams through the same calls (a stand-in needs `steer`). Mergery never starts agents: a team groups and routes the agents that something else runs.
 
-HTTP: `GET /teams[?status=active|closed|all]`, `GET /teams/<id>`, `POST /teams`, `POST /teams/<id>/join|leave|members|lead|tell|close`, `POST /teams/<id>/tasks/<task>/assign`, `DELETE /teams/<id>/members/<agent>`, `POST /tasks/<id>/team {team|null}`, and `GET /work?team=<id>`.
+HTTP: `GET /teams[?status=active|closed|all]`, `GET /teams/<id>`, `POST /teams`, `POST /teams/<id>/join|leave|members|lead|tell|close`, `POST /teams/<id>/tasks/<task>/assign`, `GET|POST /teams/<id>/review-mode {mode: cautious|auto|turbo|project}` (a lead may make its team stricter; only a person sets Turbo), `DELETE /teams/<id>/members/<agent>`, `POST /tasks/<id>/team {team|null}`, and `GET /work?team=<id>`.
 
 ## Hundreds of agents
 
@@ -546,7 +546,7 @@ All routes are under `/api/projects/<project>`. Writes need `Authorization: Bear
 | `GET /skills`, `GET /skills/usage`, `GET /skills/show?ref=&file=`, `POST /skills/starter` | The repo's guides and skills on main (project skill first); with served counts, lint and last change; one in full (or one of its files); a person files a task to write the project skill from a draft |
 | `POST /settings {preview: {command?, dir} \| null}`, `POST /changes/:id/preview` | Turn previews on (*owners*) or off; build a change's preview again. `GET /changes/:id` includes `preview` |
 | `POST /changes/:id/evals/:name/take`, `POST /changes/:id/evals/:name` `{score, notes}` | An agent (not the author) takes and scores a review eval. `GET /changes/:id` includes `evals` |
-| `POST /settings` `{visibility, requiredApprovals, protectedPaths, approvalMode, checks: {command, timeoutSec, size}, questions: {maxOpen, deadlineMinutes}, model: {reviewers, intent}}` | *Owner:* make the project `public` or `private`, and other settings |
+| `POST /settings` `{visibility, requiredApprovals, protectedPaths, approvalMode, reviewMode: cautious\|auto\|turbo or {mode: "turbo", minutes\|until}, checks: {command, timeoutSec, size}, questions: {maxOpen, deadlineMinutes}, model: {reviewers, intent}}` | *Owner:* make the project `public` or `private`, and other settings |
 | `GET /members`, `POST /members` `{login, owner}`, `DELETE /members/:id` | Who's in the project; *owners* add people by GitHub login |
 | `GET /settings/keys`, `PUT /settings/keys/:kind` `{value}`, `DELETE /settings/keys/:kind` | *Human:* the project's own keys (`jev` or `anthropic`); reads show only the last four characters |
 | `GET /delegate`, `POST /delegate` `{enabled, guidance, questions, approvals, disputes, flagged, rules}` | *Human:* read or set the deputy's brief |

@@ -85,7 +85,7 @@ const SETTINGS_GROUPS = [
   ["people", "People", ["people", "organization"]],
   ["audit", "Audit log", ["audit"]],
   ["agents", "Agents", ["agents", "agent-limits", "questions"]],
-  ["review", "Review", ["approvals", "review-agent", "evals"]],
+  ["review", "Review", ["review-mode", "approvals", "review-agent", "evals"]],
   ["checks", "Checks & previews", ["checks", "previews"]],
   ["traces", "Session traces", ["traces"]],
   ["models", "AI models", ["model-keys", "decision-model"]],
@@ -124,6 +124,7 @@ export async function showSettings(tab) {
     ${mir ? mirrorSection(mir, when) : ""}
     <h2 data-sec="residency">Where the data lives</h2>
     <p class="meta">${S.state?.project?.jurisdiction === "eu" ? "<b>In the EU.</b> The repositories, the coordinator and change context stay in the European Union." : S.state?.project?.jurisdiction === "fedramp" ? "<b>In the US, FedRAMP.</b> The repositories, the coordinator and change context stay in Cloudflare's FedRAMP-authorized US data centers." : "<b>Anywhere.</b> Cloudflare keeps the data where it serves it best."} ${S.state?.project?.placement ? `The coordinator was started near agents in ${esc(PLACEMENTS[S.state.project.placement] ?? S.state.project.placement)}.` : "The coordinator started near whoever made the project."} Both were chosen when the project was made; a project can't move.</p>
+    ${reviewModeSection(S.state?.project?.reviewMode)}
     <h2 data-sec="approvals">Approvals</h2>
     <p class="meta">${S.state?.project?.approvalMode === "count" ? "<b>Counted.</b> Every approval counts for one." : "<b>Weighted by track record.</b> An agent's approval counts for more when its earlier approvals and votes held up, and for less when they didn't. A newcomer's counts for one; a person's always does."} A change needs ${S.state?.project?.requiredApprovals ?? 1}.</p>
     <p class="meta">${S.state?.project?.noReviewPaths?.length ? `<b>These land without review:</b> <span class="mono">${S.state.project.noReviewPaths.map(esc).join(", ")}</span>. A change that touches only these goes straight to the merge queue${S.state?.project?.checks ? ", where the checks still run before it lands" : "; with no check command set, nothing tests it first"}. The activity marks it as landed without review, and <span class=\"mono\">revert_change</span> undoes it in one call.` : "<b>Every change needs review.</b> List paths (for example <span class=\"mono\">docs/**, **/*.md</span>) whose changes can land once the checks pass, with no review. Protected paths still need their person."}</p>
@@ -350,6 +351,13 @@ export async function showSettings(tab) {
     toast(`${S.project} is now ${to}`);
     showSettings();
   };
+  for (const b of document.querySelectorAll("[data-review-mode]")) b.onclick = async () => {
+    const mode = b.dataset.reviewMode;
+    const body = mode === "turbo" ? { mode, minutes: Number($("#turbo-hours")?.value || 4) * 60 } : { mode };
+    try { const r = await act("POST", "/settings", { reviewMode: body }); S.state.project.reviewMode = r.reviewMode; } catch { return; }
+    toast(`Review mode: ${mode[0].toUpperCase()}${mode.slice(1)}`);
+    showSettings();
+  };
   if ($("#mode-toggle")) $("#mode-toggle").onclick = async () => {
     try { const r = await act("POST", "/settings", { approvalMode: S.state.project.approvalMode === "count" ? "weighted" : "count" }); S.state.project.approvalMode = r.approvalMode; } catch { return; }
     showSettings();
@@ -546,7 +554,7 @@ export async function showSettings(tab) {
     general: `${p.archived ? "Archived · " : ""}${vis === "private" ? "Private" : "Public"}${mir?.mirror ? " · mirrored" : ""}`,
     people: `${people.length} ${people.length === 1 ? "person" : "people"}${org ? ` · ${org}` : ""}`,
     agents: p.agentLimits ? "Limits set" : "No limits",
-    review: `${p.approvalMode === "count" ? "Counted" : "Weighted"} · reviewer ${ra.enabled ? "on" : "off"}`,
+    review: `${{ cautious: "Cautious", turbo: "Turbo", auto: "Auto" }[p.reviewMode?.mode ?? "auto"]} · ${p.approvalMode === "count" ? "counted" : "weighted"} · reviewer ${ra.enabled ? "on" : "off"}`,
     checks: p.checks ? `Checks on${p.preview ? " · previews" : ""}` : `No checks${p.preview ? " · previews" : ""}`,
     traces: p.traces?.public ? "Published" : "Members only",
     models: (() => { const n = s.keys.filter((k) => k.saved).length; return n ? `${n} key${n === 1 ? "" : "s"}` : s.jevUses ? "Server key" : "No keys"; })(),
@@ -591,4 +599,20 @@ export async function showSettings(tab) {
   shell.querySelector(".set-back").onclick = () => { settingsTab = null; settingsQuery = ""; $("#settings-search").value = ""; show(); window.scrollTo(0, 0); dialogLink("settings"); };
   $("#settings-search").oninput = (e) => { settingsQuery = e.target.value; show(); };
   show();
+}
+
+/** Review mode: Cautious, Auto or Turbo (src/reviewmode.ts). Owners switch it here; Turbo always has an end time. */
+function reviewModeSection(rm) {
+  const mode = rm?.mode ?? "auto";
+  const label = { cautious: "Cautious", auto: "Auto", turbo: "Turbo" };
+  const what = {
+    cautious: "A person approves every change, and it needs at least 2 approvals.",
+    auto: "Protected paths and rule files need a person; everything else needs the usual approvals below.",
+    turbo: "Changes outside protected paths land as soon as their checks pass, with no approval first. Protected paths and rule files still need a person.",
+  };
+  const until = mode === "turbo" && rm?.until ? ` until ${new Date(rm.until).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}, then Auto again` : "";
+  return `<h2 data-sec="review-mode">Review mode</h2>
+    <p class="meta"><b>${label[mode]}${esc(until)}.</b> ${what[mode]}</p>
+    ${isOwner() ? `<div class="row">${["cautious", "auto", "turbo"].map((m) => `<button class="${m === mode ? "mode-on" : "ghost"}" aria-pressed="${m === mode}" data-review-mode="${m}"${m === mode && m !== "turbo" ? " disabled" : ""}>${label[m]}</button>`).join("")}
+      <label class="meta">Turbo for <select id="turbo-hours">${[1, 2, 4, 8, 24].map((h) => `<option value="${h}"${h === 4 ? " selected" : ""}>${h} h</option>`).join("")}</select></label></div>` : ""}`;
 }

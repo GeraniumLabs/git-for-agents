@@ -1066,6 +1066,7 @@ table.ib-projects td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--li
 @media (max-width: 700px) { .page-body { padding: 12px; border-radius: 10px; } }
 /* Settings' buttons look as they did in the dialog: quiet, not the accent fill. */
 .settings-page button { margin-top: 10px; background: var(--chip); color: var(--ink); border: 1px solid var(--line); }
+.settings-page button.mode-on { background: var(--accent-fill); color: #fff; border-color: var(--accent-fill); }
 .settings-page .set-nav .set-tab { margin: 0; background: transparent; border: 0; color: var(--ink); }
 .settings-page .set-nav .set-tab.on, .settings-page .set-nav .set-tab:hover { background: var(--chip); }
 @media (max-width: 700px) { .settings-page .set-nav .set-tab.on { background: transparent; } }
