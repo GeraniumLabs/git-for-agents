@@ -6,7 +6,7 @@ import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
 import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileConflict, type FileChange, type Remote, type TagObject, type TagUpdate } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
-import { anyOverlap, matches, normalizePattern, overlaps as patternsOverlap } from "./paths";
+import { anyOverlap, matches, normalizePattern } from "./paths";
 import { MERGE_ATTEMPTS, MERGE_LOCK_MS, MERGE_PASS_MS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "./mergelock";
 import { makeStore, tokenSecret, type RepoStore } from "./store";
 import { loginCommands } from "./gitlogin";
@@ -53,6 +53,7 @@ import { aliveAt, DELEGATE_ID, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parse
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
+import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
 
@@ -657,7 +658,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private get mainRepo(): string {
     return this.meta("main_repo")!;
   }
-  private get mainVersion(): number {
+  get mainVersion(): number {
     return Number(this.meta("main_version") ?? "0");
   }
   private get protectedPaths(): string[] {
@@ -672,7 +673,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const free = this.noReviewPaths;
     return free.length > 0 && files.length > 0 && files.every((f) => free.some((p) => matches(p, f.path)));
   }
-  private get isPrivate(): boolean {
+  get isPrivate(): boolean {
     return this.meta("visibility") === "private";
   }
 
@@ -1391,7 +1392,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Deleted (or never made): nothing here answers.
     if (!this.meta("project")) throw new HttpError(404, "no such project");
     // From the Worker for the site's admin page; never routed from outside.
-    if (a === "admin-usage" && m === "GET" && url.hostname === "do") return json(this.adminUsage());
+    if (a === "admin-usage" && m === "GET" && url.hostname === "do") return json(adminUsage(this));
     // From the Worker's queue handler: a push to one of this project's repos (never routed from outside).
     if (a === "artifacts-event" && m === "POST") return json(await this.onPush(body));
 
@@ -1590,9 +1591,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "agents" && b && c === "limits") {
       const target = this.profile(b).agent;
-      if (m === "GET") { if (!actor.owner && actor.id !== target.id) throw new HttpError(403, "only owners and the agent itself see its limits"); return json(this.limitsView(target.id)); }
+      if (m === "GET") { if (!actor.owner && actor.id !== target.id) throw new HttpError(403, "only owners and the agent itself see its limits"); return json(limitsView(this, target.id)); }
       ownerOnly("set an agent's limits");
-      return json(this.setAgentLimits(actor, target.id, body));
+      return json(setAgentLimits(this, actor, target.id, body));
     }
     if (a === "check-secrets") {
       ownerOnly("manage check secrets");
@@ -2247,7 +2248,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async declareIntent(actor: Agent, body: { taskId?: number; paths: string[]; description?: string; reasons?: unknown }) {
     let paths = (body.paths ?? []).map(normalizePattern).filter(Boolean);
     if (!paths.length) throw new HttpError(400, "paths is required");
-    this.assertInScope(actor, paths, "declare an intent on", true);
+    assertInScope(this, actor, paths, "declare an intent on", true);
     body = { ...body, taskId: this.intentTask(actor, body) };
     const reasons = explanationsOf(body.reasons);
     // Declaring again for the same task widens the intent you already have, rather than stacking another.
@@ -2325,7 +2326,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async commitToWorkspace(actor: Agent, name: string, body: { files: unknown; message: string }) {
     const ws = this.workspaceFor(actor, name);
     const files = this.fileWrites(body.files);
-    this.assertInScope(actor, Object.keys(files), "write");
+    assertInScope(this, actor, Object.keys(files), "write");
     const remote = this.remote(name, await this.token(name, "write"));
     const w = await Workspace.open(remote, "main", this.seed(), MERGE_HISTORY);
     const parent = await w.head();
@@ -2650,7 +2651,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       throw new HttpError(409, `task ${body.taskId}'s workspace ${task.workspace ?? "(none)"} was deleted after its last change landed; create_task for the follow-up work and submit it from the new task's workspace`);
     const analysis = await this.analyze(task.workspace);
     if (!analysis.files.length) throw new HttpError(400, "the workspace has no changes against main");
-    this.assertInScope(actor, analysis.files.map((f) => f.path), "change");
+    assertInScope(this, actor, analysis.files.map((f) => f.path), "change");
 
     this.adoptIntents(body.taskId, actor.id, analysis.files);
     const existing = this.sql.exec("SELECT id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", body.taskId).toArray()[0];
@@ -2663,7 +2664,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const undeclared = this.undeclared(body.taskId, analysis.files, baseChangeId);
 
     const now = Date.now();
-    this.assertChangeQuota(actor);
+    assertChangeQuota(this, actor);
 
     const noReview = this.skipsReview(analysis.files);
     const status = (this.requiredApprovals > 0 && !noReview) || this.guardedFiles(analysis.files).length || this.openContest(body.taskId) || this.meta(`person_approves:t${body.taskId}`) === "1" ? "review" : "queued";
@@ -2706,12 +2707,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const analysis = await this.analyze(ch.workspace);
     // The merge queue may have taken the change while we were analyzing.
     if (["merged", "merging"].includes(this.change(id).status)) throw new HttpError(409, `change ${id} was merged meanwhile`);
-    const outside = this.outOfScope(actor, analysis.files.map((f) => f.path));
-    if (outside.length && via !== "push") this.assertInScope(actor, outside, "change");
+    const outside = outOfScope(this, actor, analysis.files.map((f) => f.path));
+    if (outside.length && via !== "push") assertInScope(this, actor, outside, "change");
     if (outside.length) {
       // A plain git push can't be refused, but it can't land either: back to its author.
       this.sql.exec("UPDATE changes SET status = 'changes_requested', head = ?, files = ?, updated_at = ? WHERE id = ?", analysis.head, JSON.stringify(analysis.files), Date.now(), id);
-      this.emit("change.out_of_scope", { change: id, task: ch.task_id, to: ch.agent_id, data: { files: outside.slice(0, 20), allowed: this.limitsOf(actor).paths, advice: `Your push changes files outside the paths ${actor.name} may change (${outside.slice(0, 5).join(", ")}${outside.length > 5 ? ", …" : ""}). Revert those files and push again, or ask an owner to widen your scope.` } });
+      this.emit("change.out_of_scope", { change: id, task: ch.task_id, to: ch.agent_id, data: { files: outside.slice(0, 20), allowed: limitsOf(this, actor).paths, advice: `Your push changes files outside the paths ${actor.name} may change (${outside.slice(0, 5).join(", ")}${outside.length > 5 ? ", …" : ""}). Revert those files and push again, or ask an owner to widen your scope.` } });
       return { ...this.change(id), outOfScope: outside };
     }
     const baseChangeId = body.baseChangeId === undefined ? ((ch.base_change_id as number | null) ?? null) : body.baseChangeId;
@@ -3508,7 +3509,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         // the same batch fails the same way until every change in it gives up. One at a time fits.
         const alone = ids.find((id) => Number(this.meta(`merge_attempts:${id}`) ?? 0) > 0);
         const batch = alone ? [alone] : ids;
-        const due = this.checks ? this.holdOverBudget(batch) : batch;
+        const due = this.checks ? holdOverBudget(this, batch) : batch;
         if (!due.length) continue;
         this.mergeDeadline = Date.now() + MERGE_PASS_MS;
         try {
@@ -4877,7 +4878,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       try {
         const out = await this.checkCommit(w, commit, true, r.command);
         ms = out.ms;
-        this.chargeChecks([ch.agent_id], out.ms);
+        chargeChecks(this, [ch.agent_id], out.ms);
         score = scoreOf(out.output, out.ok);
         notes = out.output.slice(-1500);
       } catch (e: any) {
@@ -5297,7 +5298,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const pool = await this.meter("checks", { gate: true });
       if (pool && !pool.ok) throw new Error(this.poolEmpty("checks", pool, "previews don't build"));
       const r = await runCheck(this.env, this.project, all, settings.command, this.checks?.timeoutSec ?? 600, await this.secretsFor(true), settings.dir || ".", this.checkSize);
-      this.chargeChecks([ch.agent_id], r.ms);
+      chargeChecks(this, [ch.agent_id], r.ms);
       await this.meter("checks", { add: this.checkMinutesOf(r.ms) });
       if (!r.ok || !r.archive) throw new Error(`the build failed:\n${r.output.slice(-1200)}`);
       files = untar(r.archive);
@@ -5654,7 +5655,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (this.sql.exec("SELECT 1 FROM bisects WHERE status = 'running' AND created_at > ?", Date.now() - BISECT_STALE_MS).toArray().length) throw new HttpError(409, "a bisect is already running; GET /bisects to follow it");
     const command = typeof body?.command === "string" && body.command.trim() ? body.command.trim() : null;
     if (command && command.length > 2000) throw new HttpError(400, "command is at most 2000 characters");
-    if (!auto) this.assertCheckQuota(actor);
+    if (!auto) assertCheckQuota(this, actor);
     const good = body?.good != null ? Number(body.good) : null;
     if (good != null && this.change(good).status !== "merged") throw new HttpError(400, `good must be a landed change; #${good} is ${this.change(good).status}`);
     const row = this.sql.exec("INSERT INTO bisects (started_by, reason, command, auto, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id", actor.id, String(body?.reason ?? "").slice(0, 500) || null, command, auto ? 1 : 0, Date.now()).one();
@@ -5685,7 +5686,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (steps.length >= MAX_BISECT_RUNS) throw new Error(`gave up after ${MAX_BISECT_RUNS} runs`);
       const p = points[i];
       const r = await this.checkCommit(w, p.commit, onDemand, command ?? undefined);
-      this.chargeChecks([actor.id], r.ms);
+      chargeChecks(this, [actor.id], r.ms);
       steps.push({ change: p.change, title: p.title, version: p.version, ok: r.ok, ms: r.ms, ...(r.ok ? {} : { output: r.output.slice(-800) }) });
       this.sql.exec("UPDATE bisects SET steps = ? WHERE id = ?", JSON.stringify(steps), id);
       results.set(i, r.ok);
@@ -5859,7 +5860,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const ids = landed.map((l) => l.ch.id as number);
     this.emit("checks.started", { data: { changes: ids, command: this.checks!.command } });
     const whole = await this.checkCommit(w, landed[landed.length - 1].commit, false, undefined, true);
-    this.chargeChecks(landed.map((l) => l.ch.agent_id as string), whole.ms);
+    chargeChecks(this, landed.map((l) => l.ch.agent_id as string), whole.ms);
     if (whole.ok) {
       for (const l of landed) this.recordChecks(l.ch, whole, l.commit);
       return { landed, tip: landed[landed.length - 1].commit };
@@ -5883,7 +5884,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         commit = await w.commit(result.tree, [tip, ch.head], this.mergeMessage(ch), MERGE_IDENTITY);
       }
       const r = await this.checkCommit(w, commit, false, undefined, true);
-      this.chargeChecks([ch.agent_id as string], r.ms);
+      chargeChecks(this, [ch.agent_id as string], r.ms);
       if (isOomKill(r)) {
         throw new Error("the check runner was killed for memory (exit 137) before any test output; retrying");
       }
@@ -5939,9 +5940,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       commit = await w.commit(merged.tree, [main, head], "checks", MERGE_IDENTITY);
       note = "Ran on main with your workspace merged in: what would land.";
     } else if (merged) note = "Your workspace conflicts with main, so this ran on your workspace alone; sync_workspace before you submit.";
-    this.assertCheckQuota(actor);
+    assertCheckQuota(this, actor);
     const r = await this.checkCommit(w, commit, true, undefined, true).catch((e) => { throw e instanceof CheckBudgetError ? new HttpError(429, e.message) : e; });
-    this.chargeChecks([actor.id], r.ms);
+    chargeChecks(this, [actor.id], r.ms);
     this.emit("checks.ran", { actor: actor.id, task: taskId, data: { ok: r.ok, command: r.command, ms: r.ms } });
     return { ...r, note };
   }
@@ -6793,149 +6794,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ok: true, id };
   }
 
-  // ── per-agent scopes and quotas ──────────────────────────────────────────
-
-  private get defaultLimits(): AgentLimits | null { return JSON.parse(this.meta("agent_limits") ?? "null"); }
-
-  /** The key an agent works under: sub-agents and a person's own agents share their key's quotas. */
-  private limitGroup(agentId: string): string {
-    return (this.sql.exec("SELECT via FROM agents WHERE id = ?", agentId).toArray()[0]?.via as string | null) ?? agentId;
-  }
-
-  /**
-   * An agent's limits, field by field: its own, then its key's (sub-agents,
-   * a person's agents), then the join code it came in with, then the
-   * project's defaults for agents. People and the admin have none.
-   */
-  private limitsOf(actor: Agent | string): AgentLimits {
-    const id = typeof actor === "string" ? actor : actor.id;
-    if (id === "admin") return {};
-    const row = this.sql.exec("SELECT role, via, limits, joined_via FROM agents WHERE id = ?", id).toArray()[0];
-    if (!row || (row.role === "human" && !row.via)) return {};
-    const key = row.via ? this.sql.exec("SELECT limits, joined_via FROM agents WHERE id = ?", row.via).toArray()[0] : null;
-    const code = (row.joined_via ?? key?.joined_via) ? this.sql.exec("SELECT limits FROM join_codes WHERE id = ?", row.joined_via ?? key?.joined_via).toArray()[0] : null;
-    const layers = [row.limits, key?.limits, code?.limits].map((l) => (l ? JSON.parse(l as string) : {})) as AgentLimits[];
-    const out: AgentLimits = {};
-    for (const l of [...layers, this.defaultLimits ?? {}]) for (const k of Object.keys(l) as (keyof AgentLimits)[]) if (out[k] === undefined && l[k] !== undefined) (out as any)[k] = l[k];
-    // 0 reads as "no limit": nobody means an agent that can never open a change or run a check.
-    if (out.changesPerDay === 0) delete out.changesPerDay;
-    if (out.checkMinutesPerDay === 0) delete out.checkMinutesPerDay;
-    return out;
-  }
-
-  /** What this project holds and how busy it is, for the site's admin page. Counts only, no content. */
-  private adminUsage() {
-    const now = Date.now(), week = now - 7 * 86_400_000, month = now - 30 * 86_400_000;
-    const one = (q: string, ...v: unknown[]) => this.sql.exec(q, ...v).one() as Record<string, number | null>;
-    const count = (q: string, ...v: unknown[]) => Number(one(q, ...v).n ?? 0);
-    const changes = Object.fromEntries(this.sql.exec("SELECT status, COUNT(*) AS n FROM changes GROUP BY status").toArray().map((r) => [r.status, r.n]));
-    const traces = one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes, COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost FROM traces WHERE removed_at IS NULL");
-    const attachments = one("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM attachments");
-    const day = (ts: number) => new Date(ts).toISOString().slice(0, 10);
-    const daily: Record<string, { events: number; merged: number }> = {};
-    for (const r of this.sql.exec("SELECT ts / 86400000 AS d, COUNT(*) AS n, SUM(type = 'change.merged') AS merged FROM events WHERE ts > ? GROUP BY d", month).toArray()) {
-      daily[day(Number(r.d) * 86_400_000)] = { events: Number(r.n), merged: Number(r.merged ?? 0) };
-    }
-    return {
-      project: this.project,
-      plan: this.meta("plan"),
-      visibility: this.isPrivate ? "private" : "public",
-      importedFrom: JSON.parse(this.meta("imported_from") ?? "null")?.url ?? null,
-      people: this.sql.exec("SELECT identity, name, owner, created_at, last_seen FROM agents WHERE role = 'human' AND identity LIKE 'github:%'").toArray()
-        .map((r) => ({ login: String(r.identity).slice(7), owner: !!r.owner, joined: r.created_at, lastSeen: r.last_seen })),
-      agents: count("SELECT COUNT(*) AS n FROM agents WHERE role <> 'human'"),
-      agentsActive7d: count("SELECT COUNT(*) AS n FROM agents WHERE role <> 'human' AND last_seen > ?", week),
-      tasks: count("SELECT COUNT(*) AS n FROM tasks"),
-      changes,
-      changesTotal: Object.values(changes).reduce<number>((a, n) => a + Number(n), 0),
-      changes7d: count("SELECT COUNT(*) AS n FROM changes WHERE created_at > ?", week),
-      merged7d: count("SELECT COUNT(*) AS n FROM events WHERE type = 'change.merged' AND ts > ?", week),
-      reviews: count("SELECT COUNT(*) AS n FROM reviews"),
-      events: count("SELECT COUNT(*) AS n FROM events"),
-      mainVersion: this.mainVersion,
-      traces: { count: Number(traces.n ?? 0), bytes: Number(traces.bytes ?? 0), tokens: Number(traces.tokens ?? 0), costUsd: Number(traces.cost ?? 0) },
-      attachments: { count: Number(attachments.n ?? 0), bytes: Number(attachments.bytes ?? 0) },
-      checkMinutes30d: Math.round(count("SELECT COALESCE(SUM(checks_ms), 0) AS n FROM agent_usage WHERE day >= ?", day(month)) / 600) / 100,
-      lastActivity: one("SELECT MAX(ts) AS t FROM events").t ?? null,
-      daily,
-    };
-  }
-
-  private usage(group: string) {
-    const day = new Date().toISOString().slice(0, 10);
-    const since = Date.now() - 86_400_000;
-    const changes = this.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE created_at >= ? AND (agent_id = ? OR agent_id IN (SELECT id FROM agents WHERE via = ?))", since, group, group).one().n as number;
-    const ms = (this.sql.exec("SELECT checks_ms FROM agent_usage WHERE day = ? AND grp = ?", day, group).toArray()[0]?.checks_ms as number | undefined) ?? 0;
-    return { changesToday: changes, checkMinutesToday: Math.round(ms / 600) / 100 };
-  }
-
-  private limitsView(agentId: string) {
-    const own = this.sql.exec("SELECT limits FROM agents WHERE id = ?", agentId).toArray()[0]?.limits as string | null;
-    const group = this.limitGroup(agentId);
-    return { own: own ? JSON.parse(own) : null, effective: this.limitsOf(agentId), sharedWith: group !== agentId ? this.agentName(group) : null, usage: this.usage(group), defaults: this.defaultLimits };
-  }
-
-  private setAgentLimits(actor: Agent, agentId: string, body: any) {
-    const limits = body?.limits === null ? null : parseLimits(body?.limits ?? body);
-    this.sql.exec("UPDATE agents SET limits = ? WHERE id = ?", limits ? JSON.stringify(limits) : null, agentId);
-    this.emit("agent.limits", { actor: actor.id, to: agentId, data: { agent: agentId, limits } });
-    return this.limitsView(agentId);
-  }
-
-  private outOfScope(actor: Agent, files: string[]): string[] {
-    const paths = this.limitsOf(actor).paths;
-    if (!paths?.length) return [];
-    return files.filter((f) => !paths.some((p) => matches(p, f)));
-  }
-
-  /** Refuse paths outside an agent's scope. Intent patterns only need to reach into it. */
-  private assertInScope(actor: Agent, files: string[], what: string, patterns = false) {
-    const paths = this.limitsOf(actor).paths;
-    if (!paths?.length) return;
-    const outside = patterns ? files.filter((f) => !paths.some((p) => patternsOverlap(p, f))) : this.outOfScope(actor, files);
-    if (outside.length) throw new HttpError(403, `${actor.name} may only ${what} ${paths.join(", ")}; not ${outside.slice(0, 5).join(", ")}${outside.length > 5 ? ` and ${outside.length - 5} more` : ""}. Ask an owner to widen your scope (Settings › Agents), or leave those files to another agent`);
-  }
-
-  private assertChangeQuota(actor: Agent) {
-    const max = this.limitsOf(actor).changesPerDay;
-    if (max === undefined) return;
-    const group = this.limitGroup(actor.id);
-    const { changesToday } = this.usage(group);
-    if (changesToday >= max) throw new HttpError(429, `${group === actor.id ? actor.name : `${this.agentName(group)}'s key`} may open ${max} change${max === 1 ? "" : "s"} a day and has opened ${changesToday} in the last 24 hours. Update an open change instead, or ask an owner to raise the limit`);
-  }
-
-  private overCheckQuota(agentId: string): number | null {
-    const max = this.limitsOf(agentId).checkMinutesPerDay;
-    if (max === undefined) return null;
-    return this.usage(this.limitGroup(agentId)).checkMinutesToday >= max ? max : null;
-  }
-
-  private assertCheckQuota(actor: Agent) {
-    const max = this.overCheckQuota(actor.id);
-    if (max !== null) throw new HttpError(429, `${actor.name} has used its ${max} check minute${max === 1 ? "" : "s"} for today (UTC). Checks run again tomorrow, or an owner can raise the limit`);
-  }
-
-  /** Check time goes to the agents whose changes were checked, split evenly. */
-  private chargeChecks(agentIds: string[], ms: number) {
-    if (!agentIds.length || !ms) return;
-    const day = new Date().toISOString().slice(0, 10);
-    const groups = agentIds.map((a) => this.limitGroup(a));
-    const share = Math.ceil(ms / groups.length);
-    for (const g of groups) this.sql.exec("INSERT INTO agent_usage (day, grp, checks_ms) VALUES (?, ?, ?) ON CONFLICT (day, grp) DO UPDATE SET checks_ms = checks_ms + excluded.checks_ms", day, g, share);
-  }
-
-  /** Changes whose agent is out of check minutes wait in the queue until tomorrow (UTC); the rest go on. */
-  private holdOverBudget(ids: number[]): number[] {
-    const tomorrow = Date.parse(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`) + 86_400_000;
-    return ids.filter((id) => {
-      const ch = this.change(id);
-      const max = this.overCheckQuota(ch.agent_id as string);
-      if (max === null) return true;
-      this.sql.exec("UPDATE changes SET updated_at = ? WHERE id = ?", tomorrow, id);
-      this.emit("checks.agent_budget", { change: id, task: ch.task_id, to: ch.agent_id, data: { minutes: max, until: tomorrow, advice: `${this.agentName(ch.agent_id as string)} has used its ${max} check minutes for today, so change #${id} waits in the queue until tomorrow (UTC). An owner can raise the limit.` } });
-      return false;
-    });
-  }
+  // ── per-agent scopes and quotas: in src/coordinator/quotas.ts; the project's default limits stay here ──
+  get defaultLimits(): AgentLimits | null { return JSON.parse(this.meta("agent_limits") ?? "null"); }
 
   private standinFor(hash: string): Agent {
     const s = this.sql.exec("SELECT id, name, person, scopes FROM standins WHERE key_hash = ? AND revoked_at IS NULL", hash).toArray()[0];
@@ -9096,7 +8956,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       agent: actor, ...(actor.role !== "human" && actor.id !== "admin" ? { person: actor.human?.login ?? null, ...(actor.human ? { openFromYourPerson: fromYourPerson } : { personNote: "Mergery doesn't know which person you work for; an owner can set it on your agent page. Until then, check with whoever started you before taking a task." }) } : {}),
       mainFrozen: this.meta("frozen"), todo, directives, reviewRequests, reviewTasks, tasks, changes,
       ...(team.teams.length ? { teams: team.teams } : {}),
-      ...(actor.role !== "human" && actor.id !== "admin" ? { limits: this.limitsView(actor.id) } : {}),
+      ...(actor.role !== "human" && actor.id !== "admin" ? { limits: limitsView(this, actor.id) } : {}),
       openTasks: this.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL").one().n,
       // Open tasks nobody holds, by priority: take urgent ones before anything new.
       openByPriority: Object.fromEntries(PRIORITIES.map((p) => [p, this.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 AND COALESCE(priority, 'normal') = ?", p).one().n])),

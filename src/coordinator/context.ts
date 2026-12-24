@@ -39,4 +39,7 @@ export type Coord = Pick<ProjectCoordinator,
   | "traceSettings"
   | "addAgent"
   | "limits"
+  | "defaultLimits"
+  | "isPrivate"
+  | "mainVersion"
 >;
