@@ -2530,6 +2530,25 @@ test("the code map: a project's files, exports and imports over HTTP and MCP, re
   assert.deepEqual(sym.usedIn.map((u: any) => [u.path, u.imports]), [["src/use.js", ["src/slug.js"]]]);
   const file = await mcp("code_map", { path: "src/slug.js" });
   assert.deepEqual(file.files[0].importedBy, ["src/use.js"]);
+  // Built incrementally after the landing: only the two new files were parsed, and reading it again parsed nothing.
+  let status = await ada.req("GET", "/codemap/status");
+  for (let i = 0; i < 40 && status.lastBuild?.head !== status.head; i++) { await sleep(250); status = await ada.req("GET", "/codemap/status"); }
+  assert.equal(status.lastBuild.parsed, 2, JSON.stringify(status));
+  assert.equal(sym.defs[0].end, 3);
+  // A change in review: its own map, from its workspace, the unchanged files from the cache.
+  const t2 = await ada.createTask("Rename slugify", "");
+  const ws2 = (await ada.claim(t2.id)).workspace.name;
+  await ada.write(ws2, { "src/slug.js": "export function slugifyName(t) {\n  return t.toLowerCase();\n}\n" }, "rename");
+  await admin.req("POST", "/settings", { requiredApprovals: 1 });
+  const ch2 = await ada.submit(t2.id, t2.title, "rename", {});
+  const changeStatus = await ada.req("GET", `/codemap/status?change=${ch2.id}`);
+  assert.equal(changeStatus.lastBuild.parsed, 1, JSON.stringify(changeStatus));
+  const inChange = await mcp("find_symbol", { name: "slugifyName", changeId: ch2.id });
+  assert.deepEqual(inChange.defs.map((d: any) => d.path), ["src/slug.js"]);
+  assert.deepEqual((await mcp("find_symbol", { name: "slugifyName" })).defs, []);
+  // Read again: the head's manifest and every outline come from SQLite, no tree walk, nothing parsed.
+  const again = (await ada.req("GET", `/codemap/status?change=${ch2.id}`)).lastBuild;
+  assert.deepEqual([again.walked, again.parsed], [false, 0]);
 });
 
 test("a preview link per change: static files or a build's output, sandboxed, behind an unguessable link", { skip: !url, timeout: 120_000 }, async () => {
