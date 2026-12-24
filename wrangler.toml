@@ -64,6 +64,10 @@ class_name = "ProjectCoordinator"
 name = "CHECKS"
 class_name = "CheckRunner"
 
+[[durable_objects.bindings]]
+name = "GIT"
+class_name = "GitService"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ProjectCoordinator"]
@@ -71,6 +75,10 @@ new_sqlite_classes = ["ProjectCoordinator"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["CheckRunner"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["GitService"]
 
 # Each project's checks run in a container owned by its CheckRunner Durable Object.
 [[containers]]
@@ -80,6 +88,20 @@ scheduling_policy = "durable_object"
 
 [containers.images]
 checks = { dockerfile = "./checks/Dockerfile" }
+
+# The git service: native git for each project in a container owned by its
+# GitService Durable Object (src/gitservice.ts, git-service/). Merges, file and
+# commit lists and mirror pushes run there instead of in the project's 128 MB
+# object, once a project's gitService setting turns them on. The image bundles
+# src/gitcore.ts, so it builds from the repository root (.dockerignore keeps
+# the context to the files it needs).
+[[containers]]
+name = "mergery-git"
+class_name = "GitService"
+scheduling_policy = "durable_object"
+
+[containers.images]
+git = { dockerfile = "./git-service/Dockerfile", build_context = "." }
 
 [[r2_buckets]]
 binding = "CONTEXT"

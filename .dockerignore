@@ -1,0 +1,6 @@
+# Docker build context for git-service/Dockerfile (wrangler.toml builds it from
+# the repository root). Only what that image copies; checks/Dockerfile builds
+# from checks/ and isn't affected.
+*
+!src/gitcore.ts
+!git-service/
