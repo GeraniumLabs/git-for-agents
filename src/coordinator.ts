@@ -58,6 +58,7 @@ import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView
 import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
+import { TOOL_USAGE_TABLE, ToolUsage, codeTool } from "./toolusage";
 import { OverviewCoalescer } from "./overview";
 import { DigestPusher, digestMayLeave, dropDigest, INBOX_TABLES, inboxOf, inboxView, putDigest, type InboxDigest, type InboxItem } from "./inboxes";
 
@@ -403,6 +404,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ${ORG_TABLES}
       ${PERSONAL_TABLES}
       ${READ_CACHE_TABLE}
+      ${TOOL_USAGE_TABLE}
       ${INBOX_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
@@ -585,6 +587,25 @@ export class ProjectCoordinator extends DurableObject<Env> {
   get readCache(): ReadCache {
     return (this.reads ??= new ReadCache(this.sql));
   }
+  private usage?: ToolUsage;
+  get toolUsage(): ToolUsage {
+    return (this.usage ??= new ToolUsage(this.sql));
+  }
+
+  /** A code tool's answer, with its size added to the asking agent's tool usage (task 146; sizes only, never content). */
+  private async metered(req: Request, a: string, b: string | undefined, q: URLSearchParams, data: unknown): Promise<Response> {
+    const body = JSON.stringify(data);
+    const tool = codeTool(a, b, q);
+    if (tool) {
+      try {
+        const who = await this.viewer(req);
+        // Agents only: a person browsing the Code page is not an agent reading code.
+        if (who && !who.identity) this.toolUsage.record(who.id, tool, body.length);
+      } catch {}
+    }
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  }
+
   /**
    * A repo's head commit without git in this object: one Artifacts call. The key for cached reads.
    * Null when it can't be read, and then the read just isn't cached.
@@ -1389,13 +1410,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "review-tasks") return json(reviewTasks(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
       if (a === "reviews") return json(await reviewQueue(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
       if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
-      if (a === "files") return json(await readFiles(this, url.searchParams));
+      if (a === "usage" && b === "tools") return json(this.toolUsage.summary(Number(url.searchParams.get("days") ?? 30) || 30));
+      if (a === "files") return this.metered(req, a, b, url.searchParams, await readFiles(this, url.searchParams));
       if (a === "codemap") {
         const map = await this.codeMap();
-        if (b === "search") return json({ head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
-        if (b === "symbol") return json({ head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
+        if (b === "search") return this.metered(req, a, b, url.searchParams, { head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
+        if (b === "symbol") return this.metered(req, a, b, url.searchParams, { head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
         const view = mapView(map, url.searchParams.get("path") ?? "", url.searchParams.get("detail") === "1");
-        return json({ ...view, notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
+        return this.metered(req, a, b, url.searchParams, { ...view, notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
       }
       if (a === "skills" && !b) {
         const index = await this.skillIndex();
