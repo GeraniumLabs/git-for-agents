@@ -28,6 +28,7 @@ import { gunzip, gzip, redact, traceKeys, traceLimits } from "./traces";
 import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
 import { searchWords } from "./search";
 import { needsPerson } from "./notify";
+import { foldReviewAsks, type ReviewAskRow } from "./reviewasks";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
 import { ask, factoryReport, reportSources, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
@@ -2295,21 +2296,28 @@ export class ProjectCoordinator extends DurableObject<Env> {
    */
   private personAskFor(id: number): { kind: string; why: string; todo: string }[] {
     const out: { kind: string; why: string; todo: string }[] = [];
+    const who = (a: string) => a === "admin" ? "a person" : this.agentName(a) ?? "a person";
+    // An agent's ask, said once: "ada asked Jonathan to review it: “the lock”".
+    const asked = (asks: { by: string; reviewer: string; reason: string | null }[]) => asks.map((a) =>
+      `${this.agentName(a.by) ?? a.by} asked ${who(a.reviewer)} to review it${a.reason && !/^asked by /i.test(a.reason) ? `: “${a.reason}”` : "."}`).join(" ");
     for (const it of this.attention(this.agentStates())) {
       const mine = it.change === id || (it.kind === "contest" && it.changes.some((x: any) => x.change === id));
       if (!mine) continue;
+      // Asks folded into an approval, brief or contest card are said on that card's line, not as a second item.
+      const also = it.kind === "contest" ? it.changes.find((x: any) => x.change === id)?.asks : it.kind === "review" ? null : it.asks;
+      const plus = also?.length ? ` ${asked(also)}` : "";
       if (it.kind === "approval") {
         const guarded = this.guardedFiles((it.files as string[]).map((path) => ({ path } as FileChange))).length > 0;
-        out.push({ kind: "approval", why: guarded ? "It touches protected paths, so a person has to approve it before it lands." : "This task was set to need a person's approval before it lands.",
+        out.push({ kind: "approval", why: (guarded ? "It touches protected paths, so a person has to approve it before it lands." : "This task was set to need a person's approval before it lands.") + plus,
           todo: "Read the diff, then Approve it or Request changes with what to fix. Agents' approvals don't count here." });
       } else if (it.kind === "brief") {
-        out.push({ kind: "brief", why: `The brief flagged it: ${(it.reasons as string[]).join("; ") || "several small risks add up"}.`,
+        out.push({ kind: "brief", why: `The brief flagged it: ${(it.reasons as string[]).join("; ") || "several small risks add up"}.${plus}`,
           todo: "Look at the flagged files first, then Approve or Request changes. If it's fine for agents to review, approve it and they'll carry on." });
       } else if (it.kind === "review") {
-        out.push({ kind: "review", why: `${this.agentName(it.agent) ?? it.agent} asked ${it.reviewer === "admin" ? "a person" : this.agentName(it.reviewer) ?? "a person"} to review it${it.reason && !/^asked by /i.test(it.reason) ? `: “${it.reason}”` : "."}`,
+        out.push({ kind: "review", why: asked(it.asks?.length ? it.asks : [{ by: it.agent, reviewer: it.reviewer, reason: it.reason }]),
           todo: "Review it and Approve or Request changes. If an agent can do it instead, hand it back and Mergery asks an agent." });
       } else if (it.kind === "contest") {
-        out.push({ kind: "contest", why: "It is one of several attempts at the same task, and only one lands.",
+        out.push({ kind: "contest", why: `It is one of several attempts at the same task, and only one lands.${plus}`,
           todo: `Compare the attempts in contest #${it.contest} and pick the one that should land.` });
       } else if (it.kind === "stuck" && it.action === "review") {
         out.push({ kind: "stuck", why: `Its review is stuck: ${it.reason}.`, todo: "Review it yourself, or connect another agent that can review it." });
@@ -5120,12 +5128,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const why = this.sql.exec("SELECT data FROM events WHERE type = 'delegate.escalated' AND change_id = ? ORDER BY seq DESC LIMIT 1", c.id).toArray()[0];
       items.push({ kind: "brief", change: c.id, title: c.title, agent: c.agent_id, reasons: brief.reasons.filter((x) => x.kind !== "ok" && x.kind !== "threads").map((x) => x.text), escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at });
     }
-    // Reviews an agent asked a person for.
-    for (const r of this.sql.exec(`SELECT r.change_id, r.reviewer, r.requested_by, r.reason, r.created_at, c.title FROM review_requests r
+    // Reviews an agent asked a person for: one card per change, on the card it already has if it's listed above.
+    foldReviewAsks(items, this.sql.exec(`SELECT r.change_id, r.reviewer, r.requested_by, r.reason, r.created_at, c.title FROM review_requests r
                                    JOIN changes c ON c.id = r.change_id JOIN agents a ON a.id = r.reviewer
-                                   WHERE r.status IN ('open','accepted') AND a.role = 'human' AND c.status IN ('review','changes_requested') LIMIT 50`).toArray()) {
-      items.push({ kind: "review", change: r.change_id, title: r.title, agent: r.requested_by, reviewer: r.reviewer, reason: r.reason, since: r.created_at });
-    }
+                                   WHERE r.status IN ('open','accepted') AND a.role = 'human' AND c.status IN ('review','changes_requested') ORDER BY r.created_at LIMIT 50`).toArray() as unknown as ReviewAskRow[]);
     // Tasks handed to a person that they haven't taken yet.
     for (const t of this.sql.exec(`SELECT t.id, t.title, t.assignee, t.updated_at,
                                      (SELECT e.actor FROM events e WHERE e.type = 'task.assigned' AND e.task_id = t.id ORDER BY e.seq DESC LIMIT 1) AS assigned_by
