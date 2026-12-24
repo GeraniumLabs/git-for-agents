@@ -14,7 +14,7 @@ each split follows.
 | `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
 | `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
 
-Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments). Pure helpers with no storage stay where they
+Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people). Pure helpers with no storage stay where they
 were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 `src/coordinator/` is the part that touched `this`.
 
@@ -40,7 +40,13 @@ were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 8. **Getters stay on the class.** Callers read them as properties
    (`this.traceSettings`), so `move-section.py` leaves them under the section banner;
    list one in `Coord` if a module reads it.
-9. **Hot spots stay put** until their own tasks land: `overview()`, `state()`,
+9. **Leave a pointer.** The banner a moved section leaves behind (with any getters
+   under it) says where the code went: `// ── join codes and people: in
+   src/coordinator/people.ts; … ──`.
+10. **Core helpers stay on the class.** Members every area reads (`agentName`,
+   `humanOf`, `task`, `change`, `emit`…) are the class's job; moving them would
+   rewrite every module's `co.x` calls.
+11. **Hot spots stay put** until their own tasks land: `overview()`, `state()`,
    `acceptSocket`, `alarm()`, `commits()`.
 
 ## Tools

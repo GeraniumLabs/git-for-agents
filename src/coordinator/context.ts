@@ -37,4 +37,6 @@ export type Coord = Pick<ProjectCoordinator,
   | "taskFrom"
   | "traceLimits"
   | "traceSettings"
+  | "addAgent"
+  | "limits"
 >;

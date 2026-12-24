@@ -49,9 +49,10 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "./releases";
-import { DIRECTIVE_TTL, HttpError, LIVE_TRACE, PRIORITY_RANK, TRACE_LOG_PLACES, aliveAt, json, randomId, sha256, since } from "./coordinator/shared";
+import { aliveAt, DELEGATE_ID, DIRECTIVE_TTL, HttpError, json, LIVE_TRACE, parseLimits, PRIORITY_RANK, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES } from "./coordinator/shared";
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertTeamMay, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, outsideTeamScope, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
+import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
 
@@ -62,9 +63,6 @@ export const AGENT_HEADER = "x-loom-agent";
 export const PERSON_AGENT_HEADER = "x-loom-person-agent";
 /** How many named agents one key may carry. */
 const MAX_UNDER_KEY = 200;
-const DELEGATE_ID = "delegate";
-/** Mergery's own review agent, which reviews a change nobody else is around to (src/reviewer.ts). */
-const REVIEW_AGENT_ID = "loom-reviewer";
 /** {path: why} from either {path: why} or [{path, why}]; reasons cut to 300 characters. */
 function explanationsOf(v: unknown): Record<string, string> {
   const out: Record<string, string> = {};
@@ -237,26 +235,6 @@ export interface AgentLimits {
   changesPerDay?: number;
   /** Check minutes it may use a day (UTC), on demand and in the merge queue. */
   checkMinutesPerDay?: number;
-}
-
-export function parseLimits(x: any): AgentLimits {
-  if (!x || typeof x !== "object" || Array.isArray(x)) throw new HttpError(400, "limits is an object: {paths?, changesPerDay?, checkMinutesPerDay?}; null clears it");
-  const out: AgentLimits = {};
-  if (x.paths !== undefined && x.paths !== null) {
-    if (!Array.isArray(x.paths) || x.paths.some((p: unknown) => typeof p !== "string")) throw new HttpError(400, "limits.paths is a list of path patterns");
-    const paths = x.paths.map((p: string) => normalizePattern(p)).filter(Boolean);
-    if (paths.length > 50) throw new HttpError(400, "limits.paths takes at most 50 patterns");
-    if (paths.length) out.paths = paths;
-  }
-  for (const k of ["changesPerDay", "checkMinutesPerDay"] as const) {
-    if (x[k] === undefined || x[k] === null) continue;
-    const n = Number(x[k]);
-    if (!Number.isFinite(n) || n < 0 || n > 100_000) throw new HttpError(400, `limits.${k} is a number from 0 to 100000`);
-    out[k] = k === "changesPerDay" ? Math.floor(n) : n;
-  }
-  const unknown = Object.keys(x).filter((k) => !["paths", "changesPerDay", "checkMinutesPerDay"].includes(k));
-  if (unknown.length) throw new HttpError(400, `unknown limit ${unknown.join(", ")}; use paths, changesPerDay, checkMinutesPerDay`);
-  return out;
 }
 
 export interface LoomEvent {
@@ -1010,10 +988,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
     }
     for (const [identity, p] of want) {
-      const id = await this.addPerson(p.login, identity, p.role === "owner", null);
+      const id = await addPerson(this, p.login, identity, p.role === "owner", null);
       this.sql.exec("UPDATE agents SET via_org = 1 WHERE id = ?", id);
     }
-    return { org: this.meta("org"), members: this.members() };
+    return { org: this.meta("org"), members: members(this) };
   }
 
   /** Server-wide owners (LOOM_OWNERS, GitHub logins) own every project. */
@@ -1025,7 +1003,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private async member(user: User): Promise<Agent> {
     let row = this.sql.exec("SELECT id, name, role, paused, identity, owner FROM agents WHERE identity = ?", user.id).toArray()[0];
     if (!row && this.siteOwner(user.id)) {
-      await this.addPerson(user.login, user.id, true, null);
+      await addPerson(this, user.login, user.id, true, null);
       row = this.sql.exec("SELECT id, name, role, paused, identity, owner FROM agents WHERE identity = ?", user.id).toArray()[0];
     }
     if (!row) throw new HttpError(403, `${user.login} isn't a member of ${this.project}; ask one of its owners to add you`);
@@ -1071,7 +1049,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!row) {
       const n = this.sql.exec("SELECT COUNT(*) AS n FROM agents WHERE via = ?", key.id).one().n as number;
       if (n >= MAX_UNDER_KEY) throw new HttpError(429, `${key.name}'s key already carries ${MAX_UNDER_KEY} named agents; reuse a name, or ask an owner for another key`);
-      this.assertAgentRoom();
+      assertAgentRoom(this);
       const id = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${randomId(2)}`;
       this.sql.exec("INSERT INTO agents (id, name, role, key_hash, created_at, last_seen, joined_via, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         id, name, key.role, hash, Date.now(), Date.now(), key.joined_via ?? null, key.id);
@@ -1409,7 +1387,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // From the Worker when the project's org or its people change; never routed from outside.
     if (a === "org-sync" && m === "POST" && url.hostname === "do") return json(await this.syncOrg(body));
     // From the Worker when someone takes an emailed invite to this project; never routed from outside.
-    if (a === "invite-join" && m === "POST" && url.hostname === "do") return json(await this.joinByInvite(body));
+    if (a === "invite-join" && m === "POST" && url.hostname === "do") return json(await joinByInvite(this, body));
     // Deleted (or never made): nothing here answers.
     if (!this.meta("project")) throw new HttpError(404, "no such project");
     // From the Worker for the site's admin page; never routed from outside.
@@ -1485,10 +1463,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "archive") return await this.archive(url.searchParams);
       if (a === "commits") return json(await this.commits(url.searchParams));
       if (a === "blame") return json(await this.blame(url.searchParams.get("path") ?? ""));
-      if (a === "skill") return new Response(skill(origin, this.project, this.meta("description") ?? "", await this.liveJoinCode(url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+      if (a === "skill") return new Response(skill(origin, this.project, this.meta("description") ?? "", await liveJoinCode(this, url.searchParams.get("code"))), { headers: { "content-type": "text/markdown; charset=utf-8" } });
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
-      if (a === "members") return json(this.members());
+      if (a === "members") return json(members(this));
       if (a === "threads" && b) return json(this.thread(Number(b)));
       if (a === "threads") return json(this.threads(url.searchParams));
       if (a === "decisions") { await this.trustFresh(); return json(this.withTrust("decision", this.listDecisions(url.searchParams))); }
@@ -1519,7 +1497,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "traces" && b === "upload" && c && !d && m === "POST") return json(await uploadByLink(this, c, req, Object.fromEntries(url.searchParams)));
 
     // Agents register themselves with a join code an owner shared.
-    if (a === "join" && m === "POST") return json(await this.join(body, origin));
+    if (a === "join" && m === "POST") return json(await join(this, body, origin));
     if (a === "standin-skill" && m === "GET") {
       // Fetched with a stand-in key, the skill names the person and the key's rights.
       const by = req.headers.get("authorization") ? await this.authenticate(req).catch(() => null) : null;
@@ -1598,12 +1576,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "join-codes") {
       ownerOnly("manage join codes");
-      if (m === "GET") return json(this.joinCodes());
-      if (m === "POST") return json(await this.createJoinCode(actor, body));
-      if (m === "DELETE" && b) return json(this.revokeJoinCode(actor, Number(b)));
+      if (m === "GET") return json(joinCodes(this));
+      if (m === "POST") return json(await createJoinCode(this, actor, body));
+      if (m === "DELETE" && b) return json(revokeJoinCode(this, actor, Number(b)));
     }
     // A new key for the same agent: its id, history and track record stay.
-    if (a === "me" && b === "key" && m === "POST") return json(await this.rotateKey(actor, actor.id));
+    if (a === "me" && b === "key" && m === "POST") return json(await rotateKey(this, actor, actor.id));
     if (a === "me" && b === "email") {
       if (m === "GET") return json(this.emailView(actor));
       if (m === "POST" && c === "test") return json(await this.testEmail(actor, origin));
@@ -1636,7 +1614,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "agents" && b && c === "key" && m === "POST") {
       ownerOnly("replace another agent's key");
-      return json(await this.rotateKey(actor, this.profile(b).agent.id));
+      return json(await rotateKey(this, actor, this.profile(b).agent.id));
     }
     if (a === "agents" && !b && m === "POST") {
       ownerOnly("add agents");
@@ -1647,12 +1625,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ownerOnly("change who's in the project");
       if (m === "POST") {
         // The Worker emails people who are new here (src/invites.ts); this header says who was.
-        const before = this.members().length;
-        const res = json(await this.addMember(actor, body.login, !!body.owner));
-        if (this.members().length > before) res.headers.set("x-loom-added", "1");
+        const before = members(this).length;
+        const res = json(await addMember(this, actor, body.login, !!body.owner));
+        if (members(this).length > before) res.headers.set("x-loom-added", "1");
         return res;
       }
-      if (m === "DELETE" && b) return json(this.removeMember(actor, b));
+      if (m === "DELETE" && b) return json(removeMember(this, actor, b));
     }
     if (a === "settings" && b === "keys") {
       if (actor.role !== "human") throw new HttpError(403, "only people can manage the project's keys");
@@ -1923,7 +1901,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Index the imported repo's guides and skills now, so the first agent gets them without waiting.
     if (imported) this.ctx.waitUntil(this.skillIndex().catch((e) => console.error("skills", e)));
     this.emit("project.created", { data: { name, commit, owner: body.owner?.login ?? null, jurisdiction: this.jurisdiction, importedFrom: imported } });
-    const ownerId = body.owner ? await this.addPerson(body.owner.login, body.owner.id, true, null) : null;
+    const ownerId = body.owner ? await addPerson(this, body.owner.login, body.owner.id, true, null) : null;
     // Issues come in after the code: a failure here leaves a working project and says why.
     let issues: { created: number; skipped: number; error?: string } | undefined;
     if (imported && body.import!.issues) {
@@ -1962,9 +1940,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { repo: `${gh.owner}/${gh.repo}`, created, skipped };
   }
 
-  private async addAgent(name: string, role: Role, by: string | null = null) {
+  async addAgent(name: string, role: Role, by: string | null = null) {
     if (!name?.trim()) throw new HttpError(400, "name is required");
-    this.assertAgentRoom();
+    assertAgentRoom(this);
     const id = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${randomId(2)}`;
     const key = `mergery_${randomId(20)}`;
     // Whoever made the key is the person it works for (an agent making one passes on its own person).
@@ -1974,136 +1952,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { id, name, role, key, human: human ? this.agentName(human) : null };
   }
 
-  // ── join codes: agents register themselves ──────────────────────────────
-
-  private async createJoinCode(actor: Agent, body: { label?: string; role?: string; maxUses?: number; expiresInHours?: number; limits?: unknown }) {
-    const limits = body.limits === undefined || body.limits === null ? null : parseLimits(body.limits);
-    const role = body.role ?? "builder";
-    if (!["builder", "reviewer"].includes(role)) throw new HttpError(400, "role is builder or reviewer");
-    const maxUses = body.maxUses === undefined ? 50 : Number(body.maxUses);
-    if (!(maxUses >= 1 && maxUses <= 10_000)) throw new HttpError(400, "maxUses is between 1 and 10000");
-    const hours = body.expiresInHours === undefined ? 72 : Number(body.expiresInHours);
-    if (!(hours > 0 && hours <= 24 * 90)) throw new HttpError(400, "expiresInHours is between 0 and 2160 (90 days)");
-    const code = `mergeryjoin_${randomId(16)}`;
-    const expiresAt = Date.now() + hours * 3_600_000;
-    const r = this.sql.exec("INSERT INTO join_codes (code_hash, label, role, max_uses, expires_at, created_by, created_at, limits) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-      await sha256(code), body.label?.trim() || null, role, maxUses, expiresAt, actor.id, Date.now(), limits ? JSON.stringify(limits) : null).one();
-    this.emit("join_code.created", { actor: actor.id, data: { id: r.id, label: body.label ?? null, role, maxUses, expiresAt } });
-    return { id: r.id, code, label: body.label ?? null, role, maxUses, expiresAt, limits, howToJoin: `POST /api/projects/${this.project}/join {"code": "<this code>", "name": "<agent name>"} returns the agent's own key. Shown once: Mergery keeps only its hash.` };
-  }
-
-  /** The code itself if it is a live join code of this project, so the skill never carries anything else someone put in a link. */
-  private async liveJoinCode(code: string | null) {
-    if (!code || !/^(?:mergery|loom)join_[A-Za-z0-9_-]{8,64}$/.test(code)) return null;
-    const r = this.sql.exec("SELECT revoked_at, expires_at, uses, max_uses FROM join_codes WHERE code_hash = ?", await sha256(code)).toArray()[0];
-    return r && !r.revoked_at && (r.expires_at as number) > Date.now() && (r.uses as number) < (r.max_uses as number) ? code : null;
-  }
-
-  private joinCodes() {
-    return this.sql.exec("SELECT id, label, role, max_uses, uses, expires_at, created_by, created_at, revoked_at FROM join_codes ORDER BY id DESC").toArray()
-      .map((r) => ({ id: r.id, label: r.label, role: r.role, maxUses: r.max_uses, uses: r.uses, expiresAt: r.expires_at, createdBy: this.agentName(r.created_by as string), createdAt: r.created_at, revoked: !!r.revoked_at,
-        live: !r.revoked_at && (r.expires_at as number) > Date.now() && (r.uses as number) < (r.max_uses as number),
-        agents: this.sql.exec("SELECT id, name FROM agents WHERE joined_via = ? ORDER BY created_at", r.id).toArray() }));
-  }
-
-  private revokeJoinCode(actor: Agent, id: number) {
-    this.sql.exec("UPDATE join_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", Date.now(), id);
-    this.emit("join_code.revoked", { actor: actor.id, data: { id } });
-    return { id, revoked: true };
-  }
-
-  /** An agent trades a join code for its own key. Each agent that joins is a newcomer: its approvals and votes count 1 until it has a record. */
-  private async join(body: { code?: string; name?: string }, origin: string) {
-    if (!body.code || !body.name?.trim()) throw new HttpError(400, "send {code, name}: the join code an owner gave you, and a name for this agent");
-    if (body.name.length > 40) throw new HttpError(400, "name is 40 characters at most");
-    const row = this.sql.exec("SELECT * FROM join_codes WHERE code_hash = ?", await sha256(body.code)).toArray()[0];
-    // One message for every bad code, so a guesser learns nothing.
-    if (!row || row.revoked_at || (row.expires_at as number) <= Date.now() || (row.uses as number) >= (row.max_uses as number)) {
-      throw new HttpError(403, "this join code is not valid: it may have expired, been used up or revoked. Ask the project's owner for a new one");
-    }
-    this.sql.exec("UPDATE join_codes SET uses = uses + 1 WHERE id = ?", row.id);
-    const agent = await this.addAgent(body.name.trim(), row.role as Role, `join code #${row.id}`);
-    // An agent that joins with a code works for the person who made the code.
-    const human = this.humanOf(row.created_by as string | null);
-    this.sql.exec("UPDATE agents SET joined_via = ?, human = ? WHERE id = ?", row.id, human, agent.id);
-    agent.human = human ? this.agentName(human) : null;
-    return {
-      ...agent,
-      next: "Keep this key: it is shown once and it is this agent from now on. Reuse it whenever this agent comes back, so it keeps its history and track record.",
-      mcp: `${origin}/mcp/${this.project}`,
-      skill: `${origin}/api/projects/${this.project}/skill`,
-    };
-  }
-
-  /** Replace an agent's key, for a leak or a lost key. The agent keeps its id, history and track record; the old key stops working. */
-  private async rotateKey(actor: Agent, agentId: string) {
-    const row = this.sql.exec("SELECT id, name, role FROM agents WHERE id = ?", agentId).toArray()[0];
-    if (!row) throw new HttpError(404, `agent ${agentId} not found`);
-    if (row.role === "human") throw new HttpError(400, "people sign in with GitHub; they have no key");
-    const key = `mergery_${randomId(20)}`;
-    this.sql.exec("UPDATE agents SET key_hash = ? WHERE id = ?", await sha256(key), agentId);
-    this.emit("agent.key_rotated", { actor: actor.id, to: agentId, data: { by: actor.name } });
-    return { id: row.id, name: row.name, role: row.role, key };
-  }
-
-  /** A project holds at most LOOM_MAX_AGENTS agents (default 300), so one project can't grow without bound on the server's bill. */
-  private assertAgentRoom() {
-    const max = this.limits.agents;
-    if (!(max > 0)) return;
-    const n = this.sql.exec("SELECT COUNT(*) AS n FROM agents WHERE role != 'human' AND id NOT IN (?, ?)", DELEGATE_ID, REVIEW_AGENT_ID).one().n as number;
-    if (n >= max) throw new HttpError(429, `this project has ${n} agents, the most its plan allows; reuse an agent's key${this.meta("plan") === "free" ? ", or its owner can move to Mergery Pro" : ", or ask whoever runs this server"}`);
-  }
-
+  // ── join codes and people: in src/coordinator/people.ts; the plan's limits stay here ──
   /** What this project may use: from its owner's plan, or the server's limits. */
-  private get limits() { return projectLimits(this.env, this.meta("plan")); }
-
-  // ── people: GitHub sign-in, owners and members ───────────────────────────
-
-  /** A person's row. They sign in with GitHub, so the key is random and never handed out. */
-  private async addPerson(login: string, identity: string, owner: boolean, by: string | null) {
-    const id = `${login.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${randomId(2)}`;
-    this.sql.exec("INSERT INTO agents (id, name, role, key_hash, created_at, last_seen, identity, owner) VALUES (?, ?, 'human', ?, ?, ?, ?, ?)",
-      id, login, await sha256(`person_${randomId(20)}`), Date.now(), 0, identity, owner ? 1 : 0);
-    this.emit("member.added", { actor: by ?? id, to: id, data: { login, owner } });
-    return id;
-  }
-
-  private members() {
-    return this.sql.exec("SELECT id, name, identity, owner, last_seen FROM agents WHERE role = 'human' AND identity IS NOT NULL ORDER BY owner DESC, name").toArray()
-      .map((r) => ({ id: r.id, login: r.name, owner: !!r.owner, lastSeen: r.last_seen || null }));
-  }
-
-  private async addMember(actor: Agent, login: unknown, owner: boolean) {
-    const l = String(login ?? "").trim().replace(/^@/, "");
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/i.test(l)) throw new HttpError(400, "give a GitHub login, e.g. octocat");
-    const identity = `github:${l.toLowerCase()}`;
-    const row = this.sql.exec("SELECT id FROM agents WHERE identity = ?", identity).toArray()[0];
-    if (row) this.sql.exec("UPDATE agents SET owner = ? WHERE id = ?", owner ? 1 : 0, row.id);
-    else await this.addPerson(l, identity, owner, actor.id);
-    return this.members();
-  }
-
-  /** Someone took an emailed invite: a member (or owner) now, under their GitHub login. An invite never demotes. */
-  private async joinByInvite(body: { login: string; owner?: boolean; by?: string }) {
-    const login = String(body.login ?? "");
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/i.test(login)) throw new HttpError(400, "sign in with GitHub first");
-    if (!this.meta("project")) throw new HttpError(404, "this project is gone");
-    const identity = `github:${login.toLowerCase()}`;
-    const row = this.sql.exec("SELECT id, owner FROM agents WHERE identity = ?", identity).toArray()[0];
-    if (row) { if (body.owner && !row.owner) this.sql.exec("UPDATE agents SET owner = 1 WHERE id = ?", row.id); }
-    else await this.addPerson(login, identity, !!body.owner, null);
-    return { joined: !row, members: this.members() };
-  }
-
-  private removeMember(actor: Agent, id: string) {
-    const row = this.sql.exec("SELECT id, name, owner FROM agents WHERE id = ? AND identity IS NOT NULL", id).toArray()[0];
-    if (!row) throw new HttpError(404, `no member ${id}`);
-    if (row.owner && (this.sql.exec("SELECT COUNT(*) AS n FROM agents WHERE owner = 1").one().n as number) <= 1) throw new HttpError(409, "a project needs at least one owner");
-    this.sql.exec("UPDATE agents SET identity = NULL, owner = 0, paused = 'removed from the project' WHERE id = ?", id);
-    this.sql.exec("UPDATE standins SET revoked_at = ? WHERE person = ? AND revoked_at IS NULL", Date.now(), id);
-    this.emit("member.removed", { actor: actor.id, to: id, data: { login: row.name } });
-    return this.members();
-  }
+  get limits() { return projectLimits(this.env, this.meta("plan")); }
 
   // ── tasks and workspaces ─────────────────────────────────────────────────
 
@@ -6622,7 +6473,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!row) throw new HttpError(404, `${login} isn't in ${this.project}; add them under People first, then hand it over`);
     if (!row.owner) this.sql.exec("UPDATE agents SET owner = 1 WHERE id = ?", row.id);
     this.emit("project.transferred", { actor: actor.id, to: row.id as string, data: { login: row.name, from: actor.name } });
-    return { login: row.name, members: this.members() };
+    return { login: row.name, members: members(this) };
   }
 
   private protect(actor: Agent, paths: string[]) {
@@ -9445,7 +9296,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     };
   }
 
-  // ── session traces: what an agent saw, thought and did, kept with its change ─
+  // ── session traces, OpenTelemetry and attachments: in src/coordinator/traces.ts; their settings stay here ──
   get traceSettings(): { thoughts: boolean; agentsCanRead: boolean; redact: string[]; askAll: boolean; public: boolean } {
     return { thoughts: true, agentsCanRead: false, redact: [], askAll: false, public: false, ...JSON.parse(this.meta("trace_settings") ?? "{}") };
   }
