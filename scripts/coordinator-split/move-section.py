@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Move one banner section of ProjectCoordinator's methods out as plain functions
 taking the coordinator as `co` (see docs/coordinator-modules.md). Usage:
-  move-section.py src/coordinator.ts "<start banner text>" "<next banner text>" <module>
+  move-section.py src/coordinator.ts "<start banner text>" "<next banner text>|@method" <module>
 Rewrites src/coordinator.ts in place (calls become `fn(this, ...)`), writes the
 converted functions to /tmp/coordinator-split/<module>.body.ts, and prints the
 class members they use: list those in src/coordinator/context.ts and drop their
@@ -12,8 +12,37 @@ os.makedirs("/tmp/coordinator-split", exist_ok=True)
 src_path, start_mark, end_mark, mod = sys.argv[1:5]
 lines = open(src_path).read().split("\n")
 start = next(i for i, l in enumerate(lines) if l.startswith("  // ── " + start_mark))
-end = next(i for i, l in enumerate(lines) if i > start and l.startswith("  // ── " + end_mark))
+# The end is the next banner, or "@name" for the first method called name after
+# the start (when a section runs into code that stays, such as state()).
+def is_end(l):
+    if end_mark.startswith("@"):
+        return re.match(r"^  (?:private |public )?(?:async )?" + re.escape(end_mark[1:]) + r"\(", l)
+    return l.startswith("  // ── " + end_mark)
+end = next(i for i, l in enumerate(lines) if i > start and is_end(l))
+# Keep the doc comment of the method the section stops at.
+while end_mark.startswith("@") and lines[end - 1].strip().startswith(("/**", "*", "*/", "//")) and not lines[end - 1].startswith("  // ──"):
+    end -= 1
 block = lines[start:end]
+
+# Getters stay on the class (callers read them as properties): pull them, with
+# their doc comments, out of the block and keep them under the section banner.
+kept, rest_block, i = [], [], 0
+get_re = re.compile(r"^  (?:private |public )?get \w+\(")
+while i < len(block):
+    if get_re.match(block[i]):
+        doc = []
+        while rest_block and rest_block[-1].strip().startswith(("/**", "*", "*/")):
+            doc.insert(0, rest_block.pop())
+        kept += doc
+        depth = 0
+        while True:
+            depth += block[i].count("{") - block[i].count("}")
+            kept.append(block[i]); i += 1
+            if depth <= 0: break
+        kept.append("")
+        continue
+    rest_block.append(block[i]); i += 1
+block = rest_block
 
 meth_re = re.compile(r"^  (?:private |public |protected )?(async )?(\*)?([A-Za-z_]\w*)(<[^(]*>)?\((\)?)")
 names = []
@@ -63,7 +92,7 @@ used = sorted(set(re.findall(r"\bthis\.([A-Za-z_]\w*)", body)))
 body = re.sub(r"\bthis\.", "co.", body)
 
 # Rewrite the rest of coordinator.ts.
-rest_lines = lines[:start] + lines[end:]
+rest_lines = lines[:start] + ([lines[start]] + kept if kept else []) + lines[end:]
 rest = "\n".join(rest_lines)
 rest = call_rewrite(rest, "this")
 rest = re.sub(r'ProjectCoordinator\["(' + "|".join(names_set) + r')"\]', r"typeof \1", rest)

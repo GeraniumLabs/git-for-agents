@@ -3591,3 +3591,24 @@ test("repo skill lint: a skill whose name doesn't match its folder shows an erro
   const plain = await ada.submit(t2.id, t2.title, "Edits a.js", { plan: ["edit"] });
   assert.equal((await ada.change(plain.id)).skillLint, null);
 });
+
+test("a WebSocket connect sends nothing until the page asks, then an overview", { skip: !url, timeout: 60_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-ws");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "quiet connect", files: SEED, requiredApprovals: 1 });
+  const ws = new WebSocket(`${url!.replace(/^http/, "ws")}/api/projects/${name}/ws?key=${encodeURIComponent(env.LOOM_ADMIN_TOKEN)}`);
+  const got: { kind: string }[] = [];
+  ws.onmessage = (m) => got.push(JSON.parse(String(m.data)));
+  try {
+    await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+    await new Promise((r) => setTimeout(r, 500));
+    assert.deepEqual(got.map((m) => m.kind), []);
+    ws.send("overview");
+    for (let i = 0; i < 50 && !got.length; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(got.map((m) => m.kind), ["overview"]);
+  } finally {
+    ws.close();
+  }
+});

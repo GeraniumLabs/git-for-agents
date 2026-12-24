@@ -14,7 +14,7 @@ each split follows.
 | `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
 | `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
 
-Moved so far: `teams.ts` (agent teams). Pure helpers with no storage stay where they
+Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage). Pure helpers with no storage stay where they
 were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 `src/coordinator/` is the part that touched `this`.
 
@@ -35,14 +35,26 @@ were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 6. **No runtime import cycles.** Modules import `../coordinator` with
    `import type` only. Values they share with the class go in `shared.ts`.
 7. **Banner sections are the unit.** The class is divided by `// ── area ──` banners;
-   move a whole section.
-8. **Hot spots stay put** until their own tasks land: `overview()`, `state()`,
+   move a whole section. When a section runs into code that stays, end it at a
+   method with `@name` (the attachments section runs into `handoff()` and `state()`).
+8. **Getters stay on the class.** Callers read them as properties
+   (`this.traceSettings`), so `move-section.py` leaves them under the section banner;
+   list one in `Coord` if a module reads it.
+9. **Leave a pointer.** The banner a moved section leaves behind (with any getters
+   under it) says where the code went: `// ── join codes and people: in
+   src/coordinator/people.ts; … ──`.
+10. **Core helpers stay on the class.** Members every area reads (`agentName`,
+   `humanOf`, `task`, `change`, `emit`…) are the class's job; moving them would
+   rewrite every module's `co.x` calls.
+11. **Hot spots stay put** until their own tasks land: `overview()`, `state()`,
    `acceptSocket`, `alarm()`, `commits()`.
 
 ## Tools
 
 `scripts/coordinator-split/move-section.py` moves one banner section and rewrites the
-calls; `imports.py` lists the import lines the new module needs. Both print what
+calls; `imports.py` lists the import lines the new module needs (check each: it
+matches words, so a property called `byName` looks like an import); `prune-imports.py`
+drops imports `coordinator.ts` no longer uses. Both print what
 to check. Afterwards: add the header and imports to the module, add the members it
 printed to `Coord` and drop their `private`, then `npm run typecheck` (it finds
 shadowed names) and `npm test`, with `LOOM_E2E_URL` set for the end-to-end tests.
