@@ -14,27 +14,27 @@ import { aliasUrl } from "./gitalias";
 import { contextBucket, artifactsNamespace, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
 import { subscribePushes, unsubscribe, type Push } from "./events";
 import type { Env } from "./env";
-import { rankReviewers, checkIntent, DEFAULT_DELEGATE, decideApproval, decideDispute, decideFlagged, decideQuestion, normalizeOptions, type DelegateConfig, type Judge, type ProjectContext } from "./delegate";
+import { DEFAULT_DELEGATE, decideApproval, decideDispute, decideFlagged, decideQuestion, normalizeOptions, type DelegateConfig, type Judge, type ProjectContext } from "./delegate";
 import { PRESENT_MS, sameQuestion, similarity, type Decision } from "./memory";
 import { GONE_MS, RELEASE_MS, byName, nextRelease, releaseNow, type Holding } from "./presence";
-import { folderOf, symbolsTouched, type Candidate } from "./familiarity";
+import { symbolsTouched } from "./familiarity";
 import { zip } from "./zip";
 import { FilesShapeError, normalizeFiles } from "./files";
 import { isOomKill, runCheck, untar, type CheckResult, type CheckSize, type CheckSource } from "./checks";
 import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
-import { buildBrief, checkHint, countTests, fileStats, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
+import { checkHint, countTests, isHousekeeping, isTest, suggestCheck, withInstall } from "./brief";
 import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { checkSize, typeOf } from "./attachments";
 import { gunzip, gzip, redact, traceKeys, traceLimits } from "./traces";
-import { DEFAULT_REVIEW_AGENT, reviewChange, type ReviewAgentConfig, type ReviewModel } from "./reviewer";
+import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
 import { needsYouEmail } from "./email";
 import { searchWords } from "./search";
 import { DIGEST_GAP, EMAIL_KINDS, needsPerson, parseEmailKinds, wantsEmail } from "./notify";
 import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
-import { ask, factoryReport, reportSources, scoreWithModel, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
+import { ask, factoryReport, reportSources, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
@@ -53,7 +53,8 @@ import { aliveAt, DELEGATE_ID, explanationsOf, PRIORITIES, type Priority, DIRECT
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, endTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, myTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamTodo, teamView, tellTeam, voterTeams } from "./coordinator/teams";
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
-import { checkDifficulty, checkPriority, claim, declareIntent, refreshUndeclared, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
+import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
+import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, checkChangeIntent, interdiff, learn, markOutdated, markSeen, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
@@ -145,8 +146,6 @@ const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER = new Set(["collision.forecast", "memory.recalled", "consult.requested", "task.assigned"]);
 const CHATTER_LIMIT = 20;
-const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
-const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 const MERGE_BATCH = 4;
 /** How long one push to the mirror may take before it counts as stuck and is tried again. */
 const MIRROR_PUSH_MS = 120_000;
@@ -164,7 +163,7 @@ const WORKSPACE_GRACE_MS = 10 * 60_000;
 export type Role = "builder" | "reviewer" | "human";
 
 /** Both sides of every file a change touches, at one of its heads. */
-interface Snapshot {
+export interface Snapshot {
   before: Record<string, string | null>;
   after: Record<string, string | null>;
 }
@@ -247,6 +246,8 @@ const SIMILAR_QUESTION = 0.6;
 
 
 export class ProjectCoordinator extends DurableObject<Env> {
+  /** Public for modules (src/coordinator/*.ts); DurableObject has it protected. */
+  declare env: Env;
   readonly sql: SqlStorage;
   private repos?: RepoStore;
   private reads?: ReadCache;
@@ -691,7 +692,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The project's check command (e.g. `npm ci && npm test`), run before anything lands. Empty: no checks. */
-  private get checks(): { command: string; timeoutSec: number; size: CheckSize } | null {
+  get checks(): { command: string; timeoutSec: number; size: CheckSize } | null {
     const command = this.meta("checks_command");
     return command ? { command, timeoutSec: Number(this.meta("checks_timeout") ?? "600"), size: this.checkSize } : null;
   }
@@ -727,7 +728,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * asks whether any is left, add counts what was used. Null when the plan
    * meters nothing. A registry hiccup never stops the work: it fails open.
    */
-  private async meter(meter: Meter, opts: { gate?: boolean; add?: number }): Promise<{ ok: boolean; used: number; cap: number; month: string; resets: number } | null> {
+  async meter(meter: Meter, opts: { gate?: boolean; add?: number }): Promise<{ ok: boolean; used: number; cap: number; month: string; resets: number } | null> {
     const plan = this.meta("plan");
     if (!metered(this.env, plan)) return null;
     const cap = this.limits[METER_CAP[meter]];
@@ -751,7 +752,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The error for a used-up monthly pool, naming the plan to move to. */
-  private poolEmpty(meter: Meter, r: { cap: number; resets: number }, what: string): string {
+  poolEmpty(meter: Meter, r: { cap: number; resets: number }, what: string): string {
     const plan = this.meta("plan") ?? "free";
     const planName = PLANS[plan as keyof typeof PLANS]?.name ?? "its plan";
     return `This project's account has used all ${METER_WORDS[meter](r.cap)} that ${planName} includes for ${monthName(Date.now())}, shared by all its projects, so ${what} until ${new Date(r.resets).toISOString().slice(0, 10)} (UTC). ${upgradeHint(plan)}: upgrade on the account page.`;
@@ -759,12 +760,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** How much agents may ask of people: open questions per agent (0 = no limit), and how long a question with a default waits. */
   /** Optional uses of the decision model beyond the deputy, each off by default. */
-  private get modelOptions(): { reviewers: boolean; intent: boolean } {
+  get modelOptions(): { reviewers: boolean; intent: boolean } {
     const o = JSON.parse(this.meta("model_options") ?? "{}");
     return { reviewers: !!o.reviewers, intent: !!o.intent };
   }
 
-  private get reviewAgent(): ReviewAgentConfig {
+  get reviewAgent(): ReviewAgentConfig {
     return { ...DEFAULT_REVIEW_AGENT, ...JSON.parse(this.meta("review_agent") ?? "{}") };
   }
 
@@ -797,7 +798,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
   }
 
-  private get requiredApprovals(): number {
+  get requiredApprovals(): number {
     return Number(this.meta("required_approvals") ?? "1");
   }
 
@@ -1424,13 +1425,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "tasks" && b && c === "deliverables" && d && parts[4] === "surface") return await this.deliverableSurface(Number(b), Number(d));
       if (a === "tasks" && b && c === "deliverables" && !d) return json(this.getDeliverable(Number(b), url.searchParams.get("revision")));
       if (a === "tasks" && b && !c) return json(this.taskView(Number(b)));
-      if (a === "changes" && b && c === "reviewers") return json({ candidates: this.reviewerCandidates(Number(b), Number(url.searchParams.get("limit") ?? 5)), requested: this.reviewRequests(Number(b)) });
-      if (a === "changes" && b && c === "interdiff") return json(await this.interdiff(Number(b), url.searchParams));
+      if (a === "changes" && b && c === "reviewers") return json({ candidates: reviewerCandidates(this, Number(b), Number(url.searchParams.get("limit") ?? 5)), requested: reviewRequests(this, Number(b)) });
+      if (a === "changes" && b && c === "interdiff") return json(await interdiff(this, Number(b), url.searchParams));
       // A change's intent comes from its session traces, so it's for the people who can read those (below).
       if (a === "changes" && b && c === "evals") return json({ evals: this.changeEvals(Number(b)) });
       if (a === "changes" && b && c !== "intent") return json(await this.changeDetail(Number(b)));
-      if (a === "review-tasks") return json(this.reviewTasks(url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
-      if (a === "reviews") return json(await this.reviewQueue(url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
+      if (a === "review-tasks") return json(reviewTasks(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
+      if (a === "reviews") return json(await reviewQueue(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
       if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
       if (a === "files") return json(await this.readFiles(url.searchParams));
       if (a === "codemap") {
@@ -1773,10 +1774,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "intents" && b && m === "DELETE") return json(releaseIntent(this, actor, Number(b)));
     if (a === "workspaces" && b && c === "commit") return json(await this.commitToWorkspace(actor, b, body));
     if (a === "changes" && !b && m === "POST") return json(await this.submitChange(actor, body));
-    if (a === "changes" && b && c === "reviewers" && d === "respond" && m === "POST") return json(this.respondToReview(actor, Number(b), body));
-    if (a === "changes" && b && c === "reviewers" && d === "take" && m === "POST") return json(await this.withReviewSkills(actor, Number(b), this.takeReview(actor, Number(b))));
-    if (a === "changes" && b && c === "reviewers" && m === "POST") return json(await this.requestReviewers(actor, Number(b), body));
-    if (a === "changes" && b && c === "reviews") return json(await this.review(actor, Number(b), body));
+    if (a === "changes" && b && c === "reviewers" && d === "respond" && m === "POST") return json(respondToReview(this, actor, Number(b), body));
+    if (a === "changes" && b && c === "reviewers" && d === "take" && m === "POST") return json(await this.withReviewSkills(actor, Number(b), takeReview(this, actor, Number(b))));
+    if (a === "changes" && b && c === "reviewers" && m === "POST") return json(await requestReviewers(this, actor, Number(b), body));
+    if (a === "changes" && b && c === "reviews") return json(await review(this, actor, Number(b), body));
     if (a === "changes" && b && c === "update") return json(await this.updateChange(actor, Number(b), body));
     if (a === "changes" && b && c === "withdraw" && m === "POST") return json(this.withdrawChange(actor, Number(b), body.reason));
     if (a === "changes" && b && c === "reconcile" && m === "POST") {
@@ -2364,7 +2365,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?), skill_lint = ? WHERE id = ?", body.taskId, analysis.skillLint, id);
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
     await this.saveContext(id, actor, body, analysis.patch, analysis.head, analysis.snapshot);
-    await this.checkChangeIntent(id, analysis.patch);
+    await checkChangeIntent(this, id, analysis.patch);
     this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}) } });
     this.lintNotice(id, body.taskId, actor.id, analysis.skillLint);
     // A reviewer can find the change, approve it and the queue land it while
@@ -2382,7 +2383,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const traceAsk = this.traceAsk(actor, id);
     const hint = summaryHint(body.summary);
     const explainHint = unexplainedHint(this, id);
-    return { ...this.change(id), suggestedReviewers: status === "review" ? await this.rankedCandidates(id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
+    return { ...this.change(id), suggestedReviewers: status === "review" ? await rankedCandidates(this, id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   private async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
@@ -2416,8 +2417,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const prev = contextOf((await (await this.context.get(`${this.project}/changes/${id}/context.json`))?.json<{ context?: unknown }>())?.context);
     const context = { ...prev, ...contextOf(body.context) };
     await this.saveContext(id, actor, { ...body, context, summary: body.summary ?? ch.summary }, analysis.patch, analysis.head, analysis.snapshot);
-    await this.checkChangeIntent(id, analysis.patch);
-    const outdated = this.markOutdated(id, analysis.snapshot);
+    await checkChangeIntent(this, id, analysis.patch);
+    const outdated = markOutdated(this, id, analysis.snapshot);
     this.emit("change.updated", { actor: actor.id, task: ch.task_id, change: id, data: { head: analysis.head, files: analysis.files, ...(via ? { via } : {}), ...(outdated.length ? { outdatedThreads: outdated } : {}) } });
     this.lintNotice(id, ch.task_id, ch.agent_id, analysis.skillLint);
     if (status === "review") {
@@ -2435,7 +2436,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     linkStreamedTraces(this, id);
     const hint = body.summary != null ? summaryHint(body.summary) : null;
     const explainHint = unexplainedHint(this, id);
-    return { ...this.change(id), openThreads: this.openThreadList(id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
+    return { ...this.change(id), openThreads: openThreadList(this, id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
   /**
@@ -2454,7 +2455,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         a.id IN (SELECT reviewer FROM review_requests WHERE change_id = ?) OR a.id IN (SELECT reviewer FROM reviews WHERE change_id = ?))`, author.id, id, id).toArray().map((r) => r.id as string);
     const last = this.sql.exec("SELECT reviewer FROM reviews WHERE change_id = ? AND verdict = 'request_changes' ORDER BY id DESC LIMIT 1", id).toArray()[0];
     const why = before.status === "checks_failed" ? "its checks failed" : before.status === "conflict" ? "it conflicted with main" : last ? `${this.agentName(last.reviewer as string)} asked for changes` : "it was reworked";
-    for (const p of people) this.assignReviewer(id, p, author.id, `back for review after ${why}; you were asked last round`);
+    for (const p of people) assignReviewer(this, id, p, author.id, `back for review after ${why}; you were asked last round`);
     this.emit("review.requeued", { actor: author.id, change: id, task: before.task_id, data: { from: before.status, why, askedAgain: people, askedAgainNames: people.map((p) => this.agentName(p)) } });
   }
 
@@ -2467,7 +2468,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.emit("contest.ready", { task: contestId, data: { title: task.title, attempts: live.map((e) => ({ change: e.change.id, agent: e.change.agent_id, agentName: this.agentName(e.change.agent_id) })), waitingOn: entries.filter((e) => !e.change && e.task.assignee).map((e) => this.agentName(e.task.assignee as string)), advice: "compare_attempts, then vote for the one that should land" } });
   }
 
-  private guardedFiles(files: FileChange[]): string[] {
+  guardedFiles(files: FileChange[]): string[] {
     const prot = this.protectedPaths;
     const rules = this.rulesProtected;
     return files.map((f) => f.path).filter((f) => prot.some((p) => matches(p, f)) || (rules && isRuleFile(f)));
@@ -2616,7 +2617,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.context.put(`${key}/context.json`, JSON.stringify({ agent: actor, summary: body.summary ?? "", context: body.context ?? {}, savedAt: new Date().toISOString() }, null, 2));
   }
 
-  private async changeDetail(id: number) {
+  async changeDetail(id: number) {
     const ch = this.change(id);
     const key = `${this.project}/changes/${id}`;
     const [patch, ctx] = await Promise.all([this.context.get(`${key}/patch.diff`), this.context.get(`${key}/context.json`)]);
@@ -2628,7 +2629,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
       reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? this.revertOf(id) : null, evals: this.changeEvals(id), preview: await this.previewView(id),
       patch: text, context: ctx ? await ctx.json() : null,
-      threads: this.reviewThreads(id), brief: this.briefFor(ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
+      threads: reviewThreads(this, id), brief: briefFor(this, ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
       traceCount: traceCount(this, id),
       skillLint: this.skillLintOf(ch),
       personAsk: this.personAskFor(id),
@@ -2637,7 +2638,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The repo skill lint at the change's current head (an out-of-scope push moves the head without linting). */
-  private skillLintOf(ch: any) {
+  skillLintOf(ch: any) {
     return ch.skill_lint?.head === ch.head ? lintView(ch.skill_lint) : null;
   }
 
@@ -2673,47 +2674,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return out;
   }
 
-  // ── review threads, the brief, and what changed since a review ──────────
-
-  /** A change's line comments as threads: replies, resolved or not, outdated once the line changed. */
-  private reviewThreads(changeId: number) {
-    return this.sql.exec("SELECT id FROM threads WHERE kind = 'review' AND change_id = ? ORDER BY id", changeId).toArray()
-      .map((r) => { const t = this.thread(r.id as number); return { ...t, outdated: !!t.outdated, resolvedByName: this.agentName(t.resolved_by) }; });
-  }
-
-  /** Open blocking threads, as an author agent needs them: where, what, and what to call. */
-  private openThreadList(changeId: number) {
-    return this.reviewThreads(changeId).filter((t) => t.status === "open" && t.blocking)
-      .map((t) => ({ thread: t.id, path: t.path, line: t.line, ...(t.trace_id ? { step: { trace: t.trace_id, seq: t.trace_seq }, on: "a decision in your session trace: answer why, or change course" } : {}), by: t.createdByName, says: t.posts.at(-1)?.body, outdated: t.outdated, advice: "fix it, then resolve_thread (or reply_thread if you disagree)" }));
-  }
-
   /** An agent's id from its id or name (the name itself when nobody has it). */
   resolveAgent(idOrName: string): string {
     return (this.sql.exec("SELECT id FROM agents WHERE id = ? OR name = ?", idOrName, idOrName).toArray()[0]?.id as string) ?? idOrName;
-  }
-
-  private openBlockingThreads(changeId: number): number {
-    return this.sql.exec("SELECT COUNT(*) AS n FROM threads WHERE kind = 'review' AND change_id = ? AND status = 'open' AND blocking = 1", changeId).one().n as number;
-  }
-
-  private async snapshotOf(changeId: number, head: string): Promise<Snapshot | null> {
-    const o = await this.context.get(`${this.project}/changes/${changeId}/heads/${head}.json`);
-    return o ? await o.json<Snapshot>() : null;
-  }
-
-  /** Threads whose line no longer reads as it did when the comment was written. */
-  private markOutdated(changeId: number, snap: Snapshot): number[] {
-    const out: number[] = [];
-    for (const t of this.sql.exec("SELECT id, path, line, line_text FROM threads WHERE kind = 'review' AND change_id = ? AND status = 'open' AND COALESCE(outdated, 0) = 0", changeId).toArray()) {
-      if (!t.path) continue;
-      const now = snap.after[t.path as string];
-      const line = now == null || !t.line ? null : now.split("\n")[(t.line as number) - 1] ?? null;
-      if (!((t.path as string) in snap.after) || (t.line && line !== t.line_text)) {
-        this.sql.exec("UPDATE threads SET outdated = 1 WHERE id = ?", t.id);
-        out.push(t.id as number);
-      }
-    }
-    return out;
   }
 
   /** Where a reviewer should look, and whether a person needs to. */
@@ -2731,160 +2694,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ...out, ...(ch.explained ?? {}) };
   }
 
-  private briefFor(ch: any, patch: string) {
-    const files: FileChange[] = ch.files;
-    const paths = files.map((f) => f.path);
-    const stats = fileStats(patch);
-    const statOf = new Map(stats.map((s) => [s.path, s]));
-    const knownBy: Record<string, string[]> = {};
-    const authorKnows: string[] = [];
-    if (paths.length) {
-      // One JSON parameter, not one per path: Durable Object SQL takes at most 100 parameters.
-      const rows = this.sql.exec("SELECT agent_id, path FROM familiarity WHERE kind = 'wrote' AND symbol = '' AND path IN (SELECT value FROM json_each(?)) ORDER BY n DESC", JSON.stringify(paths)).toArray();
-      for (const r of rows) {
-        if (r.agent_id === ch.agent_id) authorKnows.push(r.path as string);
-        else (knownBy[r.path as string] ??= []).push(this.agentName(r.agent_id as string) ?? (r.agent_id as string));
-      }
-    }
-    // Attempts at the same contest overlap by design; that isn't other agents on the same files.
-    const contest = ch.task_id ? this.openContest(ch.task_id) : null;
-    const siblings = new Set<number>(contest ? this.contestAttempts(contest.id as number).map((t) => t.id as number) : []);
-    const brief = buildBrief({
-      author: this.agentName(ch.agent_id) ?? ch.agent_id,
-      files: paths.map((p) => statOf.get(p) ?? { path: p, added: 0, removed: 0 }),
-      undeclared: ch.undeclared, guarded: this.guardedFiles(files),
-      checks: ch.checks, checksConfigured: !!this.checks, mainHasTests: this.mainTests !== 0,
-      // Only intents declared before the change last moved (submitted, updated, reviewed): a task started on the same
-      // files after that is the later task's overlap to sort out, not a risk in what the reviewer is reading.
-      othersIntents: this.activeIntents(ch.agent_id).filter((i) => !siblings.has(i.task_id) && !((i.created_at as number) > (ch.updated_at as number))).map((i) => ({ paths: i.paths, agent: this.agentName(i.agent_id) ?? i.agent_id })),
-      knownBy, authorKnows,
-      explained: this.explainedFor(ch),
-      sentBack: this.sql.exec("SELECT COUNT(*) AS n FROM reviews WHERE change_id = ? AND verdict = 'request_changes'", ch.id).one().n as number,
-      openThreads: this.openBlockingThreads(ch.id),
-      intentCheck: ch.intent_check?.head === ch.head ? ch.intent_check : null,
-      skillLint: this.skillLintOf(ch),
-    });
-    // The deputy cleared it for the humans at this commit (never protected paths or failing checks).
-    if (brief.needsPerson && !brief.reasons.some((r) => r.kind === "protected" || (r.kind === "checks" && ch.checks && !ch.checks.ok))
-      && this.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? AND reviewer = ? AND head = ? AND verdict = 'approve'", ch.id, DELEGATE_ID, ch.head).toArray().length) {
-      brief.needsPerson = false;
-      brief.verdict = `${this.delegateConfig.name} cleared this for the humans; agents can review the rest. It was flagged: ${brief.verdict.replace(/^Needs a person:?\s*/, "")}`;
-    }
-    return brief;
-  }
-
-  /**
-   * What changed in a change between two of its heads: by default from the
-   * last head this reviewer reviewed to the current one.
-   */
-  private async interdiff(id: number, q: URLSearchParams) {
-    const ch = this.change(id);
-    let from = q.get("from");
-    const reviewer = q.get("reviewer");
-    if (!from && reviewer) {
-      const r = this.sql.exec("SELECT head FROM reviews WHERE change_id = ? AND reviewer = ? AND COALESCE(vote, 0) = 0 ORDER BY id DESC LIMIT 1", id, this.resolveAgent(reviewer)).toArray()[0];
-      from = (r?.head as string) ?? null;
-    }
-    const to = (q.get("to") ?? ch.head) as string;
-    if (!from) return { available: false, why: "nothing to compare with: no earlier review of this change by that reviewer" };
-    if (from === to) return { available: true, from, to, files: [], patch: "", note: "Nothing changed since that review." };
-    const [a, b] = await Promise.all([this.snapshotOf(id, from), this.snapshotOf(id, to)]);
-    if (!a || !b) return { available: false, from, to, why: "Mergery didn't keep that version of the change (it predates per-version history)" };
-    let patch = "";
-    const files: string[] = [];
-    for (const path of [...new Set([...Object.keys(a.after), ...Object.keys(b.after)])].sort()) {
-      // A file the change no longer touches reads as main has it now.
-      const was = path in a.after ? a.after[path] : (b.before[path] ?? null);
-      const now = path in b.after ? b.after[path] : (a.before[path] ?? null);
-      if (was === now) continue;
-      const d = unifiedDiff(path, was, now);
-      if (d) { patch += d; files.push(path); }
-    }
-    return { available: true, from, to, files, patch };
-  }
-
-  /** Changes waiting on review, riskiest first: the review inbox. */
-  private async reviewQueue(actor: string | null) {
-    const rows = this.sql.exec("SELECT id FROM changes WHERE status IN ('review','changes_requested') ORDER BY updated_at DESC LIMIT 60").toArray();
-    const out = await Promise.all(rows.map(async (r) => {
-      const ch = this.change(r.id as number);
-      const patch = await (await this.context.get(`${this.project}/changes/${ch.id}/patch.diff`))?.text() ?? "";
-      const brief = this.briefFor(ch, patch);
-      const asked = actor ? this.sql.exec("SELECT status FROM review_requests WHERE change_id = ? AND reviewer = ? AND status IN ('open','accepted')", ch.id, actor).toArray()[0] : null;
-      const mine = actor ? this.sql.exec("SELECT verdict, head FROM reviews WHERE change_id = ? AND reviewer = ? ORDER BY id DESC LIMIT 1", ch.id, actor).toArray()[0] : null;
-      return {
-        id: ch.id, title: ch.title, status: ch.status, agent: ch.agent_id, agentName: this.agentName(ch.agent_id), updated_at: ch.updated_at,
-        files: (ch.files as FileChange[]).length, ...this.patchStats(patch),
-        needsPerson: brief.needsPerson, verdict: brief.verdict, score: brief.score, reasons: brief.reasons.filter((x) => x.kind !== "ok").map((x) => x.text),
-        approval: this.approval(ch.id), openThreads: this.openBlockingThreads(ch.id),
-        reviewers: this.sql.exec("SELECT reviewer, status FROM review_requests WHERE change_id = ? AND status IN ('open','accepted')", ch.id).toArray().map((x) => ({ agent: x.reviewer as string, name: this.agentName(x.reviewer as string), status: x.status === "accepted" ? "reviewing" : "asked" })),
-        askedOfYou: !!asked, yourReview: mine ? { verdict: mine.verdict, current: mine.head === ch.head } : null,
-      };
-    }));
-    return out.sort((x, y) => Number(y.askedOfYou) - Number(x.askedOfYou) || Number(y.needsPerson) - Number(x.needsPerson) || y.score - x.score);
-  }
-
-  private async review(actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path?: string; line?: number; step?: { trace: number; seq: number }; body: string; blocking?: boolean }[] }) {
-    const ch = this.change(id);
-    if (!["approve", "request_changes", "comment"].includes(body.verdict)) throw new HttpError(400, "verdict must be approve, request_changes or comment");
-    if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the session traces)");
-    const mode = body.mode ?? null;
-    if (ch.agent_id === actor.id) throw new HttpError(403, "agents cannot review their own change");
-    // A review can't change what already happened; it used to flip merged and
-    // closed changes to "changes requested" (and cost the author a landed change).
-    if (["merged", "merging", "closed", "abandoned"].includes(ch.status)) {
-      throw new HttpError(409, `change ${id} is ${ch.status}, so a review can't change it${ch.status === "merged" ? "; if something in it needs fixing, create_task for the fix" : ""}`);
-    }
-    // A comment sits on a line of a file (path, line) or on a step of the agent's session trace (step: {trace, seq}),
-    // to question a decision rather than the code it produced.
-    for (const x of body.comments ?? []) {
-      if (x?.step && !(Number.isInteger(x.step.trace) && Number.isInteger(x.step.seq))) throw new HttpError(400, "a comment's step is {trace, seq}: the trace id and step number the Intent view shows");
-    }
-    const comments = (body.comments ?? []).filter((x) => x && (x.path || x.step) && x.body);
-    this.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      id, actor.id, body.verdict, body.body ?? "", JSON.stringify(comments), ch.head, Date.now(), mode);
-    // Each line comment opens a thread the author answers. Comments that come
-    // with a request for changes must be resolved before the change merges.
-    const snap = comments.length ? await this.snapshotOf(id, ch.head) : null;
-    const threads = comments.map((x) => {
-      const t = this.openThread(actor, { silent: true, kind: "review", changeId: id, path: x.path, line: x.line, body: x.body, to: ch.agent_id });
-      const lineText = x.line && x.path ? snap?.after[x.path]?.split("\n")[x.line - 1] ?? null : null;
-      this.sql.exec("UPDATE threads SET head = ?, line_text = ?, blocking = ?, trace_id = ?, trace_seq = ? WHERE id = ?", ch.head, lineText, (x.blocking ?? body.verdict === "request_changes") ? 1 : 0, x.step?.trace ?? null, x.step?.seq ?? null, t.id);
-      return t.id as number;
-    });
-    // Approving settles the approver's own open threads.
-    if (body.verdict === "approve") {
-      for (const t of this.sql.exec("SELECT id FROM threads WHERE kind = 'review' AND change_id = ? AND created_by = ? AND status = 'open'", id, actor.id).toArray()) {
-        this.sql.exec("UPDATE threads SET status = 'resolved', resolved_by = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), t.id);
-      }
-    }
-    this.emit("review.submitted", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { verdict: body.verdict, mode, body: body.body ?? "", comments, threads } });
-    this.sql.exec("UPDATE review_requests SET status = 'done', done_at = ? WHERE change_id = ? AND reviewer = ? AND status IN ('open','accepted')", Date.now(), id, actor.id);
-    if (body.verdict !== "comment") this.learn(actor.id, "reviewed", ch.files, ch.symbols);
-    if (body.verdict === "request_changes") {
-      this.sql.exec("UPDATE changes SET status = 'changes_requested', updated_at = ? WHERE id = ?", Date.now(), id);
-      if (actor.role === "human" && body.body) {
-        const lined = comments.filter((x) => x.path).map((x) => x.path as string);
-        const paths = lined.length ? [...new Set(lined)] : (ch.files as FileChange[]).map((f) => f.path);
-        this.recordDecision("review", actor, { question: `Change #${id}: ${ch.title}`, decision: body.body, paths, task: ch.task_id, change: id });
-      }
-    } else if (ch.status === "review") {
-      // An approval, or the last reviewer still at it finishing with a comment.
-      await this.maybeEnqueue(id);
-    }
-    const now = this.change(id);
-    const approval = this.approval(id);
-    const next = now.status === "queued" || now.status === "merging" ? "In the merge queue; it lands on its own."
-      : now.status === "changes_requested" ? "Sent back to the author."
-      : this.openContest(now.task_id) ? "An attempt in an open contest: it lands only if it wins (compare_attempts, then vote)."
-      : approval.outsideNeeded ? `${approval.weight >= approval.needed ? "Approved" : `${approval.weight} of ${approval.needed} approval weight so far, all`} from inside team "${approval.team?.name}" (teammates count half); it needs one approval from outside the team (another agent, the review agent or a person), since teammates agree for the same reasons.`
-      : approval.humanNeeded ? (approval.guarded.length ? `Waiting for a person to approve: it touches protected paths (${approval.guarded.join(", ")}).` : "Waiting for a person to approve: Mergery opened this revert by itself after a bisect.")
-      : approval.reviewing.length && approval.weight >= approval.needed ? `Approved; it merges once ${approval.reviewing.join(", ")} finish${approval.reviewing.length === 1 ? "es" : ""} reviewing (or their time runs out).`
-      : approval.openThreads && approval.weight >= approval.needed ? `Approved, but ${approval.openThreads} review thread${approval.openThreads === 1 ? "" : "s"} must be resolved before it merges.`
-      : `Waiting for more approval: ${approval.weight} of ${approval.needed} needed.`;
-    return { recorded: { change: id, verdict: body.verdict, mode, atHead: ch.head }, id, status: now.status, approval, threads, next };
-  }
-
+  // ── review threads, the brief, and what changed since a review: in src/coordinator/reviews.ts; these stay here ──
   /** Queue a change once it has enough approval weight (a human's approval, if it touches protected paths). */
   async maybeEnqueue(id: number) {
     const ch = this.change(id);
@@ -2920,7 +2730,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** What an approval or vote by this agent counts for. People always count for 1. */
-  private weightOf(agent: string): number {
+  weightOf(agent: string): number {
     if (this.approvalMode === "count" || agent === "admin" || agent === DELEGATE_ID) return 1;
     const role = this.sql.exec("SELECT role FROM agents WHERE id = ?", agent).toArray()[0]?.role;
     if (role === "human") return 1;
@@ -2939,7 +2749,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const weight = Math.round(approvers.reduce((sum, a) => sum + a.weight, 0) * 100) / 100;
     const guarded = this.guardedFiles(ch.files);
     const humanNeeded = (guarded.length > 0 || this.personApproves(id)) && !approvers.some((a) => a.human);
-    const openThreads = this.threadsMustResolve ? this.openBlockingThreads(id) : 0;
+    const openThreads = this.threadsMustResolve ? openBlockingThreads(this, id) : 0;
     // An agent that said it's reviewing gets to finish (until its deadline):
     // in gemma-4-kaggle a change merged a second after its first approval
     // while three reviewers who would have caught its bug were still at it.
@@ -2961,7 +2771,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   // ── contests: several agents attempt one task, the best attempt lands ────
 
   /** The open contest a task is an attempt in, if any. */
-  private openContest(taskId: number) {
+  openContest(taskId: number) {
     const t = this.sql.exec("SELECT p.* FROM tasks c JOIN tasks p ON p.id = c.parent WHERE c.id = ? AND c.attempt = 1 AND p.contest_status = 'open'", taskId).toArray()[0];
     return t ?? null;
   }
@@ -2978,7 +2788,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     });
   }
 
-  private patchStats(patch: string) {
+  patchStats(patch: string) {
     let added = 0, removed = 0;
     for (const line of patch.split("\n")) {
       if (line.startsWith("+") && !line.startsWith("+++")) added++;
@@ -3018,7 +2828,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
           id: ch.id, status: ch.status, title: ch.title, summary: ch.summary, files: (ch.files as FileChange[]).map((f) => f.path), undeclared: ch.undeclared,
           ...this.patchStats(text), patch: text.length > 40_000 ? `${text.slice(0, 40_000)}\n… (truncated; get_change for all of it)` : text,
           approach: saved?.context?.approach ?? null, context: saved?.context ?? null, reviews, votes: everyVote.find((s) => s.candidate === ch.id) ?? { weight: 0, votes: 0 },
-          checks: ch.checks, brief: this.briefFor(ch, text), openThreads: this.openBlockingThreads(ch.id),
+          checks: ch.checks, brief: briefFor(this, ch, text), openThreads: openBlockingThreads(this, ch.id),
         };
       }
       const who = this.agentName((e.task.assignee ?? ch?.agent_id ?? null) as string | null);
@@ -3158,7 +2968,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   async alarm() {
     const alarmStarted = Date.now();
-    const nextDeadline = Math.min(this.sweepReviewRequests() ?? Infinity, this.sweepQuestions() ?? Infinity, this.sweepAgentReviews() ?? Infinity, this.sweepAgentEvals() ?? Infinity, this.releaseQuietTasks() ?? Infinity);
+    const nextDeadline = Math.min(sweepReviewRequests(this) ?? Infinity, sweepQuestions(this) ?? Infinity, sweepAgentReviews(this) ?? Infinity, sweepAgentEvals(this) ?? Infinity, this.releaseQuietTasks() ?? Infinity);
     if (nextDeadline < Infinity) await this.ctx.storage.setAlarm(Math.max(nextDeadline, Date.now() + 1000));
     sweepTeamHealth(this);
     sweepTeamStaffing(this);
@@ -3224,7 +3034,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
     const { at, trip } = nextAlarm(this.breaker, {
       mirror: mirrorAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
-      agentReview: this.agentReviewDue(), agentEval: this.agentEvalDue(),
+      agentReview: agentReviewDue(this), agentEval: agentEvalDue(this),
       quietTask: nextRelease(this.holdings(), Date.now()), workspaceSweep: done != null ? done + WORKSPACE_GRACE_MS : null,
     }, alarmStarted);
     if (trip) console.error(`alarm loop: the ${trip} deadline stayed due for ${this.breaker.streak} quick alarms in a row; backing off`);
@@ -3786,7 +3596,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // A tag git turned away earlier gets another try.
     if (this.tagsPending("git")) this.ctx.waitUntil(this.serialTags(() => this.syncTags("git")).catch((e) => console.error("tags", e)));
     if (files.some((f) => isTest(f.path))) this.mainTestsStale = true;
-    this.learn(ch.agent_id, "wrote", files, ch.symbols ?? {});
+    learn(this, ch.agent_id, "wrote", files, ch.symbols ?? {});
     await this.notesFromContext(ch).catch((e) => console.error("notes", e));
     this.adviseStale(ch.id, files.map((f) => f.path));
     this.trust(`merge of #${ch.id}`, async (t) => {
@@ -4234,7 +4044,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const day = new Date().toISOString().slice(0, 10);
     const asked = Number(this.meta(`asks:${day}`) ?? 0);
     if (asked >= ASKS_PER_DAY) throw new HttpError(429, `this project has asked ${ASKS_PER_DAY} questions today; ask again tomorrow (UTC)`);
-    const model = await this.reviewModel();
+    const model = await reviewModel(this);
     if (!model) throw new HttpError(503, "no model connected: an owner adds an Anthropic key in Settings");
     let scope: string, sources: Source[];
     if (body.change) ({ scope, sources } = await this.changeSources(Number(body.change)));
@@ -4402,7 +4212,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** A few sentences at the top of a report, from its own findings and rows. One model call; null when no model or nothing to say. */
   private async summarizeReport(r: Report): Promise<{ text: string; citations: { ref: string; text: string }[]; model: string } | null> {
     if (!r.sessions && !r.changes) return null;
-    const model = await this.reviewModel();
+    const model = await reviewModel(this);
     if (!model) return null;
     const a = await ask(model, SUMMARY_QUESTION, `the factory report for ${this.project}`, reportSources(r));
     return a.ok ? { text: a.answer, citations: a.citations, model: a.model } : null;
@@ -4416,7 +4226,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const day = new Date().toISOString().slice(0, 10);
     const asked = Number(this.meta(`asks:${day}`) ?? 0);
     if (asked >= ASKS_PER_DAY) throw new HttpError(429, `this project has asked ${ASKS_PER_DAY} questions today; ask again tomorrow (UTC)`);
-    if (!(await this.reviewModel())) throw new HttpError(503, "no model connected: an owner adds an Anthropic key in Settings");
+    if (!(await reviewModel(this))) throw new HttpError(503, "no model connected: an owner adds an Anthropic key in Settings");
     this.setMeta(`asks:${day}`, String(asked + 1));
     return { ...r, summary: await this.summarizeReport(r) };
   }
@@ -4448,7 +4258,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── evals: scored on every push, by the check container or by agents runners start ──
 
-  private evalRow(name: string) {
+  evalRow(name: string) {
     const r = this.sql.exec("SELECT * FROM evals WHERE name = ?", name).toArray()[0] as any;
     if (!r) throw new HttpError(404, `no eval ${name}; GET /evals lists them`);
     return r;
@@ -4609,7 +4419,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** A blocking eval under its threshold sends the change back, like a failed check. */
-  private evalScored(id: number, name: string, score: number, notes: string, by: string) {
+  evalScored(id: number, name: string, score: number, notes: string, by: string) {
     const e = this.evalRow(name);
     const ch = this.change(id);
     const failed = score < e.threshold;
@@ -6171,7 +5981,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── the deputy: the humans' delegate ────────────────────────────────────────────
 
-  private get delegateConfig(): DelegateConfig {
+  get delegateConfig(): DelegateConfig {
     const raw = this.meta("delegate");
     if (!raw) return DEFAULT_DELEGATE;
     const cfg = JSON.parse(raw);
@@ -6274,7 +6084,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }, await this.judge());
     if (this.change(changeId).head !== ch.head || this.change(changeId).status !== "review") return; // moved on meanwhile
     if (v.act) {
-      await this.review(deputy, changeId, { verdict: "approve", body: v.answer });
+      await review(this, deputy, changeId, { verdict: "approve", body: v.answer });
       this.emit("delegate.decided", { actor: DELEGATE_ID, change: changeId, task: ch.task_id, data: { kind: "approval", via: v.via, model: v.act ? v.model ?? null : null, decision: v.answer, scores: v.scores ?? null } });
     } else if (v.reason !== "waiting for an agent review first") {
       this.escalate(null, changeId, ch.task_id, v.reason, v.scores);
@@ -6294,7 +6104,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }, await this.judge());
     if (this.change(ch.id).head !== ch.head || this.change(ch.id).status !== "review") return; // moved on meanwhile
     if (v.act) {
-      await this.review(deputy, ch.id, { verdict: "approve", body: v.answer });
+      await review(this, deputy, ch.id, { verdict: "approve", body: v.answer });
       this.emit("delegate.decided", { actor: DELEGATE_ID, change: ch.id, task: ch.task_id, data: { kind: "flagged", via: v.via, model: v.model ?? null, decision: v.answer, scores: v.scores ?? null } });
     } else if (v.reason !== "waiting for an agent review first") {
       this.escalate(null, ch.id, ch.task_id, v.reason, v.scores, "flagged");
@@ -6340,7 +6150,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** The deputy's judge: the project's own keys first, then the server's; TypeSafe before Claude. With no key, Clef on Workers AI. */
-  private async judge(): Promise<Judge> {
+  async judge(): Promise<Judge> {
     const jev = (await this.projectKey("jev")) ?? this.env.TYPESAFE_API_KEY;
     if (jev) return { provider: "typesafe", apiKey: jev, url: this.env.TYPESAFE_URL };
     const claude = (await this.projectKey("anthropic")) ?? this.env.ANTHROPIC_API_KEY;
@@ -6675,7 +6485,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    */
   private mainTestsStale = false;
   private countingTests = false;
-  private get mainTests(): number | null {
+  get mainTests(): number | null {
     const v = this.meta("main_tests");
     if ((v === null || this.mainTestsStale) && !this.countingTests && this.meta("main_head")) {
       this.countingTests = true;
@@ -6752,7 +6562,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const present = new Set(this.sql.exec("SELECT id FROM agents WHERE role != 'human' AND last_seen > ?", now - PRESENT_MS).toArray().map((r) => r.id as string));
     const items: { key: string; kind: string; text: string; since: number; url: string; change?: number; task?: number }[] = [];
     const link = (hash = "") => `${origin}/?project=${this.project}${hash}`;
-    for (const t of this.reviewTasks()) {
+    for (const t of reviewTasks(this)) {
       if (t.needsPerson || t.status === "in_progress" || t.reviewers.some((r) => present.has(r.agent))) continue;
       items.push({ key: `review:${t.change}`, kind: "review", change: t.change, text: `${t.title} (by ${t.authorName}, ${t.approval} approvals)`, since: t.since, url: link(`#change/${t.change}`) });
     }
@@ -7193,12 +7003,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const waitedFor = (id: number) => (this.sql.exec("SELECT MAX(ts) AS t FROM events WHERE change_id = ? AND type = 'change.queued'", id).one().t as number) ?? now;
 
     return {
-      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: this.reviewAgentSource() }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
+      project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, noReviewPaths: this.noReviewPaths, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, approvalMode: this.approvalMode, resolveThreads: this.threadsMustResolve, checks: this.checks, autoBisect: this.meta("auto_bisect") !== "off", preview: this.previewSettings, lastBisect: this.lastBisect(), suggestedCheck: this.checks ? null : this.meta("suggested_check"), mainTests: this.mainTests, plan: this.meta("plan"), org: this.meta("org"), limits: this.limits, agentLimits: this.defaultLimits, questions: this.questionRules, model: this.modelOptions, reviewAgent: { ...this.reviewAgent, uses: reviewAgentSource(this) }, traces: { thoughts: this.traceSettings.thoughts, agentsCanRead: this.traceSettings.agentsCanRead, askAll: this.traceSettings.askAll, public: this.tracesPublic, redactRules: this.traceSettings.redact.length, limits: this.traceLimits }, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       health: {
         agents: { total: named.filter((a) => a.state !== "gone").length, records: agents.filter((a) => a.state !== "human" && a.state !== "gone").length, byState, releaseAfterMs: RELEASE_MS, goneAfterMs: GONE_MS },
         tasks: taskCounts, changes: changeCounts,
-        reviewTasks: this.reviewTasks().reduce((n: Record<string, number>, t) => ({ ...n, [t.status]: (n[t.status] ?? 0) + 1 }), { open: 0, assigned: 0, in_progress: 0 }),
+        reviewTasks: reviewTasks(this).reduce((n: Record<string, number>, t) => ({ ...n, [t.status]: (n[t.status] ?? 0) + 1 }), { open: 0, assigned: 0, in_progress: 0 }),
         queue: { depth: queued.length, oldestWaitMs: queued.length ? now - Math.min(...queued.slice(0, 50).map((q) => waitedFor(q.id as number))) : 0 },
         mergedLastHour: mergedHour, conflictsLastHour: conflictsHour,
         conflictRate: mergedHour + conflictsHour ? conflictsHour / (mergedHour + conflictsHour) : 0,
@@ -7282,7 +7092,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     for (const r of this.sql.exec("SELECT id FROM changes WHERE status = 'review' ORDER BY updated_at DESC LIMIT 30").toArray()) {
       if (listed.has(r.id)) continue;
       const c = this.change(r.id as number);
-      const brief = this.briefFor(c, "");
+      const brief = briefFor(this, c, "");
       if (!brief.needsPerson || brief.reasons.some((x) => x.kind === "protected")) continue;
       // An attempt in an open contest: the person's decision is which attempt lands, so its attempts are one card.
       const contest = c.task_id ? this.openContest(c.task_id) : null;
@@ -7329,9 +7139,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     // Reviews that aren't moving: no agent can take one, nobody has taken one, or whoever was asked hasn't answered.
     const listedChanges = new Set(items.flatMap((i) => i.change ? [i.change] : i.kind === "contest" ? i.changes.map((x: any) => x.change) : []));
-    for (const t of this.reviewTasks()) {
+    for (const t of reviewTasks(this)) {
       if (t.needsPerson || listedChanges.has(t.change)) continue; // already waiting on a person above
-      const left = this.reviewersLeft(t.change);
+      const left = reviewersLeft(this, t.change);
       const age = now - t.since;
       const base = { kind: "stuck", detail: `#${t.change} ${t.title.replace(/^Review #\d+: /, "")}`, agent: t.author, change: t.change, since: t.since };
       if (!left.length && t.status === "open") {
@@ -7482,174 +7292,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** One agent, when someone needs to track it down. */
-  // ── reviewers: who already knows this code ─────────────────────────────
-
-  /** Note that an agent wrote or reviewed these files and symbols. */
-  private learn(agent: string, kind: "wrote" | "reviewed", files: FileChange[], symbols: Record<string, string[]>) {
-    const now = Date.now();
-    for (const f of files) {
-      for (const sym of ["", ...(symbols[f.path] ?? [])]) {
-        this.sql.exec(`INSERT INTO familiarity (agent_id, path, symbol, kind, n, last_at) VALUES (?, ?, ?, ?, 1, ?)
-                       ON CONFLICT (agent_id, path, symbol, kind) DO UPDATE SET n = n + 1, last_at = excluded.last_at`, agent, f.path, sym, kind, now);
-      }
-    }
-  }
-
-  /**
-   * Rank agents to review a change by what of it they already know: the same
-   * functions and classes first, then the same files, then the same folder.
-   * Recent knowledge counts more, present agents more, busy reviewers less.
-   * Reviewer-class agents fill any gap, least busy first.
-   */
-  private reviewerCandidates(id: number, limit = 5): Candidate[] {
-    const ch = this.change(id);
-    // Who last touched a lockfile or .gitignore says nothing about who can review the change.
-    const files = (ch.files as FileChange[]).map((f) => f.path).filter((p) => !isHousekeeping(p));
-    const symbols: Record<string, string[]> = ch.symbols ?? {};
-    const folders = [...new Set(files.map(folderOf).filter(Boolean))];
-    const reviewed = new Set(this.sql.exec("SELECT reviewer FROM reviews WHERE change_id = ? AND head = ?", id, ch.head).toArray().map((r) => r.reviewer as string));
-    // Someone who declined or let a request lapse isn't asked again for this change.
-    for (const r of this.sql.exec("SELECT reviewer FROM review_requests WHERE change_id = ? AND status IN ('declined','expired')", id).toArray()) reviewed.add(r.reviewer as string);
-    const now = Date.now();
-    const scores = new Map<string, { score: number; reasons: { w: number; text: string }[] }>();
-    // A team's change still missing an approval from outside the team: ask outsiders first.
-    const mates = ch.team ? teamMates(this, ch.team as number) : new Set<string>();
-    const outsideMissing = mates.size > 0 && !this.sql.exec("SELECT reviewer FROM reviews WHERE change_id = ? AND head = ? AND verdict = 'approve'", id, ch.head).toArray().some((r) => !mates.has(r.reviewer as string));
-    const add = (agent: string, w: number, text: string) => {
-      if (agent === ch.agent_id || agent === REVIEW_AGENT_ID || reviewed.has(agent)) return;
-      if (outsideMissing && mates.has(agent)) { w *= 0.25; text = `${text} (on the change's team, which needs an outside approval)`; }
-      const s = scores.get(agent) ?? { score: 0, reasons: [] };
-      s.score += w;
-      s.reasons.push({ w, text });
-      scores.set(agent, s);
-    };
-    const recency = (t: number) => 1 / (1 + (now - t) / (7 * 86400_000));
-    // The paths go in as JSON: a term per file broke SQLite's expression depth (100) on a change of a hundred files.
-    // Folders match by prefix, not LIKE: Durable Object SQLite refuses a LIKE pattern over 50 bytes
-    // ("LIKE or GLOB pattern too complex"), and a deep folder is longer than that.
-    const rows = files.length || folders.length ? this.sql.exec(
-      "SELECT * FROM familiarity WHERE path IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM json_each(?) f WHERE substr(familiarity.path, 1, length(f.value)) = f.value) LIMIT 5000",
-      JSON.stringify(files), JSON.stringify(folders.map((f) => `${f}/`))).toArray() : [];
-    for (const r of rows) {
-      const path = r.path as string, sym = r.symbol as string, wrote = r.kind === "wrote";
-      if (isHousekeeping(path)) continue;
-      const n = Math.min(3, r.n as number) * recency(r.last_at as number);
-      if (files.includes(path)) {
-        if (sym && symbols[path]?.includes(sym)) add(r.agent_id as string, (wrote ? 5 : 3) * n, `${wrote ? "wrote" : "reviewed"} ${sym} in ${path}`);
-        else if (!sym) add(r.agent_id as string, (wrote ? 3 : 2) * n, `${wrote ? "wrote" : "reviewed"} ${path}`);
-      } else if (!sym) {
-        const folder = folders.filter((f) => path.startsWith(`${f}/`)).sort((x, y) => y.length - x.length)[0] ?? folderOf(path);
-        add(r.agent_id as string, (wrote ? 0.6 : 0.4) * n, `${wrote ? "worked" : "reviewed"} in ${folder}/`);
-      }
-    }
-    const load = new Map(this.sql.exec("SELECT reviewer, COUNT(*) AS n FROM review_requests WHERE status IN ('open','accepted') GROUP BY reviewer").toArray().map((r) => [r.reviewer as string, r.n as number]));
-    const people = new Map(this.sql.exec("SELECT id, name, role, paused, last_seen FROM agents").toArray().map((a) => [a.id as string, a]));
-    const present = (a: any) => a && now - ((a.last_seen as number) ?? 0) < PRESENT_MS;
-    const out: Candidate[] = [];
-    for (const [agent, s] of scores) {
-      const a = people.get(agent);
-      if (!a || a.paused || a.role === "human" || agent === DELEGATE_ID) continue;
-      const open = load.get(agent) ?? 0;
-      // Fold a folder's many small reasons into one line.
-      const reasons = [...new Map(s.reasons.sort((x, y) => y.w - x.w).map((r) => [r.text, r])).values()].slice(0, 3).map((r) => r.text);
-      // Agents come and go: knowledge counts for less when its owner isn't around to use it.
-      if (!present(a)) reasons.push(`last seen ${since(now - ((a.last_seen as number) ?? 0))} ago`);
-      // Reviewers whose judgment has held up are asked first.
-      const weight = this.weightOf(agent);
-      if (Math.abs(weight - 1) >= 0.15) reasons.push(`track record counts ${weight}x`);
-      out.push({ agent, name: a.name as string, role: a.role as string, score: Math.round((s.score * weight * (present(a) ? 1 : 0.35)) / (1 + 0.5 * open) * 100) / 100, reasons, openReviews: open, present: present(a) });
-    }
-    out.sort((x, y) => y.score - x.score);
-    if (out.length < limit) {
-      for (const a of people.values()) {
-        if (a.role !== "reviewer" || a.paused || a.id === ch.agent_id || a.id === REVIEW_AGENT_ID || reviewed.has(a.id as string) || out.some((c) => c.agent === a.id)) continue;
-        const open = load.get(a.id as string) ?? 0;
-        out.push({ agent: a.id as string, name: a.name as string, role: "reviewer", score: 0, reasons: [`on the reviewer rota, ${open} open review${open === 1 ? "" : "s"}`], openReviews: open, present: present(a) });
-      }
-      out.sort((x, y) => y.score - x.score || Number(y.present) - Number(x.present) || x.openReviews - y.openReviews);
-    }
-    return out.slice(0, limit);
-  }
-
-  /**
-   * The best-placed reviewers. With the project's "model picks reviewers"
-   * option on, the decision model reorders the top few by who is best placed;
-   * otherwise (or if it fails) the familiarity score decides.
-   */
-  private async rankedCandidates(id: number, limit: number): Promise<Candidate[]> {
-    const pool = this.reviewerCandidates(id, Math.max(limit, 6));
-    if (!this.modelOptions.reviewers || pool.length < 2) return pool.slice(0, limit);
-    const ch = this.change(id);
-    const intent = this.sql.exec("SELECT description, paths FROM intents WHERE task_id = ?", ch.task_id).toArray().map((i) => `${i.description} (${JSON.parse(i.paths as string).join(", ")})`).join("; ");
-    const ranked = await rankReviewers(await this.judge(), { title: ch.title, summary: ch.summary ?? "", files: (ch.files as FileChange[]).map((f) => f.path), intent }, pool);
-    if (!ranked) return pool.slice(0, limit);
-    const p = ranked.probabilities;
-    return pool
-      .map((c) => ({ ...c, reasons: [...c.reasons, `${ranked.model} rates them ${Math.round((p[c.agent] ?? 0) * 100)}% best placed`] }))
-      .sort((x, y) => (p[y.agent] ?? 0) - (p[x.agent] ?? 0) || y.score - x.score)
-      .slice(0, limit);
-  }
-
-  /** With the project's "model checks intent" option on, judge whether the diff does what its task declared. */
-  private async checkChangeIntent(id: number, patch: string) {
-    if (!this.modelOptions.intent) return;
-    const ch = this.change(id);
-    const intent = this.sql.exec("SELECT description, paths FROM intents WHERE task_id = ?", ch.task_id).toArray().map((i) => `${i.description || "(no description)"} (${JSON.parse(i.paths as string).join(", ")})`).join("; ");
-    // Agents rarely describe their intents; the task says what the work is.
-    const t = ch.task_id ? this.sql.exec("SELECT title, description FROM tasks WHERE id = ?", ch.task_id).toArray()[0] : null;
-    const task = t ? `${t.title}${t.description ? `\n${String(t.description).slice(0, 4000)}` : ""}` : "";
-    const v = await checkIntent(await this.judge(), { title: ch.title, summary: ch.summary ?? "", task, intent, patch }).catch(() => null);
-    if (!v) return;
-    this.sql.exec("UPDATE changes SET intent_check = ? WHERE id = ?", JSON.stringify({ ...v, head: ch.head, at: Date.now() }), id);
-    if (v.score < 0.5) this.emit("change.off_intent", { change: id, task: ch.task_id, to: ch.agent_id, data: { score: v.score, model: v.model, intent } });
-  }
-
-  private reviewRequests(id: number): any[] {
-    return this.sql.exec("SELECT * FROM review_requests WHERE change_id = ? ORDER BY created_at", id).toArray()
-      .map((r) => ({ ...r, reviewerName: this.agentName(r.reviewer as string), requestedByName: this.agentName(r.requested_by as string) }));
-  }
-
-  /** Ask specific agents to review a change: named ones, or the best-placed few. */
-  private async requestReviewers(actor: Agent, id: number, body: { reviewers?: string[]; count?: number; note?: string }) {
-    const ch = this.change(id);
-    if (ch.agent_id !== actor.id && actor.role !== "human" && actor.id !== "admin") throw new HttpError(403, "only the author or a human can request reviewers");
-    if (!["review", "changes_requested"].includes(ch.status)) throw new HttpError(409, `change ${id} is ${ch.status}, not in review`);
-    let picked: { agent: string; reason: string }[];
-    if (body.reviewers?.length) {
-      const known = this.reviewerCandidates(id, 50);
-      picked = body.reviewers.map((r) => {
-        const a = this.sql.exec("SELECT id FROM agents WHERE id = ? OR name = ?", r, r).toArray()[0];
-        if (!a) throw new HttpError(404, `no agent ${r}`);
-        if (a.id === ch.agent_id) throw new HttpError(400, "agents cannot review their own change");
-        return { agent: a.id as string, reason: known.find((c) => c.agent === a.id)?.reasons[0] ?? `asked by ${actor.name}` };
-      });
-    } else {
-      const want = Math.max(1, Math.min(5, body.count ?? Math.max(1, this.requiredApprovals)));
-      const open = new Set(this.reviewRequests(id).map((r) => r.reviewer as string));
-      picked = (await this.rankedCandidates(id, want + open.size)).filter((c) => !open.has(c.agent)).slice(0, want).map((c) => ({ agent: c.agent, reason: c.reasons[0] }));
-    }
-    for (const p of picked) this.assignReviewer(id, p.agent, actor.id, p.reason, body.note);
-    return { requested: this.reviewRequests(id) };
-  }
-
-  private assignReviewer(id: number, reviewer: string, by: string, reason: string, note?: string) {
-    const ch = this.change(id);
-    const now = Date.now();
-    // People answer from the dashboard on their own time: no deadline for them.
-    const human = this.sql.exec("SELECT role FROM agents WHERE id = ?", reviewer).toArray()[0]?.role === "human";
-    const deadline = human ? null : now + ACCEPT_MS;
-    const fresh = this.sql.exec(`INSERT INTO review_requests (change_id, reviewer, requested_by, reason, status, created_at, deadline) VALUES (?, ?, ?, ?, 'open', ?, ?)
-                   ON CONFLICT (change_id, reviewer) DO UPDATE SET status = 'open', reason = excluded.reason, created_at = excluded.created_at, deadline = excluded.deadline,
-                     seen_at = NULL, answered_at = NULL WHERE status NOT IN ('open','accepted')
-                   RETURNING change_id`, id, reviewer, by, reason, now, deadline).toArray().length;
-    if (!fresh) return;
-    this.emit("review.assigned", { actor: by, change: id, task: ch.task_id, to: reviewer, data: {
-      title: ch.title, reason, note: note ?? "", files: (ch.files as FileChange[]).map((f) => f.path),
-      respond: human ? "" : `Accept or decline within ${ACCEPT_MS / 60_000} minutes (respond_to_review_request). If you don't answer, someone else is asked.`,
-    } });
-    if (deadline) void this.armAlarm(deadline);
-  }
-
   /** Wake for whichever comes first: a queued merge retry or a review request deadline. */
   async armAlarm(at: number) {
     const current = await this.ctx.storage.getAlarm();
@@ -7667,97 +7309,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
     await this.armAlarm(at);
   }
 
-  /** A reviewer says yes (and has REVIEW_MS to deliver) or no (and someone else is asked). */
-  private respondToReview(actor: Agent, id: number, body: { accept: boolean; reason?: string }) {
-    const r = this.sql.exec("SELECT * FROM review_requests WHERE change_id = ? AND reviewer = ?", id, actor.id).toArray()[0];
-    if (!r) throw new HttpError(404, `you weren't asked to review change ${id}`);
-    if (!["open", "accepted"].includes(r.status as string)) throw new HttpError(409, `this request is ${r.status}`);
-    const ch = this.change(id);
-    const now = Date.now();
-    if (body.accept) {
-      this.sql.exec("UPDATE review_requests SET status = 'accepted', answered_at = ?, seen_at = COALESCE(seen_at, ?), deadline = ? WHERE change_id = ? AND reviewer = ?", now, now, now + REVIEW_MS, id, actor.id);
-      this.emit("review.accepted", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { note: body.reason ?? "" } });
-      void this.armAlarm(now + REVIEW_MS);
-    } else {
-      this.sql.exec("UPDATE review_requests SET status = 'declined', answered_at = ?, seen_at = COALESCE(seen_at, ?) WHERE change_id = ? AND reviewer = ?", now, now, id, actor.id);
-      this.emit("review.declined", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { reason: body.reason ?? "" } });
-      this.reroute(id, `${actor.name} declined${body.reason ? `: ${body.reason}` : ""}`);
-      if (r.status === "accepted") void this.maybeEnqueue(id);
-    }
-    return { requested: this.reviewRequests(id) };
-  }
-
-  /**
-   * Reviews as agent tasks: one per change waiting on review. Each is asked
-   * of someone (assigned), being done (in_progress), or open for any agent to
-   * take. With an agent: the ones it may do (not its own, not done already).
-   */
-  private reviewTasks(forAgent?: string) {
-    const rows = this.sql.exec("SELECT id, task_id, title, agent_id, head, updated_at FROM changes WHERE status = 'review' ORDER BY updated_at").toArray();
-    const out = [];
-    for (const c of rows) {
-      if (this.openContest(c.task_id as number)) continue; // contests are decided by votes
-      const approval = this.approval(c.id as number);
-      if (approval.ok) continue;
-      const reviewers = this.sql.exec("SELECT reviewer, status FROM review_requests WHERE change_id = ? AND status IN ('open','accepted')", c.id).toArray()
-        .map((r) => ({ agent: r.reviewer as string, name: this.agentName(r.reviewer as string), status: r.status === "accepted" ? "reviewing" : "asked" }));
-      const task = {
-        kind: "review", change: c.id as number, title: `Review #${c.id}: ${c.title}`, author: c.agent_id as string, authorName: this.agentName(c.agent_id as string),
-        status: reviewers.some((r) => r.status === "reviewing") ? "in_progress" : reviewers.length ? "assigned" : "open",
-        reviewers, approval: `${approval.weight} of ${approval.needed}${approval.outsideNeeded ? `, needs one from outside team "${approval.team?.name}"` : ""}`, needsPerson: approval.humanNeeded, since: c.updated_at as number,
-      };
-      if (forAgent) {
-        if (task.author === forAgent) continue;
-        if (this.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? AND reviewer = ? AND head = ?", c.id, forAgent, c.head).toArray().length) continue;
-        if (task.status !== "open" && !reviewers.some((r) => r.agent === forAgent)) continue;
-      }
-      out.push(task);
-    }
-    return out;
-  }
-
-  /** Agents who could still review a change: not its author, not a person, not paused, and not already done or passed on it. */
-  private reviewersLeft(id: number) {
-    const ch = this.change(id);
-    const now = Date.now();
-    return this.sql.exec(`SELECT id, last_seen FROM agents a WHERE a.role != 'human' AND a.id NOT IN (?, ?, ?) AND (a.paused IS NULL OR a.paused = '')
-        AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.change_id = ? AND v.reviewer = a.id AND v.head = ?)
-        AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.change_id = ? AND r.reviewer = a.id AND r.status IN ('declined','expired'))`,
-      ch.agent_id, DELEGATE_ID, REVIEW_AGENT_ID, id, ch.head, id).toArray()
-      .map((a) => ({ id: a.id as string, present: now - ((a.last_seen as number) ?? 0) < PRESENT_MS }));
-  }
-
-  /** Take an open review task: it becomes yours, accepted, with the usual time to deliver. */
-  private takeReview(actor: Agent, id: number) {
-    const ch = this.change(id);
-    if (ch.agent_id === actor.id) throw new HttpError(403, "agents cannot review their own change");
-    if (!["review", "changes_requested"].includes(ch.status)) throw new HttpError(409, `change ${id} is ${ch.status}, not in review`);
-    this.assignReviewer(id, actor.id, actor.id, "took it from the open review tasks");
-    if (actor.role !== "human") this.respondToReview(actor, id, { accept: true, reason: "took it" });
-    return { taken: id, requested: this.reviewRequests(id), next: "get_change (start with its brief), then review_change" };
-  }
-
-  // ── Mergery's own review agent ───────────────────────────────────────────────
-
-  /** Changes waiting on review that nobody around is reviewing, and when each is due for Mergery's review agent. */
-  private agentReviewQueue() {
-    if (!this.reviewAgent.enabled) return [];
-    const after = this.reviewAgent.afterMinutes * 60_000;
-    const present = Date.now() - PRESENT_MS;
-    return this.sql.exec(`SELECT c.id, c.head, c.task_id, c.updated_at FROM changes c WHERE c.status = 'review'
-        AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.change_id = c.id AND v.head = c.head AND v.reviewer = ?)
-        AND NOT EXISTS (SELECT 1 FROM review_requests r JOIN agents a ON a.id = r.reviewer
-                        WHERE r.change_id = c.id AND r.status IN ('open','accepted') AND a.role != 'human' AND a.last_seen > ?)`, REVIEW_AGENT_ID, present).toArray()
-      .filter((c) => this.meta(`agent_review:${c.id}`) !== c.head && !this.openContest(c.task_id as number))
-      .map((c) => ({ id: c.id as number, head: c.head as string, due: (c.updated_at as number) + after }));
-  }
-
-  private agentReviewDue(): number | null {
-    const now = Date.now();
-    const due = this.agentReviewQueue().map((c) => c.due).filter((t) => t > now);
-    return due.length ? Math.min(...due) : null;
-  }
-
   /** Start Mergery's review agent on every change that has waited long enough; returns when the next one is due. */
   /** Tasks held by agents, with what the release rules need to know. */
   private holdings() {
@@ -7770,6 +7321,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         taskStatus: r.status as string, changeStatus: r.change_status as string | null, lastSeen: aliveAt(r.last_seen, r.busy_until), paused: !!(r.paused || r.via_paused) } satisfies Holding & Record<string, unknown>));
   }
 
+  // ── reviewers and Mergery's review agent: in src/coordinator/reviews.ts; the alarm and quiet-task release stay here ──
   /**
    * Let go of tasks whose agents stopped calling. Agents die without saying so;
    * without this their tasks stay held forever and nobody else can find them.
@@ -7790,185 +7342,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return nextRelease(held.filter((h) => !releaseNow(h, now)), now);
   }
 
-  private sweepAgentReviews(): number | null {
-    const now = Date.now();
-    for (const c of this.agentReviewQueue().filter((c) => c.due <= now)) {
-      // One try per head: a failure shows as stuck, it doesn't loop.
-      this.setMeta(`agent_review:${c.id}`, c.head);
-      this.ctx.waitUntil(this.runAgentReview(c.id, c.head).catch((e) => this.emit("review.agent_failed", { change: c.id, data: { reason: String(e?.message ?? e).slice(0, 200) } })));
-    }
-    return this.agentReviewDue();
-  }
-
-  /**
-   * Review evals nobody took in the review agent's wait: Mergery's review agent
-   * scores them, so a project without runners still gets its scores. Returns
-   * when the next one comes due.
-   */
-  private sweepAgentEvals(): number | null {
-    if (!this.reviewAgent.enabled) return null;
-    const after = this.reviewAgent.afterMinutes * 60_000, now = Date.now();
-    const waiting = this.sql.exec(`SELECT r.id, r.eval, r.change_id, r.head, r.created_at FROM eval_runs r JOIN evals e ON e.name = r.eval JOIN changes c ON c.id = r.change_id
-      WHERE e.kind = 'review' AND r.status = 'pending' AND c.head = r.head AND c.status NOT IN ('merged','closed','abandoned')`).toArray() as any[];
-    for (const r of waiting.filter((r) => r.created_at + after <= now)) {
-      if (this.meta(`agent_eval:${r.id}`)) continue; // one try each; a failure shows in the eval's notes
-      this.setMeta(`agent_eval:${r.id}`, "1");
-      this.ctx.waitUntil(this.runAgentEval(r.id, r.eval, r.change_id, r.head).catch((e) => this.emit("eval.failed_to_run", { change: r.change_id, data: { eval: r.eval, error: String(e?.message ?? e).slice(0, 300) } })));
-    }
-    return this.agentEvalDue();
-  }
-
-  /** When the next review eval comes due for Mergery's review agent. */
-  private agentEvalDue(): number | null {
-    if (!this.reviewAgent.enabled) return null;
-    const t = this.sql.exec(`SELECT MIN(r.created_at) AS t FROM eval_runs r JOIN evals e ON e.name = r.eval WHERE e.kind = 'review' AND r.status = 'pending' AND r.created_at > ?`, Date.now() - this.reviewAgent.afterMinutes * 60_000).one().t as number | null;
-    return t == null ? null : t + this.reviewAgent.afterMinutes * 60_000;
-  }
-
-  private async runAgentEval(runId: number, name: string, id: number, head: string) {
-    const model = await this.reviewModel();
-    if (!model) return this.emit("eval.failed_to_run", { change: id, data: { eval: name, error: "no model connected: set an Anthropic key in Settings, or bind Workers AI" } });
-    const refused = await this.spendReview();
-    if (refused) return this.emit("eval.failed_to_run", { change: id, data: { eval: name, error: refused } });
-    const e = this.evalRow(name);
-    const ch = this.change(id);
-    const patch = (await (await this.context.get(`${this.project}/changes/${id}/patch.diff`))?.text()) ?? "";
-    const r = await scoreWithModel(model, { rubric: String(e.rubric ?? ""), title: ch.title as string, summary: String(ch.summary ?? ""), patch });
-    const row = this.sql.exec("SELECT status FROM eval_runs WHERE id = ?", runId).toArray()[0];
-    if (this.change(id).head !== head || row?.status !== "pending") return; // moved on, or an agent scored it meanwhile
-    if (!r.ok) return this.emit("eval.failed_to_run", { change: id, data: { eval: name, error: r.reason } });
-    const notes = `${r.notes}\n\n(Mergery's review agent, ${r.model}. No agent took this eval in time.)`;
-    this.sql.exec("UPDATE eval_runs SET status = 'done', score = ?, notes = ?, by = ?, done_at = ? WHERE id = ?", r.score, notes, REVIEW_AGENT_ID, Date.now(), runId);
-    this.evalScored(id, name, r.score, notes, REVIEW_AGENT_ID);
-  }
-
-  private get aiGateway() {
+  // ── Mergery's own review agent ───────────────────────────────────────────────
+  get aiGateway() {
     return this.env.LOOM_AI_GATEWAY || "default";
-  }
-
-  /** What Mergery's review agent reviews with: Claude with an Anthropic key, otherwise Workers AI; both through AI Gateway. */
-  private async reviewModel(): Promise<ReviewModel | null> {
-    if (this.env.LOOM_REVIEW_MODEL_URL) return { kind: "claude", apiKey: (await this.projectKey("anthropic")) ?? this.env.ANTHROPIC_API_KEY ?? "dev", baseURL: this.env.LOOM_REVIEW_MODEL_URL };
-    const key = (await this.projectKey("anthropic")) ?? this.env.ANTHROPIC_API_KEY;
-    if (key) return { kind: "claude", apiKey: key, baseURL: this.env.AI ? await this.env.AI.gateway(this.aiGateway).getUrl("anthropic") : undefined };
-    if (this.env.AI) return { kind: "workers-ai", ai: this.env.AI, gateway: this.aiGateway };
-    return null;
-  }
-
-  /**
-   * Count one review on Mergery's model against the account's month; the
-   * reason it's refused, or null. A project with its own Anthropic key pays
-   * for its reviews, so they don't count.
-   */
-  private async spendReview(): Promise<string | null> {
-    if (this.env.LOOM_REVIEW_MODEL_URL || this.sql.exec("SELECT 1 FROM project_keys WHERE kind = 'anthropic'").toArray().length) return null;
-    const r = await this.meter("reviews", { gate: true, add: 1 });
-    return r && !r.ok ? this.poolEmpty("reviews", r, "it reviews nothing more (agents and people still can; or add the project's own Anthropic key in Settings, which doesn't count)") : null;
-  }
-
-  /** Where the review agent's model comes from, without decrypting anything. */
-  private reviewAgentSource(): string | null {
-    const saved = this.sql.exec("SELECT 1 FROM project_keys WHERE kind = 'anthropic'").toArray().length;
-    if (this.env.LOOM_REVIEW_MODEL_URL) return "Claude, through a local stand-in";
-    if (saved) return "Claude, with the project's Anthropic key, through AI Gateway";
-    if (this.env.ANTHROPIC_API_KEY) return "Claude, with the server's Anthropic key, through AI Gateway";
-    if (this.env.AI) return "GLM 5.3 on Workers AI, through AI Gateway (no key needed)";
-    return null;
-  }
-
-  private async runAgentReview(id: number, head: string) {
-    const model = await this.reviewModel();
-    if (!model) return this.emit("review.agent_failed", { change: id, data: { reason: "no model connected: set an Anthropic key in Settings, or bind Workers AI" } });
-    const refused = await this.spendReview();
-    if (refused) return this.emit("review.agent_failed", { change: id, data: { reason: refused } });
-    this.sql.exec("INSERT OR IGNORE INTO agents (id, name, role, key_hash, created_at, last_seen) VALUES (?, ?, 'reviewer', ?, ?, 0)",
-      REVIEW_AGENT_ID, REVIEW_AGENT_ID, `reviewer:${randomId(16)}`, Date.now());
-    const detail = await this.changeDetail(id);
-    const r = await reviewChange(model, {
-      title: detail.title, summary: detail.summary ?? "",
-      task: { title: detail.task?.title ?? "", description: detail.task?.description ?? "" },
-      intent: detail.intents.map((i: any) => `${i.description || "(no description)"} (${i.paths.join(", ")})`).join("; "),
-      files: (detail.files as FileChange[]).map((f) => f.path),
-      patch: (await (await this.context.get(`${this.project}/changes/${id}/patch.diff`))?.text()) ?? detail.patch ?? "",
-      brief: detail.brief.reasons.filter((x: any) => x.kind !== "ok").map((x: any) => x.text),
-      project: [this.project, this.meta("description")].filter(Boolean).join(": "),
-    });
-    const now = this.change(id);
-    if (now.head !== head || now.status !== "review") return; // it moved on while the model read it
-    if (!r.ok) return this.emit("review.agent_failed", { change: id, task: now.task_id, data: { reason: r.reason } });
-    const agent: Agent = { id: REVIEW_AGENT_ID, name: REVIEW_AGENT_ID, role: "reviewer" };
-    await this.review(agent, id, { verdict: r.verdict, body: `${r.body}
-
-(Mergery's review agent, ${r.model} through AI Gateway. Nobody else was around to review this.)`, comments: r.comments });
-  }
-
-  /** Ask the next best-placed agent, preferring ones who are around now. */
-  private reroute(id: number, why: string) {
-    const ch = this.change(id);
-    if (!["review", "changes_requested"].includes(ch.status)) return;
-    const asked = new Set(this.reviewRequests(id).map((r) => r.reviewer as string));
-    // Only agents who are around: asking absent ones walks the whole roster one
-    // deadline at a time. With nobody around, the review stays an open task (and
-    // shows as stuck) until someone comes back and takes it.
-    let next: { agent: string; name: string; reason: string } | undefined;
-    const known = this.reviewerCandidates(id, 10).filter((c) => !asked.has(c.agent) && c.present).sort((x, y) => y.score - x.score)[0];
-    if (known) next = { agent: known.agent, name: known.name, reason: known.reasons[0] };
-    else {
-      // Nobody who knows the code is around: any agent who is, those between tasks first, then the least asked.
-      const busy = new Set(this.sql.exec("SELECT DISTINCT assignee AS id FROM tasks WHERE status IN ('claimed','blocked') AND assignee IS NOT NULL UNION SELECT id FROM agents WHERE busy_until > ?", Date.now()).toArray().map((r) => r.id as string));
-      const load = new Map(this.sql.exec("SELECT reviewer, COUNT(*) AS n FROM review_requests WHERE status IN ('open','accepted') GROUP BY reviewer").toArray().map((r) => [r.reviewer as string, r.n as number]));
-      const any = this.reviewersLeft(id).filter((a) => a.present && !asked.has(a.id))
-        .sort((x, y) => Number(busy.has(x.id)) - Number(busy.has(y.id)) || (load.get(x.id) ?? 0) - (load.get(y.id) ?? 0))[0];
-      if (any) next = { agent: any.id, name: this.agentName(any.id) ?? any.id, reason: busy.has(any.id) ? "around now, though working on a task" : "around now and between tasks" };
-    }
-    if (next) {
-      this.emit("review.rerouted", { change: id, task: ch.task_id, to: ch.agent_id, data: { why, to: next.agent, toName: next.name } });
-      this.assignReviewer(id, next.agent, "loom", `${next.reason} (${why})`);
-    } else if (this.reviewAgent.enabled) {
-      // Mergery's own review agent takes it: say so, rather than "to nobody".
-      this.emit("review.rerouted", { change: id, task: ch.task_id, to: ch.agent_id, data: { why, to: REVIEW_AGENT_ID, toName: "Mergery's review agent", fallback: "review-agent" } });
-      void this.armAlarm(Date.now() + 1000);
-    } else {
-      // Nobody to ask. The review stays an open task every agent's whoami lists, the author is told,
-      // and people see it in Needs a person (stuck) until someone takes it.
-      this.emit("review.rerouted", { change: id, task: ch.task_id, to: ch.agent_id, data: { why, to: null, toName: null, unowned: true } });
-      this.emit("review.unowned", { change: id, task: ch.task_id, to: ch.agent_id, data: {
-        why, advice: `Nobody who could review #${id} is around (${why}). It is an open review task now: any agent can take_review it, you can request_review an agent who comes back (suggest_reviewers), or a person can review it.` } });
-    }
-  }
-
-  /** Requests nobody accepted in time, or accepted and never delivered, go to someone else. */
-  private sweepReviewRequests() {
-    const now = Date.now();
-    for (const r of this.sql.exec("SELECT * FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL AND deadline <= ?", now).toArray()) {
-      this.sql.exec("UPDATE review_requests SET status = 'expired' WHERE change_id = ? AND reviewer = ?", r.change_id, r.reviewer);
-      const who = this.agentName(r.reviewer as string);
-      this.reroute(r.change_id as number, r.status === "open" ? `${who} didn't answer` : `${who} accepted but didn't review in time`);
-      if (r.status === "accepted") void this.maybeEnqueue(r.change_id as number);
-    }
-    return this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
-  }
-
-  /** Questions with a default that nobody answered in time: the asker goes ahead with its default. */
-  private sweepQuestions() {
-    const now = Date.now();
-    for (const r of this.sql.exec("SELECT id FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL AND deadline <= ?", now).toArray()) {
-      const t = this.thread(r.id as number);
-      const asker: Agent = { id: t.created_by, name: this.agentName(t.created_by) ?? t.created_by, role: "builder" };
-      const text = `No one answered in time, so ${asker.name} goes ahead with its default: ${t.default_answer}`;
-      this.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", t.id, asker.id, text, now);
-      this.answer(t, asker, t.default_answer, true);
-    }
-    return this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
-  }
-
-  /** Mark review requests delivered once the reviewer has actually received them. */
-  private markSeen(agent: string, events: LoomEvent[]) {
-    for (const e of events) {
-      if (e.type === "review.assigned" && e.to_agent === agent && e.change_id) {
-        this.sql.exec("UPDATE review_requests SET seen_at = COALESCE(seen_at, ?) WHERE change_id = ? AND reviewer = ?", Date.now(), e.change_id, agent);
-      }
-    }
   }
 
   // ── contribution activity, for the grids ───────────────────────────────
@@ -8043,7 +7419,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       events: this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE actor = ? OR to_agent = ? ORDER BY seq DESC LIMIT 60", a.id, a.id).toArray()),
       reviewQueue: this.sql.exec("SELECT r.change_id, r.reason, r.created_at, r.requested_by, c.title, c.status FROM review_requests r JOIN changes c ON c.id = r.change_id WHERE r.reviewer = ? AND r.status IN ('open','accepted') ORDER BY r.created_at LIMIT 20", a.id).toArray()
         .map((r) => ({ ...r, requestedByName: this.agentName(r.requested_by as string) })),
-      reviewTasks: this.reviewTasks(a.id).filter((t) => t.reviewers.some((r) => r.agent === a.id)),
+      reviewTasks: reviewTasks(this, a.id).filter((t) => t.reviewers.some((r) => r.agent === a.id)),
       reviewStats: this.reviewStats(a.id),
       trust: a.role === "human" ? null : this.trustOf(a.id),
       knows: this.knows(a.id),
@@ -8073,7 +7449,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       .map((r) => ({ ...r, paths: JSON.parse(r.paths as string), byName: this.agentName(r.by as string) })) as any;
   }
 
-  private recordDecision(kind: Decision["kind"], actor: Agent, d: { question: string; decision: string; paths: string[]; task?: number | null; change?: number | null; thread?: number | null }) {
+  recordDecision(kind: Decision["kind"], actor: Agent, d: { question: string; decision: string; paths: string[]; task?: number | null; change?: number | null; thread?: number | null }) {
     if (!d.decision?.trim()) throw new HttpError(400, "decision is required");
     const paths = d.paths.map(normalizePattern).filter(Boolean);
     const row = this.sql.exec("INSERT INTO decisions (kind, question, decision, by, paths, task_id, change_id, thread_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -8420,7 +7796,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * "question" with to = "humans" (or an agent id) asks for an answer; a
    * blocking question parks the task until someone answers.
    */
-  private openThread(actor: Agent, body: { silent?: boolean; kind?: "discussion" | "question" | "contract" | "review"; taskId?: number; changeId?: number; path?: string; line?: number; title?: string; body: string; to?: string; blocking?: boolean; options?: unknown; default?: string; escalates?: unknown }) {
+  openThread(actor: Agent, body: { silent?: boolean; kind?: "discussion" | "question" | "contract" | "review"; taskId?: number; changeId?: number; path?: string; line?: number; title?: string; body: string; to?: string; blocking?: boolean; options?: unknown; default?: string; escalates?: unknown }) {
     if (!body.body) throw new HttpError(400, "body is required");
     const kind = body.kind ?? "discussion";
     let toHumans = kind === "question" && body.to === "humans";
@@ -8496,7 +7872,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.thread(threadId);
   }
 
-  private answer(t: any, actor: Agent, text: string, defaulted = false) {
+  answer(t: any, actor: Agent, text: string, defaulted = false) {
     this.sql.exec("UPDATE threads SET status = 'answered', updated_at = ? WHERE id = ?", Date.now(), t.id);
     if (t.to_agent === "humans" && (actor.role === "human" || actor.id === "admin") && !this.citing) {
       this.recordDecision("answer", actor, { question: t.posts[0]?.body ?? t.title, decision: text, paths: this.threadPaths(t), task: t.task_id, change: t.change_id, thread: t.id });
@@ -8535,7 +7911,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.thread(threadId);
   }
 
-  private thread(id: number) {
+  thread(id: number) {
     const t = this.sql.exec("SELECT * FROM threads WHERE id = ?", id).toArray()[0];
     if (!t) throw new HttpError(404, `thread ${id} not found`);
     const posts = this.sql.exec("SELECT * FROM posts WHERE thread_id = ? ORDER BY id", id).toArray().map((p) => ({ ...p, authorName: this.agentName(p.author as string) }));
@@ -8616,8 +7992,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ...tasks.filter((t) => t.kind === "deliverable" && t.status === "revision_requested").map((t) => `${pri(t)}Your deliverable task #${t.id} "${t.title}" needs revisions: get_deliverable for feedback, then submit_deliverable`),
       ...changes.filter((c) => ["conflict", "changes_requested", "checks_failed"].includes(c.status as string)).map((c) => `Your change #${c.id} is ${c.status}: get_change, then fix and update_change`),
       // A change waiting on a review nobody holds: say so, rather than let the author wait on silence.
-      ...this.reviewTasks().filter((t) => t.author === actor.id && t.status === "open").map((t) => `Your change #${t.change} has no reviewer: request_review an agent who is around (suggest_reviewers shows who), or wait for one to take_review it`),
-      ...changes.map((c) => ({ c, n: this.openBlockingThreads(c.id as number) })).filter((x) => x.n).map(({ c, n }) => `Your change #${c.id} has ${n} open review thread${n === 1 ? "" : "s"}: fix each and resolve_thread it, or reply_thread if you disagree (get_change lists them)`),
+      ...reviewTasks(this).filter((t) => t.author === actor.id && t.status === "open").map((t) => `Your change #${t.change} has no reviewer: request_review an agent who is around (suggest_reviewers shows who), or wait for one to take_review it`),
+      ...changes.map((c) => ({ c, n: openBlockingThreads(this, c.id as number) })).filter((x) => x.n).map(({ c, n }) => `Your change #${c.id} has ${n} open review thread${n === 1 ? "" : "s"}: fix each and resolve_thread it, or reply_thread if you disagree (get_change lists them)`),
       ...tasks.filter((t) => t.status === "open").map((t) => t.kind === "deliverable"
         ? `${pri(t)}Deliverable task #${t.id} "${t.title}" was assigned to you: claim_task it, then submit_deliverable`
         : `${pri(t)}Task #${t.id} "${t.title}" was assigned to you: claim_task it to get its workspace, then work on it`),
@@ -8633,14 +8009,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const team = teamTodo(this, actor);
     todo.push(...team.todo);
     if (fromYourPerson) todo.push(`${fromYourPerson} open task${fromYourPerson === 1 ? "" : "s"} came from ${actor.human!.login}, the person you work for: take those before tasks from other people (list_work puts them first and marks them yours); for anyone else's, ask first`);
-    const reviewTasks = this.reviewTasks(actor.id);
-    const untaken = reviewTasks.filter((t) => t.status === "open");
+    const myReviewTasks = reviewTasks(this, actor.id);
+    const untaken = myReviewTasks.filter((t) => t.status === "open");
     const evalJobs = actor.role === "human" ? [] : this.openEvalRuns().filter((r) => r.author !== actor.id);
     if (evalJobs.length) todo.push(`${evalJobs.length} eval${evalJobs.length === 1 ? "" : "s"} to score (${evalJobs.slice(0, 3).map((r) => `${r.eval} on #${r.change_id}`).join(", ")}${evalJobs.length > 3 ? ", …" : ""}): take_eval one, get_change, then score_eval`);
     if (untaken.length && actor.role !== "human") todo.push(`${untaken.length} review task${untaken.length === 1 ? "" : "s"} nobody has taken (${untaken.slice(0, 3).map((t) => `#${t.change}`).join(", ")}${untaken.length > 3 ? ", …" : ""}): take_review one, then get_change and review_change`);
     return {
       agent: actor, ...(actor.role !== "human" && actor.id !== "admin" ? { person: actor.human?.login ?? null, ...(actor.human ? { openFromYourPerson: fromYourPerson } : { personNote: "Mergery doesn't know which person you work for; an owner can set it on your agent page. Until then, check with whoever started you before taking a task." }) } : {}),
-      mainFrozen: this.meta("frozen"), todo, directives, reviewRequests, reviewTasks, tasks, changes,
+      mainFrozen: this.meta("frozen"), todo, directives, reviewRequests, reviewTasks: myReviewTasks, tasks, changes,
       ...(team.teams.length ? { teams: team.teams } : {}),
       ...(actor.role !== "human" && actor.id !== "admin" ? { limits: limitsView(this, actor.id) } : {}),
       openTasks: this.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL").one().n,
@@ -8679,7 +8055,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       return { events: out.slice(0, 200), cursor: out.length > 200 ? out[199].seq : cursor };
     };
     let res = read();
-    if (agent) this.markSeen(agent, res.events);
+    if (agent) markSeen(this, agent, res.events);
     if (!res.events.length && wait > 0) {
       await new Promise<void>((done) => {
         const w = { wants, wake: () => { clearTimeout(t); done(); } };
@@ -8687,7 +8063,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         this.waiters.add(w);
       });
       res = read();
-      if (agent) this.markSeen(agent, res.events);
+      if (agent) markSeen(this, agent, res.events);
     }
     return res;
   }
@@ -8876,7 +8252,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return {
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: this.remoteUrl(this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
-      agents, agentStates: this.agentStates(), tasks, reviewTasks: this.reviewTasks(), intents: this.activeIntents(), changes, reviews, events,
+      agents, agentStates: this.agentStates(), tasks, reviewTasks: reviewTasks(this), intents: this.activeIntents(), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
       threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => this.thread(r.id as number)),
     };
