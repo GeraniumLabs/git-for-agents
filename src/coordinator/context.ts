@@ -80,4 +80,13 @@ export type Coord = Pick<ProjectCoordinator,
   | "checks"
   | "changeDetail"
   | "answer"
+  | "pendingDirectives"
+  | "traceAsk"
+  | "openEvalRuns"
+  | "questionRules"
+  | "rowsToEvents"
+  | "waiters"
+  | "taskIdSet"
+  | "liveIds"
+  | "revertOf"
 >;
