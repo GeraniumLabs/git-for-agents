@@ -3708,3 +3708,21 @@ test("the inbox reads each project's digest from the registry: members see their
   assert.equal(later.owner, true);
   assert.ok(later.items.every((i: any) => i.url.startsWith(url!)), "links carry the origin");
 });
+
+test("old events go to R2: an owner can run a pass, and the project's people list and download what went", { skip: !url, timeout: 30_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-archive");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "archive" });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  // A young project has nothing old enough to move.
+  assert.deepEqual(await admin.req("POST", "/events/archive/now"), { archived: 0, key: null });
+  const listed = await admin.req("GET", "/events/archive");
+  assert.deepEqual(listed.files, []);
+  assert.equal(listed.keepDays, 45);
+  assert.ok(listed.lastPass, "the pass is recorded");
+  await assert.rejects(ada.req("GET", "/events/archive"), /people/, "agents don't read archived events");
+  await assert.rejects(ada.req("POST", "/events/archive/now"), /owners/);
+  await assert.rejects(admin.req("GET", "/events/archive/1-2"), /no archived events/);
+  assert.ok((await admin.req("GET", "/events?after=0")).events.length > 0, "the event feed still answers");
+});

@@ -18,6 +18,7 @@ import { aliasUrl } from "../gitalias";
 import { loginCommands } from "../gitlogin";
 import { type FileChange, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
 import { readKey } from "../readcache";
+import { readSymbol, sliceLines } from "../readrange";
 import { summary as skillSummary } from "../reposkills";
 import { artifactsNamespace } from "../residency";
 import { tokenSecret } from "../store";
@@ -280,6 +281,28 @@ export async function archive(co: Coord, q: URLSearchParams) {
   return new Response(zip(files), { headers: { "content-type": "application/zip", "content-disposition": `attachment; filename="${co.project}-${label}.zip"` } });
 }
 
+/**
+ * The part of a file a read asked for: a line range (start, end), a cap (max),
+ * or one declaration (symbol, with line to pick among several). With none of
+ * them the whole file comes back as before, which the web Code page relies on.
+ */
+function part(path: string, content: string, q: URLSearchParams, where: string) {
+  const symbol = q.get("symbol");
+  const numbers = q.get("numbers") !== "false";
+  try {
+    if (symbol) {
+      const r = readSymbol(path, content, symbol, { line: q.get("line"), numbers });
+      if (!r) throw new HttpError(404, `no declaration named ${symbol} in ${path} (${where}); find_symbol says where it is declared`);
+      return r;
+    }
+    if (!q.has("start") && !q.has("end") && !q.has("max")) return { content };
+    return sliceLines(content, { start: q.get("start"), end: q.get("end"), max: q.get("max"), numbers });
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(400, (e as Error).message);
+  }
+}
+
 export async function readFiles(co: Coord, q: URLSearchParams) {
   const change = q.get("change");
   const { repo, at, label } = repoFor(co, { workspace: q.get("workspace"), change });
@@ -293,12 +316,12 @@ export async function readFiles(co: Coord, q: URLSearchParams) {
     const w = await Workspace.open(remote(co, repo, await token(co, repo, "read")), "main", seed(co), MERGE_HISTORY);
     const e = (await w.flatten(at)).get(path);
     if (!e) throw new HttpError(404, `${path} not found in ${where}`);
-    return { ...read, path, content: await w.readText(e.oid) };
+    return { ...read, path, ...part(path, await w.readText(e.oid), q, where) };
   }
   if (path) {
     const content = await co.store.readFile(repo, ref, path);
     if (content === null) throw new HttpError(404, change ? `${path} not found in ${where}; the change may delete it (get_change lists its files)` : `${path} not found in ${where}`);
-    return { ...read, path, content };
+    return { ...read, path, ...part(path, content, q, where) };
   }
   const key = at ? readKey(`landed:${at}`) : readKey(await co.headOf(repo));
   const files = await co.readCache.through(repo, "files", key, async () => {

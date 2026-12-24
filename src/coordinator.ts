@@ -59,7 +59,9 @@ import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView
 import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
+import { TOOL_HEADER, TOOL_USAGE_TABLE, ToolUsage, codeTool, toolName } from "./toolusage";
 import { OverviewCoalescer } from "./overview";
+import { ArchiveError, archivedEventFile, archivedEvents, archiveOldEvents } from "./eventarchive";
 import { DigestPusher, digestMayLeave, dropDigest, INBOX_TABLES, inboxOf, inboxView, putDigest, type InboxDigest, type InboxItem } from "./inboxes";
 
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -405,6 +407,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ${PERSONAL_TABLES}
       ${READ_CACHE_TABLE}
       ${CODEMAP_TABLES}
+      ${TOOL_USAGE_TABLE}
       ${INBOX_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
@@ -587,6 +590,42 @@ export class ProjectCoordinator extends DurableObject<Env> {
   get readCache(): ReadCache {
     return (this.reads ??= new ReadCache(this.sql));
   }
+  private usage?: ToolUsage;
+  get toolUsage(): ToolUsage {
+    return (this.usage ??= new ToolUsage(this.sql));
+  }
+
+  /** A code tool's answer, with its size added to the asking agent's tool usage (task 146; sizes only, never content). */
+  private async metered(req: Request, a: string, b: string | undefined, q: URLSearchParams, data: unknown): Promise<Response> {
+    const body = JSON.stringify(data);
+    const tool = codeTool(a, b, q);
+    // A call from the MCP endpoint is counted under its tool's name in fetch() instead.
+    if (tool && !this.mcpTool(req)) {
+      try {
+        const who = await this.viewer(req);
+        // Agents only: a person browsing the Code page is not an agent reading code.
+        if (who && !who.identity) this.toolUsage.record(who.id, tool, body.length);
+      } catch {}
+    }
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  }
+
+  /** The MCP tool behind an internal call from the MCP endpoint, or null. */
+  private mcpTool(req: Request): string | null {
+    const raw = req.headers.get(TOOL_HEADER);
+    return raw && new URL(req.url).hostname === "do" ? toolName(raw) || null : null;
+  }
+
+  /** Every MCP tool call adds the size of its answer to the agent's tool usage (task 146; sizes only). */
+  private async meterMcp(req: Request, res: Response) {
+    const tool = this.mcpTool(req);
+    if (!tool || !res.body) return;
+    try {
+      const who = await this.viewer(req);
+      if (who) this.toolUsage.record(who.id, tool, (await res.clone().text()).length);
+    } catch {}
+  }
+
   /**
    * A repo's head commit without git in this object: one Artifacts call. The key for cached reads.
    * Null when it can't be read, and then the read just isn't cached.
@@ -1091,6 +1130,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     try {
       await this.ensureMergingAlarm().catch((e) => console.error("ensureMergingAlarm", e));
       const res = await this.route(req);
+      await this.meterMcp(req, res);
       // What a stand-in did is on record as the person's, through it.
       const acted = this.standinActs.get(req);
       if (acted && res.ok) this.emit("standin.acted", { actor: acted.person, data: { standin: acted.id, name: acted.name, action: acted.action } });
@@ -1380,7 +1420,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
       if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
       if (a === "agents" && b && c !== "limits") return json(this.profile(b));
-      if (a === "events") return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
+      if (a === "events" && !b) return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
       if (a === "tasks" && !b) return json(listTasks(this, url.searchParams));
       if (a === "changes" && !b) return json(listChanges(this, url.searchParams, await this.viewer(req)));
       if (a === "tasks" && b && c === "context") return json(await this.handoff(Number(b)));
@@ -1395,15 +1435,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "review-tasks") return json(reviewTasks(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
       if (a === "reviews") return json(await reviewQueue(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
       if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
-      if (a === "files") return json(await readFiles(this, url.searchParams));
+      if (a === "usage" && b === "tools") return json(this.toolUsage.summary(Number(url.searchParams.get("days") ?? 30) || 30));
+      if (a === "files") return this.metered(req, a, b, url.searchParams, await readFiles(this, url.searchParams));
       if (a === "codemap") {
         const change = Number(url.searchParams.get("change") ?? "") || null;
         const map = await this.codeMap(change);
         if (b === "status") return json({ head: map.head, files: map.files.length, lastBuild: this.lastMapBuild, cache: this.codeMaps.size() });
-        if (b === "search") return json({ head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
-        if (b === "symbol") return json({ head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
+        if (b === "search") return this.metered(req, a, b, url.searchParams, { head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
+        if (b === "symbol") return this.metered(req, a, b, url.searchParams, { head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
         const view = mapView(map, url.searchParams.get("path") ?? "", url.searchParams.get("detail") === "1");
-        return json({ ...view, ...(change ? { change } : {}), notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
+        return this.metered(req, a, b, url.searchParams, { ...view, ...(change ? { change } : {}), notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
       }
       if (a === "skills" && !b) {
         const index = await this.skillIndex();
@@ -1641,6 +1682,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "checkout" && m === "POST") return json(await checkout(this, actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await gitCredential(this, actor, String(body.repo ?? "")));
+    // Events moved to R2 once they were old and nothing read them (src/eventarchive.ts), for the project's people.
+    if (a === "events" && b === "archive" && m === "GET") {
+      if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read archived events");
+      try { return c ? await archivedEventFile(this, c) : json(await archivedEvents(this)); } catch (e) { if (e instanceof ArchiveError) throw new HttpError(e.status, e.message); throw e; }
+    }
+    if (a === "events" && b === "archive" && m === "POST" && c === "now") {
+      ownerOnly("archive old events now");
+      return json(await archiveOldEvents(this, [...AUDIT_TYPES, ...AUDIT_BY_PEOPLE], Date.now(), true));
+    }
     if (a === "audit" && !b && m === "GET") {
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read its audit log");
       return json(this.auditLog(Number(url.searchParams.get("before") ?? 0), Number(url.searchParams.get("limit") ?? 50)));
@@ -2654,6 +2704,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     sweepTeamStaffing(this);
     await this.sweepWorkspaces();
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
+    await archiveOldEvents(this, [...AUDIT_TYPES, ...AUDIT_BY_PEOPLE]).catch((e) => console.error("archive events", e));
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
     hooksSoon(this);
