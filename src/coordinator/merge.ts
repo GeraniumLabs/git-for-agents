@@ -8,7 +8,8 @@
 import type { Agent, Role } from "../coordinator";
 import type { Coord } from "./context";
 import { mainRemote, openMain, remote, seed, token } from "./git";
-import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS, since } from "./shared";
+import { learn } from "./reviews";
+import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS } from "./shared";
 import { endTeam } from "./teams";
 import { isTest } from "../brief";
 import { type FileChange, type FileConflict, MERGE_HISTORY, type Remote, WS_DEPTH, Workspace } from "../gitops";
@@ -20,12 +21,13 @@ import { readIds } from "../tasklists";
 /** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
 const RECONCILE_HISTORY = 50;
 
+
 export async function enqueue(co: Coord, id: number) {
   co.setMeta(`merge_attempts:${id}`, null);
   co.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), id);
   const position = co.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE status IN ('queued','merging') AND id <= ?", id).one().n;
   co.emit("change.queued", { change: id, task: co.change(id).task_id, data: { position } });
-  await co.durable.storage.setAlarm(Date.now());
+  await co.setAlarm(Date.now());
 }
 
 /**
@@ -108,7 +110,7 @@ export async function mergeBatch(co: Coord, ids: number[]) {
   // Why each change landed travels with the repository, as git notes on main.
   const notes = landed.filter((l) => l.commit !== l.before).map(({ ch, commit }) => ({ id: ch.id as number, oid: commit }));
   co.notesChain = co.notesChain.then(() => co.writeGitNotes(notes)).catch((e) => console.error("git notes", e));
-  co.durable.waitUntil(co.notesChain);
+  co.waitUntil(co.notesChain);
 }
 
 /**
@@ -141,9 +143,9 @@ export async function afterMerged(co: Coord, ch: any, commit: string, version: n
   await co.meter("changes", { add: 1 });
   co.mirrorSoon();
   // A tag git turned away earlier gets another try.
-  if (co.tagsPending("git")) co.durable.waitUntil(co.serialTags(() => co.syncTags("git")).catch((e) => console.error("tags", e)));
+  if (co.tagsPending("git")) co.waitUntil(co.serialTags(() => co.syncTags("git")).catch((e) => console.error("tags", e)));
   if (files.some((f) => isTest(f.path))) co.mainTestsStale = true;
-  co.learn(ch.agent_id, "wrote", files, ch.symbols ?? {});
+  learn(co, ch.agent_id, "wrote", files, ch.symbols ?? {});
   await co.notesFromContext(ch).catch((e) => console.error("notes", e));
   adviseStale(co, ch.id, files.map((f) => f.path));
   co.trust(`merge of #${ch.id}`, async (t) => {
@@ -153,7 +155,7 @@ export async function afterMerged(co: Coord, ch: any, commit: string, version: n
   });
   unblockDependents(co, ch.task_id as number);
   // Rebuild the repo skills index when a landing touched a guide or skill, so the next agent gets the new text.
-  if (files.some((f) => isRuleFile(f.path))) co.durable.waitUntil(co.skillIndex().catch((e) => console.error("skills", e)));
+  if (files.some((f) => isRuleFile(f.path))) co.waitUntil(co.skillIndex().catch((e) => console.error("skills", e)));
 }
 
 /** Emit task.unblocked for tasks waiting on a completed code or deliverable task. */

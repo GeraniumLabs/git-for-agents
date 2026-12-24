@@ -10,15 +10,16 @@
 import type { Agent } from "../coordinator";
 import type { Coord } from "./context";
 import { assertInScope } from "./quotas";
-import { HttpError, json, since } from "./shared";
+import { HttpError, json } from "./shared";
 import { traceCount } from "./traces";
-import { type Push } from "../events";
+import { type Push, subscribePushes } from "../events";
 import { FilesShapeError, normalizeFiles } from "../files";
 import { aliasUrl } from "../gitalias";
 import { loginCommands } from "../gitlogin";
-import { type FileChange, HISTORY, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
+import { type FileChange, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
 import { readKey } from "../readcache";
 import { summary as skillSummary } from "../reposkills";
+import { artifactsNamespace } from "../residency";
 import { tokenSecret } from "../store";
 import { zip } from "../zip";
 
@@ -45,6 +46,7 @@ export function submitTrailers(message: string): { title: string; summary: strin
   const approach = get("Mergery-Approach") ?? get("Loom-Approach");
   return { title: title || "Change", summary, ...(approach ? { approach } : {}) };
 }
+
 
 export function remote(co: Coord, repo: string, token: string): Remote {
   return { url: remoteUrl(co, repo), token };
@@ -305,6 +307,16 @@ export async function readFiles(co: Coord, q: URLSearchParams) {
     return [...flat.keys()].sort();
   });
   return { ...read, files };
+}
+
+/** Subscribe to the workspace's pushes (see events.ts). Agents can still call update_change without it. */
+export async function watchPushes(co: Coord, ws: string) {
+  try {
+    const id = await subscribePushes(co.env, artifactsNamespace(co.env, co.jurisdiction), ws);
+    if (id) co.sql.exec("UPDATE workspaces SET subscription = ? WHERE name = ?", id, ws);
+  } catch (e) {
+    console.error("subscribing to pushes", ws, e);
+  }
 }
 
 /**
