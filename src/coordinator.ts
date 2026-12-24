@@ -29,7 +29,8 @@ import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
 import { searchWords } from "./search";
 import { needsPerson } from "./notify";
 import { foldReviewAsks, type ReviewAskRow } from "./reviewasks";
-import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
+import { MAX_FILE_BYTES, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
+import { CODEMAP_TABLES, CodeMapCache, type BuildStats } from "./codemapcache";
 import { ask, factoryReport, reportSources, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
@@ -51,7 +52,7 @@ import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, 
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
 import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assignTeamTask, closeTeam, createTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
-import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
+import { assertCanReadTraces, attach, canReadTraces, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
 import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, carryApprovals, checkChangeIntent, interdiff, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
@@ -59,7 +60,10 @@ import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView
 import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
+import { TOOL_HEADER, TOOL_USAGE_TABLE, ToolUsage, codeTool, toolName } from "./toolusage";
 import { OverviewCoalescer } from "./overview";
+import { ArchiveError, archivedEventFile, archivedEvents, archiveOldEvents } from "./eventarchive";
+import { DigestPusher, digestMayLeave, dropDigest, INBOX_TABLES, inboxOf, inboxView, putDigest, type InboxDigest, type InboxItem } from "./inboxes";
 
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
 export const AGENT_HEADER = "x-loom-agent";
@@ -216,6 +220,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
         try { ws.send(msg); } catch {}
       }
     },
+  });
+  /** This project's part of people's inboxes, pushed to the registry after a burst of events (src/inboxes.ts). */
+  private inboxDigests = new DigestPusher({
+    compute: () => (this.meta("project") && digestMayLeave(this.jurisdiction) ? this.inboxDigest() : null),
+    send: async (digest) => {
+      await this.env.PROJECT.get(this.env.PROJECT.idFromName("__registry")).fetch("https://do/registry/inbox", { method: "PUT", body: JSON.stringify({ name: this.project, digest }) });
+    },
+    later: (fn, ms) => { setTimeout(fn, ms); },
   });
   mergingSince: number | null = null;
 
@@ -395,6 +407,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ${ORG_TABLES}
       ${PERSONAL_TABLES}
       ${READ_CACHE_TABLE}
+      ${CODEMAP_TABLES}
+      ${TOOL_USAGE_TABLE}
+      ${INBOX_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
         task_id INTEGER, change_id INTEGER, path TEXT, line INTEGER, title TEXT,
@@ -576,6 +591,42 @@ export class ProjectCoordinator extends DurableObject<Env> {
   get readCache(): ReadCache {
     return (this.reads ??= new ReadCache(this.sql));
   }
+  private usage?: ToolUsage;
+  get toolUsage(): ToolUsage {
+    return (this.usage ??= new ToolUsage(this.sql));
+  }
+
+  /** A code tool's answer, with its size added to the asking agent's tool usage (task 146; sizes only, never content). */
+  private async metered(req: Request, a: string, b: string | undefined, q: URLSearchParams, data: unknown): Promise<Response> {
+    const body = JSON.stringify(data);
+    const tool = codeTool(a, b, q);
+    // A call from the MCP endpoint is counted under its tool's name in fetch() instead.
+    if (tool && !this.mcpTool(req)) {
+      try {
+        const who = await this.viewer(req);
+        // Agents only: a person browsing the Code page is not an agent reading code.
+        if (who && !who.identity) this.toolUsage.record(who.id, tool, body.length);
+      } catch {}
+    }
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  }
+
+  /** The MCP tool behind an internal call from the MCP endpoint, or null. */
+  private mcpTool(req: Request): string | null {
+    const raw = req.headers.get(TOOL_HEADER);
+    return raw && new URL(req.url).hostname === "do" ? toolName(raw) || null : null;
+  }
+
+  /** Every MCP tool call adds the size of its answer to the agent's tool usage (task 146; sizes only). */
+  private async meterMcp(req: Request, res: Response) {
+    const tool = this.mcpTool(req);
+    if (!tool || !res.body) return;
+    try {
+      const who = await this.viewer(req);
+      if (who) this.toolUsage.record(who.id, tool, (await res.clone().text()).length);
+    } catch {}
+  }
+
   /**
    * A repo's head commit without git in this object: one Artifacts call. The key for cached reads.
    * Null when it can't be read, and then the read just isn't cached.
@@ -772,6 +823,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       try { ws.send(msg); } catch {}
     }
     this.overviews.changed();
+    this.inboxDigests.changed();
     for (const w of this.waiters) {
       if (w.wants(event)) { this.waiters.delete(w); w.wake(); }
     }
@@ -779,6 +831,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // Stand-ins hear about it after the deputy had its chance to handle it.
       this.ctx.waitUntil(this.delegateOn(event).catch((err) => console.error("delegate", err)).finally(() => NEEDS_PERSON.has(type) && this.notifySoon()));
     } else if (NEEDS_PERSON.has(type)) this.notifySoon();
+    // Main moved: bring the code map up to the new head now (only the landed files are parsed), so the
+    // next agent's code_map / search_code / find_symbol doesn't wait for it. A batch emits one per change;
+    // they share one build.
+    if (type === "change.merged") this.ctx.waitUntil(this.codeMap().then(() => this.pruneOldMaps()).catch((err) => console.error("code map", err)));
     hooksSoon(this);
     return event;
   }
@@ -1075,6 +1131,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     try {
       await this.ensureMergingAlarm().catch((e) => console.error("ensureMergingAlarm", e));
       const res = await this.route(req);
+      await this.meterMcp(req, res);
       // What a stand-in did is on record as the person's, through it.
       const acted = this.standinActs.get(req);
       if (acted && res.ok) this.emit("standin.acted", { actor: acted.person, data: { standin: acted.id, name: acted.name, action: acted.action } });
@@ -1275,6 +1332,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
           emails: all("SELECT login, email, updated_at FROM people WHERE email IS NOT NULL"),
         });
       }
+      // Projects' inbox digests (src/inboxes.ts): a project pushes its own, the Worker reads a person's.
+      if (b === "inbox") {
+        if (m === "PUT") {
+          const name = String(body.name ?? "");
+          // A late push from a project deleted meanwhile is dropped.
+          if (!this.sql.exec("SELECT 1 FROM projects WHERE name = ?", name).toArray().length) return json({ kept: false });
+          return json({ kept: putDigest(this.sql, name, body.digest as InboxDigest) });
+        }
+        if (m === "GET") return json(inboxOf(this.sql, url.searchParams.get("identity") ?? ""));
+      }
       if (b === "hidden") {
         this.sql.exec("UPDATE projects SET hidden = ? WHERE name = ?", body.hidden ? 1 : 0, body.name);
         return json({ ok: true });
@@ -1286,6 +1353,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
       if (m === "DELETE") {
         this.sql.exec("DELETE FROM projects WHERE name = ?", url.searchParams.get("name"));
+        dropDigest(this.sql, url.searchParams.get("name") ?? "");
         return json({ ok: true });
       }
       this.sql.exec("INSERT OR REPLACE INTO projects (name, description, created_at, private, jurisdiction, owner, org) VALUES (?, ?, ?, ?, ?, ?, ?)", body.name, body.description ?? "", Date.now(), body.private ? 1 : 0, body.jurisdiction ?? null, body.owner ? String(body.owner).toLowerCase() : null, body.org ?? null);
@@ -1330,6 +1398,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     // From the Worker for a person's inbox across projects; never routed from outside.
     if (a === "inbox" && m === "GET" && url.hostname === "do") return json(await this.inboxFor(req, url.searchParams.get("origin") ?? url.origin));
+    // From the Worker when the registry's copy of this project's inbox digest is getting old: push a fresh one now.
+    // A GET, so it works on an archived project too.
+    if (a === "inbox-digest" && m === "GET" && url.hostname === "do") { await this.inboxDigests.flush(true); return json({ ok: true }); }
     if (this.isPrivate && (a === "ws" || m === "GET") && !(await this.canRead(req))) {
       throw new HttpError(404, `no project ${this.project ?? ""}; if it's private, sign in as one of its members`);
     }
@@ -1350,7 +1421,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
       if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
       if (a === "agents" && b && c !== "limits") return json(this.profile(b));
-      if (a === "events") return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
+      if (a === "events" && !b) return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
       if (a === "tasks" && !b) return json(listTasks(this, url.searchParams));
       if (a === "changes" && !b) return json(listChanges(this, url.searchParams, await this.viewer(req)));
       if (a === "tasks" && b && c === "context") return json(await this.handoff(Number(b)));
@@ -1359,19 +1430,22 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "tasks" && b && !c) return json(taskView(this, Number(b)));
       if (a === "changes" && b && c === "reviewers") return json({ candidates: reviewerCandidates(this, Number(b), Number(url.searchParams.get("limit") ?? 5)), requested: reviewRequests(this, Number(b)) });
       if (a === "changes" && b && c === "interdiff") return json(await interdiff(this, Number(b), url.searchParams));
-      // A change's intent comes from its session traces, so it's for the people who can read those (below).
+      // A change's Intent view is for the project's members, with trace steps only for those who can read traces (below).
       if (a === "changes" && b && c === "evals") return json({ evals: this.changeEvals(Number(b)) });
       if (a === "changes" && b && c !== "intent") return json(await this.changeDetail(Number(b)));
       if (a === "review-tasks") return json(reviewTasks(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
       if (a === "reviews") return json(await reviewQueue(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
       if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
-      if (a === "files") return json(await readFiles(this, url.searchParams));
+      if (a === "usage" && b === "tools") return json(this.toolUsage.summary(Number(url.searchParams.get("days") ?? 30) || 30));
+      if (a === "files") return this.metered(req, a, b, url.searchParams, await readFiles(this, url.searchParams));
       if (a === "codemap") {
-        const map = await this.codeMap();
-        if (b === "search") return json({ head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
-        if (b === "symbol") return json({ head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
+        const change = Number(url.searchParams.get("change") ?? "") || null;
+        const map = await this.codeMap(change);
+        if (b === "status") return json({ head: map.head, files: map.files.length, lastBuild: this.lastMapBuild, cache: this.codeMaps.size() });
+        if (b === "search") return this.metered(req, a, b, url.searchParams, { head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
+        if (b === "symbol") return this.metered(req, a, b, url.searchParams, { head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
         const view = mapView(map, url.searchParams.get("path") ?? "", url.searchParams.get("detail") === "1");
-        return json({ ...view, notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
+        return this.metered(req, a, b, url.searchParams, { ...view, ...(change ? { change } : {}), notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
       }
       if (a === "skills" && !b) {
         const index = await this.skillIndex();
@@ -1609,6 +1683,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "checkout" && m === "POST") return json(await checkout(this, actor, body, origin));
     if (a === "git-credential" && m === "POST") return json(await gitCredential(this, actor, String(body.repo ?? "")));
+    // Events moved to R2 once they were old and nothing read them (src/eventarchive.ts), for the project's people.
+    if (a === "events" && b === "archive" && m === "GET") {
+      if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read archived events");
+      try { return c ? await archivedEventFile(this, c) : json(await archivedEvents(this)); } catch (e) { if (e instanceof ArchiveError) throw new HttpError(e.status, e.message); throw e; }
+    }
+    if (a === "events" && b === "archive" && m === "POST" && c === "now") {
+      ownerOnly("archive old events now");
+      return json(await archiveOldEvents(this, [...AUDIT_TYPES, ...AUDIT_BY_PEOPLE], Date.now(), true));
+    }
     if (a === "audit" && !b && m === "GET") {
       if (actor.role !== "human" || actor.standin) throw new HttpError(403, "only the project's people can read its audit log");
       return json(this.auditLog(Number(url.searchParams.get("before") ?? 0), Number(url.searchParams.get("limit") ?? 50)));
@@ -1618,9 +1701,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "skills" && b === "show" && m === "GET") return json(await this.getSkill(actor, url.searchParams.get("ref") ?? url.searchParams.get("name") ?? "", url.searchParams.get("file")));
     // Traces are for the project's people (and its agents, if an owner allows), even on a public project,
     // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
+    // The Intent view's stated part (the task, people's decisions and reviews, the agent's own plan, reasons and summary) is
+    // for anyone in the project, agents included, so agent reviewers can review intent. Steps from session traces come
+    // along only for those who can read traces; the OTLP export is all trace, so it stays behind the same gate.
     if (a === "changes" && b && c === "intent" && m === "GET") {
-      assertCanReadTraces(this, actor);
-      return d === "otlp" ? json(await changeIntentOtlp(this, Number(b))) : json(await changeIntent(this, Number(b)));
+      if (d === "otlp") { assertCanReadTraces(this, actor); return json(await changeIntentOtlp(this, Number(b))); }
+      return json(await changeIntent(this, Number(b), { traces: canReadTraces(this, actor) }));
     }
     // Asking Mergery about what it holds, the incident view and the factory report: people only, like traces.
     if (a === "ask" && m === "POST") { assertCanReadTraces(this, actor); return json(await this.askLoom(actor, body)); }
@@ -2627,6 +2713,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     sweepTeamStaffing(this);
     await this.sweepWorkspaces();
     await this.maybeWeeklyReport().catch((e) => console.error("weekly report", e));
+    await archiveOldEvents(this, [...AUDIT_TYPES, ...AUDIT_BY_PEOPLE]).catch((e) => console.error("archive events", e));
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
     hooksSoon(this);
@@ -3662,33 +3749,67 @@ export class ProjectCoordinator extends DurableObject<Env> {
   // ── the code map: main's files, declarations and imports, without reading them ──
 
   private mapCache: CodeMap | null = null;
-  private mapBuilding: Promise<CodeMap> | null = null;
+  private mapBuilding = new Map<string, Promise<CodeMap>>();
+  private mapStore: CodeMapCache | null = null;
+  /** What the last map build did (walked the tree? parsed how many blobs?), for tests and the status route. */
+  lastMapBuild: (BuildStats & { head: string; ms: number }) | null = null;
 
-  /** The code map of main as it is now: from memory, then R2, else built (once at a time) and saved for this head. */
-  private async codeMap(): Promise<CodeMap> {
-    const head = this.meta("main_head") ?? "";
-    if (this.mapCache?.head === head) return this.mapCache;
-    if (this.mapBuilding) return this.mapBuilding;
-    this.mapBuilding = (async () => {
-      const key = `${this.project}/codemap/${head || "empty"}.json.gz`;
-      const saved = await this.context.get(key);
-      if (saved) return JSON.parse(await gunzip(new Uint8Array(await saved.arrayBuffer()))) as CodeMap;
-      const w = await openMain(this, "read");
-      const at = await w.head();
-      const files: { path: string; text: string }[] = [];
-      let skipped = 0;
-      for (const [path, { oid }] of await w.flatten(at)) {
-        if (SKIP.test(path) || files.length >= 5000) { skipped++; continue; }
-        const bytes = await w.readBytes(oid);
-        if (bytes.byteLength > MAX_FILE_BYTES || bytes.subarray(0, 8000).includes(0)) { skipped++; continue; }
-        files.push({ path, text: new TextDecoder().decode(bytes) });
-      }
-      const map = buildMap(at ?? "", files, skipped);
-      await this.context.put(key, await gzip(JSON.stringify(map)));
+  get codeMaps(): CodeMapCache {
+    return (this.mapStore ??= new CodeMapCache(this.sql));
+  }
+
+  /**
+   * The code map of main at its head, or of a change (its workspace's head, or main at the commit that
+   * landed it). Built incrementally (src/codemapcache.ts): outlines are cached by blob, so only blobs no
+   * map has seen are read; main's is built right after a landing (see emit), so agents don't wait on it.
+   */
+  async codeMap(changeId?: number | null): Promise<CodeMap> {
+    let head: string, open: () => Promise<Workspace>;
+    if (changeId) {
+      const { repo, at } = repoFor(this, { change: changeId });
+      head = at ?? (await this.headOf(repo)) ?? "";
+      if (!head) throw new HttpError(503, `couldn't read the head of ${repo}; try again`);
+      open = async () => Workspace.open(remote(this, repo, await token(this, repo, "read")), "main", seed(this), MERGE_HISTORY);
+    } else {
+      head = this.meta("main_head") ?? "";
+      if (this.mapCache?.head === head) return this.mapCache;
+      open = () => openMain(this, "read");
+    }
+    const key = head || "empty";
+    const building = this.mapBuilding.get(key);
+    if (building) return building;
+    const job = (async () => {
+      const t0 = Date.now();
+      let w: Workspace | null = null;
+      const ws = async () => (w ??= await open());
+      const { map, stats } = await this.codeMaps.build(key, {
+        flatten: async () => { const x = await ws(); return x.flatten(head || (await x.head())); },
+        read: async (oid) => (await ws()).readBytes(oid),
+      });
+      this.lastMapBuild = { ...stats, head: key, ms: Date.now() - t0 };
       return map;
-    })().finally(() => { this.mapBuilding = null; });
-    this.mapCache = await this.mapBuilding;
-    return this.mapCache;
+    })().finally(() => this.mapBuilding.delete(key));
+    this.mapBuilding.set(key, job);
+    const map = await job;
+    // Main may have moved while this was built: keep it only if it's still main.
+    if (!changeId && (this.meta("main_head") ?? "") === head) this.mapCache = map;
+    return map;
+  }
+
+  /**
+   * Before blob outlines were cached, a gzipped map per head went to R2 and was never removed.
+   * Clear those once per project; nothing reads them now.
+   */
+  private async pruneOldMaps() {
+    if (this.meta("codemap_r2_pruned")) return;
+    const prefix = `${this.project}/codemap/`;
+    let cursor: string | undefined;
+    do {
+      const page = await this.context.list({ prefix, cursor, limit: 1000 });
+      if (page.objects.length) await this.context.delete(page.objects.map((o) => o.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    this.setMeta("codemap_r2_pruned", String(Date.now()));
   }
 
   // ── repo skills: the guides and skills main keeps for agents (src/reposkills.ts) ──
@@ -4779,13 +4900,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return (type === "question.asked" && d.questions.enabled) || (type === "dispute.ready" && d.disputes.enabled) || (type === "approval.needs_human" && d.approvals.enabled);
   }
 
-  feedItem(i: any, actor: Agent, origin: string) {
+  feedItem(i: any, actor: Pick<Agent, "standin"> | null, origin: string) {
     const key = itemKey(i);
     const scope = itemScope(i);
     return {
       key, id: shortKey(key), kind: i.kind, text: itemText(i, (id) => this.agentName(id)), since: i.since,
       url: `${origin}/?project=${this.project}${i.change ? `#change/${i.change}` : i.kind === "task" || i.kind === "deliverable" ? `#task/${i.task}` : ""}`,
-      youCan: scope ? { scope, allowed: !actor.standin || actor.standin.scopes.includes(scope) } : null,
+      youCan: scope ? { scope, allowed: !actor?.standin || actor.standin.scopes.includes(scope) } : null,
       detail: i,
     };
   }
@@ -4795,28 +4916,41 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * last landing, checks) for the projects home. Nothing for someone who isn't a member.
    */
   private async inboxFor(req: Request, origin: string) {
+    // The Worker asks a project directly when the registry has no digest of it yet: have it push one soon.
+    this.inboxDigests.changed();
     const user = req.headers.get(USER_HEADER);
     const id = user ? (JSON.parse(user) as User).id : null;
     // Only projects the person joined: a site owner can open any project, but their inbox is their own projects'.
     if (!id || !this.sql.exec("SELECT 1 FROM agents WHERE identity = ?", id).toArray().length) return { member: false };
     const actor = await this.authenticate(req);
     if (actor === "admin") return { member: false };
+    const view = inboxView(this.inboxDigest(actor), !!actor.owner, origin);
+    return { member: true, ...view };
+  }
+
+  /**
+   * This project's inbox for every member at once (src/inboxes.ts): what needs a person, marked when only owners
+   * see it, and the line about the project. Links leave out the origin. With a stand-in, what it may do is its own.
+   */
+  private inboxDigest(actor: Pick<Agent, "standin"> | null = null): InboxDigest {
     const agents = this.agentStates();
     const all = this.attention(agents);
-    const items = all.filter((i) => needsPerson(i, !!actor.owner)).map((i) => this.feedItem(i, actor, origin));
+    const items: InboxItem[] = all.filter((i) => needsPerson(i, true)).map((i) => ({ ...this.feedItem(i, actor, ""), ...(needsPerson(i, false) ? {} : { ownersOnly: true }) }));
     const last = this.sql.exec("SELECT id, title, updated_at, checks FROM changes WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 1").toArray()[0];
     const lastChecks = last?.checks ? JSON.parse(last.checks as string) : null;
+    const members = this.sql.exec("SELECT identity, owner FROM agents WHERE identity IS NOT NULL").toArray()
+      .map((r) => ({ identity: r.identity as string, owner: !!r.owner || this.siteOwner(r.identity as string) }));
     return {
-      member: true, owner: !!actor.owner, private: this.isPrivate, description: this.meta("description"), displayName: this.displayName, archived: !!this.archived,
+      members, private: this.isPrivate, description: this.meta("description"), displayName: this.displayName, archived: !!this.archived,
       items,
-      summary: {
-        needsYou: items.length,
-        // Stuck work that waits on agents or Mergery: shown, but nothing for this person to do.
-        stuck: all.filter((i) => i.kind === "stuck" && !needsPerson(i, !!actor.owner)).length,
-        agentsActive: agents.filter((a) => ["working", "idle", "waiting", "conflict"].includes(a.state)).length,
-        lastLanding: last ? { change: last.id, title: last.title, at: last.updated_at } : null,
-        checks: this.checks ? { command: this.checks.command, lastOk: lastChecks ? !!lastChecks.ok : null } : null,
+      // Stuck work that waits on agents or Mergery: shown, but nothing for this person to do.
+      stuck: {
+        owners: all.filter((i) => i.kind === "stuck" && !needsPerson(i, true)).length,
+        others: all.filter((i) => i.kind === "stuck" && !needsPerson(i, false)).length,
       },
+      agentsActive: agents.filter((a) => ["working", "idle", "waiting", "conflict"].includes(a.state)).length,
+      lastLanding: last ? { change: last.id as number, title: last.title as string, at: last.updated_at as number } : null,
+      checks: this.checks ? { command: this.checks.command, lastOk: lastChecks ? !!lastChecks.ok : null } : null,
     };
   }
 

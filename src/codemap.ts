@@ -5,8 +5,20 @@
 // a new agent spends on a codebase. Built with regular expressions, not a
 // parser: good enough to navigate by, and it works for any language.
 
-export interface MapSymbol { name: string; kind: "function" | "class" | "type" | "const" | "method"; line: number; exported: boolean }
+export interface MapSymbol { name: string; kind: "function" | "class" | "type" | "const" | "method"; line: number; end: number; exported: boolean }
 export interface MapFile { path: string; lang: string; lines: number; bytes: number; symbols: MapSymbol[]; imports: string[]; importedBy: string[]; words: string[] }
+/**
+ * What a file's text says, with nothing that depends on where it sits: a function of the blob (and the
+ * language its extension picks), so it can be cached by blob oid and reused at any head, in any
+ * workspace. Imports are as written; they're resolved against the paths of a map when one is assembled.
+ */
+export type Outline = Omit<MapFile, "path" | "importedBy">;
+
+/**
+ * The outline format. Bump it whenever outline() would give a different answer for the same text (a new
+ * rule, a new field): cached outlines carry it in their key, so old ones are simply never read again.
+ */
+export const OUTLINE_VERSION = 2;
 export interface CodeMap { head: string; builtAt: number; files: MapFile[]; skipped: number }
 
 const LANGS: Record<string, string> = {
@@ -58,7 +70,11 @@ const IMPORTS: RegExp[] = [
 
 /** One file's outline: its declarations and imports. */
 export function outline(path: string, text: string): Omit<MapFile, "importedBy"> {
-  const lang = langOf(path);
+  return { path, ...outlineText(langOf(path), text) };
+}
+
+/** The outline of a text in a language (see Outline). */
+export function outlineText(lang: string, text: string): Outline {
   const rules = lang === "typescript" || lang === "javascript" || lang === "vue" || lang === "svelte" ? RULES.js : RULES[lang] ?? RULES.other;
   const lines = text.split("\n");
   const symbols: MapSymbol[] = [];
@@ -72,7 +88,7 @@ export function outline(path: string, text: string): Omit<MapFile, "importedBy">
       if (!m) continue;
       const name = lang === "rust" ? m[2] : m[1];
       if (!name || KEYWORDS.has(name)) continue;
-      symbols.push({ name, kind: r.kind, line: i + 1, exported: lang === "rust" ? !!m[1] : r.exported ? r.exported(l, name) : false });
+      symbols.push({ name, kind: r.kind, line: i + 1, end: i + 1, exported: lang === "rust" ? !!m[1] : r.exported ? r.exported(l, name) : false });
       break;
     }
     if (lang === "go") { if (/^import\s*\($/.test(l)) inGoImport = true; else if (inGoImport && /^\)/.test(l)) inGoImport = false; }
@@ -83,10 +99,65 @@ export function outline(path: string, text: string): Omit<MapFile, "importedBy">
       if (m) imports.add(m[1]);
     }
   }
+  endLines(lines, symbols, lang);
   // The identifiers it uses, for search: distinct words of three characters or more.
   const words = new Set<string>();
   for (const w of text.match(/[A-Za-z_][A-Za-z0-9_]{2,40}/g) ?? []) { words.add(w); if (words.size >= 600) break; }
-  return { path, lang, lines: lines.length, bytes: text.length, symbols, imports: [...imports].slice(0, 100), words: [...words] };
+  return { lang, lines: lines.length, bytes: text.length, symbols, imports: [...imports].slice(0, 100), words: [...words] };
+}
+
+/** A line with its string literals emptied and its line comment cut, so brackets in them don't count. */
+function stripLine(l: string, lang: string): string {
+  let out = l.replace(/\\./g, "").replace(lang === "rust" ? /"[^"]*"/g : /"[^"]*"|'[^']*'|`[^`]*`/g, '""').replace(/\/\/.*$/, "");
+  if (lang === "shell" || lang === "ruby" || lang === "yaml" || lang === "toml") out = out.replace(/#.*$/, "");
+  return out;
+}
+
+const indentOf = (l: string) => l.length - l.trimStart().length;
+const blank = (l: string | undefined) => l === undefined || !l.trim();
+
+/**
+ * Where each declaration ends, so a reader can take just its lines. Brace languages: from the
+ * declaration, count brackets (strings and line comments stripped) until the body's brace closes, or a
+ * `;` ends it first. Python, and anything whose brackets never balance: up to the next declaration at the
+ * same or a shallower indent (Python: the last line indented deeper than the def). Never past that
+ * next sibling either way, so a miscount can't swallow the file.
+ */
+function endLines(lines: string[], symbols: MapSymbol[], lang: string) {
+  for (const [n, s] of symbols.entries()) {
+    const start = s.line - 1;
+    const ind = indentOf(lines[start]);
+    let limit = lines.length - 1;
+    for (const t of symbols.slice(n + 1)) if (indentOf(lines[t.line - 1]) <= ind) { limit = t.line - 2; break; }
+    let end = -1;
+    if (lang === "python") {
+      for (let i = start + 1; i <= limit; i++) {
+        if (blank(lines[i]) || /^\s*#/.test(lines[i])) continue;
+        if (indentOf(lines[i]) <= ind) break;
+        end = i;
+      }
+      if (end < 0) end = start;
+    } else if (lang !== "markdown" && lang !== "json") {
+      let depth = 0, opened = false;
+      scan: for (let i = start; i <= limit && i < start + 5000; i++) {
+        const l = lines[i].length > 400 ? "" : stripLine(lines[i], lang);
+        for (const c of l) {
+          if (c === "{" && depth === 0) opened = true;
+          if (c === "{" || c === "(" || c === "[") depth++;
+          else if (c === "}" || c === ")" || c === "]") {
+            depth--;
+            if (depth <= 0 && opened && c === "}") { end = i; break scan; }
+            if (depth < 0) { end = i; break scan; }
+          } else if (c === ";" && depth === 0 && !opened) { end = i; break scan; }
+        }
+      }
+    }
+    if (end < 0 || end > limit) {
+      end = limit;
+      while (end > start && blank(lines[end])) end--;
+    }
+    s.end = end + 1;
+  }
 }
 
 /** A relative import as a repository path, when it names a file in the map. */
@@ -106,13 +177,15 @@ export function resolveImport(from: string, spec: string, paths: Set<string>): s
 }
 
 export function buildMap(head: string, files: { path: string; text: string }[], skipped = 0): CodeMap {
-  const outs = files.map((f) => outline(f.path, f.text));
-  const paths = new Set(outs.map((o) => o.path));
+  return assembleMap(head, files.map((f) => ({ path: f.path, outline: outlineText(langOf(f.path), f.text) })), skipped);
+}
+
+/** A map from outlines already made (cached by blob): imports resolved against these paths, and who imports each file. Milliseconds. */
+export function assembleMap(head: string, entries: { path: string; outline: Outline }[], skipped = 0): CodeMap {
+  const paths = new Set(entries.map((e) => e.path));
+  const outs = entries.map((e) => ({ path: e.path, ...e.outline, imports: e.outline.imports.map((spec) => resolveImport(e.path, spec, paths) ?? spec) }));
   const importedBy = new Map<string, Set<string>>();
-  for (const o of outs) {
-    o.imports = o.imports.map((spec) => resolveImport(o.path, spec, paths) ?? spec);
-    for (const i of o.imports) if (paths.has(i)) { const s = importedBy.get(i) ?? new Set(); s.add(o.path); importedBy.set(i, s); }
-  }
+  for (const o of outs) for (const i of o.imports) if (paths.has(i)) { const s = importedBy.get(i) ?? new Set(); s.add(o.path); importedBy.set(i, s); }
   return { head, builtAt: Date.now(), skipped, files: outs.map((o) => ({ ...o, importedBy: [...(importedBy.get(o.path) ?? [])].sort() })) };
 }
 
@@ -147,7 +220,7 @@ export function searchMap(map: CodeMap, query: string, limit = 15) {
 
 /** Where a symbol is declared, and the files that use it. */
 export function findSymbol(map: CodeMap, name: string) {
-  const defs = map.files.flatMap((f) => f.symbols.filter((s) => s.name === name).map((s) => ({ path: f.path, line: s.line, kind: s.kind, exported: s.exported })));
+  const defs = map.files.flatMap((f) => f.symbols.filter((s) => s.name === name).map((s) => ({ path: f.path, line: s.line, end: s.end, kind: s.kind, exported: s.exported })));
   const defPaths = new Set(defs.map((d) => d.path));
   const usedIn = map.files.filter((f) => !defPaths.has(f.path) && f.words.includes(name)).map((f) => ({ path: f.path, imports: f.imports.filter((i) => defPaths.has(i)) }));
   usedIn.sort((a, b) => b.imports.length - a.imports.length || a.path.localeCompare(b.path));
