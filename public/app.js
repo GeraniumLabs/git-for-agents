@@ -21,6 +21,9 @@ const showNewProject = (...a) => page("newproject").then((m) => m.showNewProject
 const showSkill = (...a) => page("connect").then((m) => m.showSkill(...a));
 const showWork = (...a) => page("work").then((m) => m.showWork(...a));
 
+/** A join code made on the page before this one, waiting to be shown (showNewJoinCode). */
+const newJoinWaiting = () => { try { return !!sessionStorage.getItem("loom-new-join"); } catch { return false; } };
+
 // ── light / dark / follow the system ─────────────────────────────────────
 const THEMES = { auto: ["◐", "Theme: follows your system"], light: ["☀", "Theme: light"], dark: ["☾", "Theme: dark"] };
 function applyTheme(t) {
@@ -104,7 +107,8 @@ async function boot() {
   // it's known to exist, so a typo never lands there.
   if (!projects.some((p) => p.name === S.project)) { projects.push({ name: S.project }); fillPicker(); }
   connect();
-  signIn().then(() => { showNewJoinCode(); routeDialogs(); });
+  // Connect an agent's code (and what it imports) loads only when a join code made on the last page is waiting.
+  signIn().then(() => { if (newJoinWaiting()) showNewJoinCode(); routeDialogs(); });
   renderTour(projects, showcase);
 }
 
