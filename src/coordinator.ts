@@ -29,7 +29,8 @@ import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
 import { searchWords } from "./search";
 import { needsPerson } from "./notify";
 import { foldReviewAsks, type ReviewAskRow } from "./reviewasks";
-import { MAX_FILE_BYTES, SKIP, buildMap, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
+import { MAX_FILE_BYTES, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
+import { CODEMAP_TABLES, CodeMapCache, type BuildStats } from "./codemapcache";
 import { ask, factoryReport, reportSources, stepSources, SUMMARY_QUESTION, type Report, type ReportChange, type ReportTrace, type Source } from "./analysis";
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
@@ -44,7 +45,8 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, openMain, readCommits, readFiles, remote, remoteUrl, repoFor, seed, token } from "./coordinator/git";
-import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents } from "./coordinator/merge";
+import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents, type Landed, type Staged } from "./coordinator/merge";
+import { endFlow, flowAfter, flowChecks, flowFold, flowIds, flowLand, flowsOn, startFlow, watchFlow } from "./coordinator/mergeflow";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
@@ -408,6 +410,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ${PERSONAL_TABLES}
       ${READ_CACHE_TABLE}
       ${EFFECTS_SCHEMA}
+      ${CODEMAP_TABLES}
       ${TOOL_USAGE_TABLE}
       ${INBOX_TABLES}
       CREATE TABLE IF NOT EXISTS threads (
@@ -831,6 +834,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // Stand-ins hear about it after the deputy had its chance to handle it.
       this.ctx.waitUntil(this.delegateOn(event).catch((err) => console.error("delegate", err)).finally(() => NEEDS_PERSON.has(type) && this.notifySoon()));
     } else if (NEEDS_PERSON.has(type)) this.notifySoon();
+    // Main moved: bring the code map up to the new head now (only the landed files are parsed), so the
+    // next agent's code_map / search_code / find_symbol doesn't wait for it. A batch emits one per change;
+    // they share one build.
+    if (type === "change.merged") this.ctx.waitUntil(this.codeMap().then(() => this.pruneOldMaps()).catch((err) => console.error("code map", err)));
     hooksSoon(this);
     return event;
   }
@@ -1441,11 +1448,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "usage" && b === "tools") return json(this.toolUsage.summary(Number(url.searchParams.get("days") ?? 30) || 30));
       if (a === "files") return this.metered(req, a, b, url.searchParams, await readFiles(this, url.searchParams));
       if (a === "codemap") {
-        const map = await this.codeMap();
+        const change = Number(url.searchParams.get("change") ?? "") || null;
+        const map = await this.codeMap(change);
+        if (b === "status") return json({ head: map.head, files: map.files.length, lastBuild: this.lastMapBuild, cache: this.codeMaps.size() });
         if (b === "search") return this.metered(req, a, b, url.searchParams, { head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
         if (b === "symbol") return this.metered(req, a, b, url.searchParams, { head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
         const view = mapView(map, url.searchParams.get("path") ?? "", url.searchParams.get("detail") === "1");
-        return this.metered(req, a, b, url.searchParams, { ...view, notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
+        return this.metered(req, a, b, url.searchParams, { ...view, ...(change ? { change } : {}), notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
       }
       if (a === "skills" && !b) {
         const index = await this.skillIndex();
@@ -2702,6 +2711,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** Backs the alarm off when a deadline stays due alarm after alarm (src/alarmbreaker.ts). */
   private breaker = newBreaker();
 
+  // The merge queue's Workflow calls these, one per step (src/mergeflow.ts, src/coordinator/mergeflow.ts).
+  // Each answers null for a run that isn't this project's current merge, so an old instance run again does nothing.
+  async mergeFlowFold(run: string, ids: number[]): Promise<Staged | null> { return flowFold(this, run, ids); }
+  async mergeFlowChecks(staged: Staged): Promise<Staged | null> { return flowChecks(this, staged); }
+  async mergeFlowLand(staged: Staged): Promise<Landed[] | null> { return flowLand(this, staged); }
+  async mergeFlowAfter(run: string, landed: Landed[]): Promise<void> { return flowAfter(this, run, landed); }
+  async mergeFlowEnd(run: string, failed?: string): Promise<void> { return endFlow(this, run, failed); }
+
   async alarm() {
     const alarmStarted = Date.now();
     const nextDeadline = Math.min(sweepReviewRequests(this) ?? Infinity, sweepQuestions(this) ?? Infinity, sweepAgentReviews(this) ?? Infinity, sweepAgentEvals(this) ?? Infinity, this.releaseQuietTasks() ?? Infinity);
@@ -2714,6 +2731,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Work that stopped moving needs no event to need a person, or a runner.
     this.notifySoon();
     hooksSoon(this);
+    // A merge running as a Workflow holds the queue until its last step ends it (or watchFlow finds it gone).
+    const flowing = await watchFlow(this).catch((e) => { console.error("merge workflow watch", e); return true; });
     // Nothing is merging in this object right now (or the lock outlived the alarm limit), so a change still "merging" was cut off: finish it from main.
     if (!isMergeLockActive(this.mergingSince)) {
       this.mergingSince = null;
@@ -2728,7 +2747,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const passStarted = Date.now();
     this.mergingSince = passStarted;
     try {
-      for (;;) {
+      for (;!flowing;) {
         // Another batch could run past the alarm's limit: leave it to the next alarm, which the
         // retry below arms right away, so each batch with checks gets a whole pass to itself.
         if (this.checks && Date.now() - passStarted > 60_000) break;
@@ -2744,6 +2763,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const batch = alone ? [alone] : ids;
         const due = this.checks ? holdOverBudget(this, batch) : batch;
         if (!due.length) continue;
+        // As a Workflow: this pass only starts it, and its last step brings the alarm back for the next batch.
+        if (flowsOn(this) && (await startFlow(this, due))) break;
         this.mergeDeadline = Date.now() + MERGE_PASS_MS;
         try {
           await mergeBatch(this, due);
@@ -2766,7 +2787,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // whose task waits on another task isn't due until that one merges, and
     // the merge that unblocks it picks it up in the loop above. Counting it
     // here re-armed the alarm every 100ms for as long as the wait lasted.
-    const retry = this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
+    // While a Workflow merge runs, queued changes wait for its end, which arms the alarm: counting them here
+    // would bring the alarm back every second for nothing.
+    const retry = this.meta("merge_flow") ? null : this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
       WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))`).one().t as number | null;
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
@@ -3756,33 +3779,67 @@ export class ProjectCoordinator extends DurableObject<Env> {
   // ── the code map: main's files, declarations and imports, without reading them ──
 
   private mapCache: CodeMap | null = null;
-  private mapBuilding: Promise<CodeMap> | null = null;
+  private mapBuilding = new Map<string, Promise<CodeMap>>();
+  private mapStore: CodeMapCache | null = null;
+  /** What the last map build did (walked the tree? parsed how many blobs?), for tests and the status route. */
+  lastMapBuild: (BuildStats & { head: string; ms: number }) | null = null;
 
-  /** The code map of main as it is now: from memory, then R2, else built (once at a time) and saved for this head. */
-  private async codeMap(): Promise<CodeMap> {
-    const head = this.meta("main_head") ?? "";
-    if (this.mapCache?.head === head) return this.mapCache;
-    if (this.mapBuilding) return this.mapBuilding;
-    this.mapBuilding = (async () => {
-      const key = `${this.project}/codemap/${head || "empty"}.json.gz`;
-      const saved = await this.context.get(key);
-      if (saved) return JSON.parse(await gunzip(new Uint8Array(await saved.arrayBuffer()))) as CodeMap;
-      const w = await openMain(this, "read");
-      const at = await w.head();
-      const files: { path: string; text: string }[] = [];
-      let skipped = 0;
-      for (const [path, { oid }] of await w.flatten(at)) {
-        if (SKIP.test(path) || files.length >= 5000) { skipped++; continue; }
-        const bytes = await w.readBytes(oid);
-        if (bytes.byteLength > MAX_FILE_BYTES || bytes.subarray(0, 8000).includes(0)) { skipped++; continue; }
-        files.push({ path, text: new TextDecoder().decode(bytes) });
-      }
-      const map = buildMap(at ?? "", files, skipped);
-      await this.context.put(key, await gzip(JSON.stringify(map)));
+  get codeMaps(): CodeMapCache {
+    return (this.mapStore ??= new CodeMapCache(this.sql));
+  }
+
+  /**
+   * The code map of main at its head, or of a change (its workspace's head, or main at the commit that
+   * landed it). Built incrementally (src/codemapcache.ts): outlines are cached by blob, so only blobs no
+   * map has seen are read; main's is built right after a landing (see emit), so agents don't wait on it.
+   */
+  async codeMap(changeId?: number | null): Promise<CodeMap> {
+    let head: string, open: () => Promise<Workspace>;
+    if (changeId) {
+      const { repo, at } = repoFor(this, { change: changeId });
+      head = at ?? (await this.headOf(repo)) ?? "";
+      if (!head) throw new HttpError(503, `couldn't read the head of ${repo}; try again`);
+      open = async () => Workspace.open(remote(this, repo, await token(this, repo, "read")), "main", seed(this), MERGE_HISTORY);
+    } else {
+      head = this.meta("main_head") ?? "";
+      if (this.mapCache?.head === head) return this.mapCache;
+      open = () => openMain(this, "read");
+    }
+    const key = head || "empty";
+    const building = this.mapBuilding.get(key);
+    if (building) return building;
+    const job = (async () => {
+      const t0 = Date.now();
+      let w: Workspace | null = null;
+      const ws = async () => (w ??= await open());
+      const { map, stats } = await this.codeMaps.build(key, {
+        flatten: async () => { const x = await ws(); return x.flatten(head || (await x.head())); },
+        read: async (oid) => (await ws()).readBytes(oid),
+      });
+      this.lastMapBuild = { ...stats, head: key, ms: Date.now() - t0 };
       return map;
-    })().finally(() => { this.mapBuilding = null; });
-    this.mapCache = await this.mapBuilding;
-    return this.mapCache;
+    })().finally(() => this.mapBuilding.delete(key));
+    this.mapBuilding.set(key, job);
+    const map = await job;
+    // Main may have moved while this was built: keep it only if it's still main.
+    if (!changeId && (this.meta("main_head") ?? "") === head) this.mapCache = map;
+    return map;
+  }
+
+  /**
+   * Before blob outlines were cached, a gzipped map per head went to R2 and was never removed.
+   * Clear those once per project; nothing reads them now.
+   */
+  private async pruneOldMaps() {
+    if (this.meta("codemap_r2_pruned")) return;
+    const prefix = `${this.project}/codemap/`;
+    let cursor: string | undefined;
+    do {
+      const page = await this.context.list({ prefix, cursor, limit: 1000 });
+      if (page.objects.length) await this.context.delete(page.objects.map((o) => o.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    this.setMeta("codemap_r2_pruned", String(Date.now()));
   }
 
   // ── repo skills: the guides and skills main keeps for agents (src/reposkills.ts) ──
@@ -5328,7 +5385,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // settles a cut-off one MERGE_STALL_MS after that. Listed (and emailed) only once both have had their chance;
     // at MERGE_STALL_MS a change still in its checks, or one about to be reconciled, went out as "stuck" (Dec 23:
     // #87's email went out a second after the queue had already recorded it as merged).
+    const flowHolds = flowIds(this);
     for (const r of this.sql.exec("SELECT id, updated_at FROM changes WHERE status = 'merging' AND updated_at < ?", now - MERGE_LOCK_MS - MERGE_STALL_MS).toArray()) {
+      // A Workflow merge has no 15-minute limit (long checks), and watchFlow settles one that died.
+      if (flowHolds.has(r.id as number)) continue;
       items.push({ kind: "stuck", reason: "merge cut off partway", detail: `#${r.id}`, change: r.id, since: r.updated_at, action: "merge", forYou: true, owners: true, todo: "Check main and finish it, or withdraw it from the queue." });
     }
     const rank: Record<string, number> = { dispute: 0, question: 1, approval: 2, brief: 2, review: 2, task: 2, stuck: 3 };

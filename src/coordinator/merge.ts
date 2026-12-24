@@ -10,9 +10,10 @@ import type { Coord } from "./context";
 import { mainRemote, openMain, remote, seed, token } from "./git";
 import { mirrorSoon, serialTags, syncTags, tagsPending } from "./mirror";
 import { learn } from "./reviews";
-import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS } from "./shared";
+import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS, randomId } from "./shared";
 import { endTeam } from "./teams";
 import { checkBatch, writeGitNotes } from "./checks";
+import { flowIds } from "./mergeflow";
 import { isTest } from "../brief";
 import { type FileChange, type FileConflict, MERGE_HISTORY, type Remote, WS_DEPTH, Workspace } from "../gitops";
 import { MERGE_ATTEMPTS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay } from "../mergelock";
@@ -32,6 +33,33 @@ export async function enqueue(co: Coord, id: number) {
   await co.setAlarm(Date.now());
 }
 
+/** One change folded into a merge: main before it, and the commit that brings it in. */
+export type Folded = { id: number; before: string; commit: string };
+
+/**
+ * A merge between steps: main when it started, the tip with every change
+ * folded in, and the changes in it. When the merge runs as a Workflow
+ * (./mergeflow.ts) each step is its own call, and the object can be reset
+ * between them, so the tip's commits wait on `branch`, a short-lived branch of
+ * main's repository, instead of in this object's memory.
+ */
+export type Staged = { run: string; main: string; tip: string; branch: string | null; landed: Folded[] };
+
+/** A change that reached main: its version and the files it changed, for what follows a landing. */
+export type Landed = Folded & { version: number; files: FileChange[] };
+
+/** The first step of a merge: the changes are merging from here on, and the queue says so. */
+export async function startMerge(co: Coord, ids: number[]) {
+  const t = Date.now();
+  for (const id of ids) {
+    co.sql.exec("UPDATE changes SET status = 'merging', updated_at = ? WHERE id = ?", t, id);
+    co.emit("merge.started", { change: id, task: co.change(id).task_id, data: { batch: ids.length } });
+  }
+  // If this object is cut off mid-merge (after main moved, say), nothing would ever finish these:
+  // come back and reconcile them with main.
+  await co.armAlarm(t + MERGE_STALL_MS + 10_000);
+}
+
 /**
  * Merge a batch of queued changes into main in one pass: fetch main once,
  * fold each change in on top of the previous one (a commit per change, so
@@ -39,28 +67,87 @@ export async function enqueue(co: Coord, id: number) {
  * main or with an earlier change in the batch is routed back to its agent;
  * the rest still land. With many agents this is what keeps the queue moving:
  * the cost of a pass is mostly fetching and pushing main.
+ *
+ * This runs the steps one after another in this call, the way the queue
+ * merged before Workflows, and is what a server without the MERGE_FLOW binding
+ * still does. With the binding, ./mergeflow.ts runs the same steps as a
+ * Workflow, one call each.
  */
 export async function mergeBatch(co: Coord, ids: number[]) {
+  await startMerge(co, ids);
+  const run = { w: null as Workspace | null };
+  const folded = await foldMerge(co, `inline-${Date.now().toString(36)}`, ids, run);
+  if (!folded) return;
+  const checked = await checkMerge(co, folded, run);
+  if (!checked) return;
+  const landed = await landMerge(co, checked, run);
+  if (landed) await afterMerge(co, landed);
+}
+
+/**
+ * Main, for a step of a merge: the workspace an inline merge carries from step
+ * to step, or a fresh one that picks up the staged tip from its branch.
+ */
+async function openStaged(co: Coord, staged: Staged | null, carry?: { w: Workspace | null }): Promise<{ w: Workspace; mainW: Remote }> {
+  const mainW = await mainRemote(co, "write");
+  if (carry?.w) return { w: carry.w, mainW };
+  const w = await openMain(co, "write", mainW, MERGE_HISTORY);
+  if (staged?.branch) await w.fetchFrom("staged", mainW, staged.branch, MERGE_HISTORY);
+  if (carry) carry.w = w;
+  return { w, mainW };
+}
+
+/**
+ * Put the tip on a new branch for the next step (a Workflow's). Each step gets
+ * its own branch name because a push only fast-forwards, and checks may
+ * rebuild the tip from fewer changes. The branch before it stays: a step run
+ * again after a cut-off starts from its input, which names that one. The
+ * merge's last step drops them all (endFlow in ./mergeflow.ts).
+ */
+async function stage(co: Coord, w: Workspace, mainW: Remote, staged: Staged, step: string): Promise<Staged> {
+  if (staged.tip === staged.main) return { ...staged, branch: null };
+  // Random too: a step run again after a cut-off can't push a new start over the branch its first try left.
+  const branch = `mergery-merge/${staged.run}-${step}-${randomId(3)}`;
+  await w.pushBranch(mainW, staged.tip, branch, staged.main);
+  return { ...staged, branch };
+}
+
+/**
+ * The changes of a staged merge, as rows, when every one of them is still
+ * merging. If one left partway (withdrawn, say), the tip still holds its
+ * commit, so none of them may land from it: the rest go back in the queue,
+ * without counting it against them, and the next pass merges them again.
+ */
+function allMerging(co: Coord, landed: Folded[]): { ch: any; before: string; commit: string }[] | null {
+  const rows = landed.map((l) => ({ ...l, ch: co.change(l.id) }));
+  const live = rows.filter((l) => l.ch.status === "merging");
+  if (live.length === rows.length) return rows;
+  for (const { ch } of live) co.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), ch.id);
+  return null;
+}
+
+/**
+ * Fold each change into main, one merge commit per change. A change whose
+ * workspace moved after approval goes back to review, and a conflict back to
+ * its author; the rest go on. Null when nothing is left to land or the step
+ * failed for the queue's own reasons (already counted and requeued).
+ */
+export async function foldMerge(co: Coord, run: string, ids: number[], carry?: { w: Workspace | null }): Promise<Staged | null> {
   const now = () => Date.now();
-  for (const id of ids) {
-    co.sql.exec("UPDATE changes SET status = 'merging', updated_at = ? WHERE id = ?", now(), id);
-    co.emit("merge.started", { change: id, task: co.change(id).task_id, data: { batch: ids.length } });
-  }
-  // If this object is cut off mid-merge (after main moved, say), nothing would ever finish these:
-  // come back and reconcile them with main.
-  await co.armAlarm(now() + MERGE_STALL_MS + 10_000);
-  let landed: { ch: any; before: string; commit: string }[] = [];
   let w: Workspace, mainW: Remote, main: string;
   try {
-    mainW = await mainRemote(co, "write");
-    w = await openMain(co, "write", mainW, MERGE_HISTORY);
+    ({ w, mainW } = await openStaged(co, null, carry));
     main = (await w.head())!;
   } catch (e: any) {
-    return retryMerge(co, ids, e);
+    await retryMerge(co, ids, e);
+    return null;
   }
+  const landed: Folded[] = [];
   let tip = main;
   for (const id of ids) {
     const ch = co.change(id);
+    // A step that ran again after a reset: what it already sent back stays sent back.
+    if (ch.status !== "merging") continue;
     try {
       const head = await w.fetchFrom(`ws${id}`, remote(co, ch.workspace, await token(co, ch.workspace, "read")), "main", WS_DEPTH);
       if (head !== ch.head) {
@@ -78,39 +165,138 @@ export async function mergeBatch(co: Coord, ids: number[]) {
         if (!result.tree) { recordConflict(co, ch, result.conflicts); continue; }
         commit = await w.commit(result.tree, [tip, head], mergeMessage(co, ch), MERGE_IDENTITY);
       }
-      landed.push({ ch, before: tip, commit });
+      landed.push({ id, before: tip, commit });
       tip = commit;
     } catch (e: any) {
       await retryMerge(co, [id], e);
     }
   }
-  if (!landed.length) return;
-  if (co.checks && tip !== main) {
-    try {
-      ({ landed, tip } = await checkBatch(co, w, main, landed));
-    } catch (e: any) {
-      // The runner itself failed (not the tests): try again shortly.
-      return retryMerge(co, landed.map((l) => l.ch.id), e);
-    }
-    if (!landed.length) return;
-  }
+  if (!landed.length) return null;
+  const staged: Staged = { run, main, tip, branch: null, landed };
+  if (carry) return staged;
   try {
-    if (tip !== main) await w.push(mainW, tip);
+    return await stage(co, w, mainW, staged, "fold");
   } catch (e: any) {
-    return retryMerge(co, landed.map((l) => l.ch.id), e);
+    await retryMerge(co, landed.map((l) => l.id), e);
+    return null;
+  }
+}
+
+/**
+ * Run the project's checks on the folded tip. A batch that fails is tried one
+ * change at a time, and only the changes that pass go on (./checks.ts,
+ * checkBatch). Projects without checks pass straight through.
+ */
+export async function checkMerge(co: Coord, staged: Staged, carry?: { w: Workspace | null }, deadline?: number): Promise<Staged | null> {
+  if (!co.checks || staged.tip === staged.main) return staged;
+  const ids = staged.landed.map((l) => l.id);
+  let w: Workspace, mainW: Remote;
+  try {
+    ({ w, mainW } = await openStaged(co, staged, carry));
+  } catch (e: any) {
+    await retryMerge(co, ids, e);
+    return null;
+  }
+  const live = allMerging(co, staged.landed);
+  if (!live) return null;
+  let result: { landed: { ch: any; before: string; commit: string }[]; tip: string };
+  if (deadline) co.mergeDeadline = deadline;
+  try {
+    result = await checkBatch(co, w, staged.main, live);
+  } catch (e: any) {
+    // The runner itself failed (not the tests): try again shortly.
+    await retryMerge(co, live.map((l) => l.ch.id as number), e);
+    return null;
+  } finally {
+    if (deadline) co.mergeDeadline = null;
+  }
+  if (!result.landed.length) return null;
+  const checked: Staged = { ...staged, tip: result.tip, landed: result.landed.map(({ ch, before, commit }) => ({ id: ch.id as number, before, commit })) };
+  if (carry || checked.tip === staged.tip) return checked;
+  try {
+    return await stage(co, w, mainW, checked, "checks");
+  } catch (e: any) {
+    await retryMerge(co, checked.landed.map((l) => l.id), e);
+    return null;
+  }
+}
+
+/**
+ * Push the tip to main and record every change in it as merged, in one
+ * synchronous step after the push. Safe to run again: when main already has
+ * the tip (the push went through and the object was reset before it could
+ * answer), it records without pushing, and changes already recorded are
+ * returned as they were.
+ */
+export async function landMerge(co: Coord, staged: Staged, carry?: { w: Workspace | null }): Promise<Landed[] | null> {
+  const ids = staged.landed.map((l) => l.id);
+  const recorded = staged.landed.map((l) => co.change(l.id));
+  if (recorded.every((ch) => ch.status === "merged")) {
+    // Recorded by an earlier run of this step, whose answer was lost: hand on what it recorded. Main has the
+    // tip by now (and the staged branch may be gone).
+    const w = await openStaged(co, { ...staged, branch: null }, carry).then((o) => o.w).catch(() => null);
+    return Promise.all(staged.landed.map(async (l, n) => ({ ...l, version: recorded[n].merged_version as number,
+      files: (await w?.changes(l.before, l.commit).catch(() => null)) ?? (recorded[n].files as FileChange[]) })));
+  }
+  let w: Workspace, mainW: Remote;
+  try {
+    ({ w, mainW } = await openStaged(co, staged, carry));
+  } catch (e: any) {
+    await retryMerge(co, ids, e);
+    return null;
+  }
+  const live = allMerging(co, staged.landed);
+  if (!live) return null;
+  try {
+    const head = (await w.head())!;
+    const pushed = head === staged.tip || (staged.tip !== staged.main && head !== staged.main && (await w.isAncestor(staged.tip, head)));
+    if (!pushed && staged.tip !== staged.main) await w.push(mainW, staged.tip);
+  } catch (e: any) {
+    await retryMerge(co, live.map((l) => l.ch.id as number), e);
+    return null;
   }
   // Main has moved: record every landed change before anything else can go wrong. Files and the
   // rest come after, so a cut-off here leaves records that say merged, not "merging" forever.
   let version = co.mainVersion;
-  const versions = landed.map(({ before, commit }) => (commit !== before ? ++version : version));
-  for (const [n, { ch, before, commit }] of landed.entries()) markMerged(co, ch, before, commit, versions[n], true);
-  for (const [n, { ch, before, commit }] of landed.entries()) {
-    const files = await w.changes(before, commit);
-    const unreviewed = co.skipsReview(ch.files) && !co.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? LIMIT 1", ch.id).toArray().length;
-    await afterMerged(co, ch, commit, versions[n], files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
+  const versions = live.map(({ before, commit }) => (commit !== before ? ++version : version));
+  for (const [n, { ch, before, commit }] of live.entries()) markMerged(co, ch, before, commit, versions[n], true);
+  if (staged.branch) {
+    const branch = staged.branch;
+    co.waitUntil(w.deleteBranch(mainW, branch).catch((e) => console.error("merge branch", branch, e)));
+  }
+  const out: Landed[] = [];
+  for (const [n, { ch, before, commit }] of live.entries()) {
+    out.push({ id: ch.id as number, before, commit, version: versions[n], files: await w.changes(before, commit).catch(() => ch.files as FileChange[]) });
+  }
+  return out;
+}
+
+/**
+ * What follows the landings of one merge: each change's afterMerged, and git
+ * notes on main. With a run (a Workflow's), a change is recorded as done once
+ * its afterMerged has finished, so a reset partway reruns it on the step's
+ * retry: at least once, never skipped (a repeat costs a second change.merged
+ * event, not a lost unblock). One that throws is logged and recorded: a
+ * retry would only throw again, after repeating what came before the throw.
+ * The merge's last step clears the record (endFlow in ./mergeflow.ts).
+ */
+export async function afterMerge(co: Coord, landed: Landed[], run?: string) {
+  const key = run ? `merge_after:${run}` : null;
+  const done = new Set<number>(key ? JSON.parse(co.meta(key) ?? "[]") : []);
+  for (const { id, commit, version, files } of landed) {
+    if (done.has(id)) continue;
+    const ch = co.change(id);
+    const unreviewed = co.skipsReview(ch.files) && !co.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? LIMIT 1", id).toArray().length;
+    try {
+      await afterMerged(co, ch, commit, version, files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
+    } catch (e) {
+      if (!key) throw e;
+      console.error(`after the merge of #${id}`, e);
+    }
+    if (key) { done.add(id); co.setMeta(key, JSON.stringify([...done])); }
   }
   // Why each change landed travels with the repository, as git notes on main.
-  const notes = landed.filter((l) => l.commit !== l.before).map(({ ch, commit }) => ({ id: ch.id as number, oid: commit }));
+  const notes = landed.filter((l) => l.commit !== l.before).map(({ id, commit }) => ({ id, oid: commit }));
   co.notesChain = co.notesChain.then(() => writeGitNotes(co, notes)).catch((e) => console.error("git notes", e));
   co.waitUntil(co.notesChain);
 }
@@ -199,7 +385,7 @@ export async function reconcileMerging(co: Coord, only?: number[], by?: Agent): 
   const tip = (await w.head())!;
   for (const r of rows) {
     const ch = co.change(r.id as number);
-    if (ch.status === "merging" && isMergeLockActive(co.mergingSince)) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
+    if (ch.status === "merging" && (isMergeLockActive(co.mergingSince) || flowIds(co).has(ch.id))) { out.push({ id: ch.id, outcome: "a merge is running right now; check again in a minute" }); continue; }
     let onMain = false;
     // A change cut off after main moved landed in the last few commits: look that far back, not through
     // all of history, which is what a "no" (the usual answer) would otherwise fetch.

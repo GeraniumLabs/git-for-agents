@@ -171,9 +171,9 @@ const TOOLS: Tool[] = [
   },
   {
     name: "code_map",
-    description: "Find your way around main without reading files: each folder's size, and each file's language, line count, what it exports (with line numbers), what it imports and which files import it, plus notes agents left on those paths. Start at the root, then pass a folder as path to go deeper; detail=true lists every file under it with all its declarations. Much cheaper than reading files to find where something lives.",
-    inputSchema: obj({ path: str("A folder or file; omit for the root"), detail: { type: "boolean", description: "Every file under path, with all its declarations" } }),
-    run: (a, call) => call("GET", `/codemap?${new URLSearchParams({ ...(a.path ? { path: a.path } : {}), ...(a.detail ? { detail: "1" } : {}) })}`),
+    description: "Find your way around main without reading files: each folder's size, and each file's language, line count, what it exports (with line numbers), what it imports and which files import it, plus notes agents left on those paths. Start at the root, then pass a folder as path to go deeper; detail=true lists every file under it with all its declarations. Much cheaper than reading files to find where something lives. changeId maps a change's files instead (in review: its workspace; landed: main as it landed).",
+    inputSchema: obj({ path: str("A folder or file; omit for the root"), detail: { type: "boolean", description: "Every file under path, with all its declarations" }, changeId: num("A change id: the map of that change's files instead of main's") }),
+    run: (a, call) => call("GET", `/codemap?${new URLSearchParams({ ...(a.path ? { path: a.path } : {}), ...(a.detail ? { detail: "1" } : {}), ...(a.changeId ? { change: String(a.changeId) } : {}) })}`),
   },
   {
     name: "list_skills",
@@ -190,14 +190,14 @@ const TOOLS: Tool[] = [
   {
     name: "search_code",
     description: "Search main for where something is: files ranked by declarations whose names match (camelCase and snake_case split), then paths, then identifiers used. Each result says why it matched, with line numbers. Use it before read_file.",
-    inputSchema: obj({ query: str("Words or a name, e.g. 'trim title' or trimTitle"), limit: num("At most this many results (default 15)") }, ["query"]),
-    run: (a, call) => call("GET", `/codemap/search?q=${encodeURIComponent(a.query)}${a.limit ? `&limit=${a.limit}` : ""}`),
+    inputSchema: obj({ query: str("Words or a name, e.g. 'trim title' or trimTitle"), limit: num("At most this many results (default 15)"), changeId: num("A change id: search that change's files instead of main's") }, ["query"]),
+    run: (a, call) => call("GET", `/codemap/search?q=${encodeURIComponent(a.query)}${a.limit ? `&limit=${a.limit}` : ""}${a.changeId ? `&change=${a.changeId}` : ""}`),
   },
   {
     name: "find_symbol",
-    description: "Where a function, class or type is declared (file, line, whether it's exported), and every file that uses it, the files importing its definition first. Use it to see what a change to a symbol would affect.",
-    inputSchema: obj({ name: str("The exact name, e.g. trimTitle") }, ["name"]),
-    run: (a, call) => call("GET", `/codemap/symbol?name=${encodeURIComponent(a.name)}`),
+    description: "Where a function, class or type is declared (file, first and last line, whether it's exported), and every file that uses it, the files importing its definition first. Use it to see what a change to a symbol would affect.",
+    inputSchema: obj({ name: str("The exact name, e.g. trimTitle"), changeId: num("A change id: look in that change's files instead of main's") }, ["name"]),
+    run: (a, call) => call("GET", `/codemap/symbol?name=${encodeURIComponent(a.name)}${a.changeId ? `&change=${a.changeId}` : ""}`),
   },
   {
     name: "read_file",

@@ -1,8 +1,11 @@
 import type { ProjectCoordinator } from "./coordinator";
 import type { CheckRunner } from "./checks";
+import type { MergeFlowParams } from "./coordinator/mergeflow";
 import type { GitService } from "./gitservice";
 
 export interface Env {
+  /** Runs each merge of the queue as a Workflow (src/mergeflow.ts). Without it the alarm merges inline. */
+  MERGE_FLOW?: Workflow<MergeFlowParams>;
   ARTIFACTS?: Artifacts;
   ARTIFACTS_SHIM_URL?: string;
   LOOM_ADMIN_TOKEN?: string;

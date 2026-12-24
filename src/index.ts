@@ -22,6 +22,7 @@ import { type EffectMessage, type EffectReport, consumeDeadEffects, consumeEffec
 import { INBOX_REFRESH_MS, inboxView, type InboxDigest } from "./inboxes";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
+export { MergeFlow } from "./mergeflow";
 export { GitService } from "./gitservice";
 
 const PROJECT_NAME = /^[a-z0-9][a-z0-9-]{1,40}$/;
