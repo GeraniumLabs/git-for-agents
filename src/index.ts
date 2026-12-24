@@ -7,6 +7,7 @@ import { eventsEnabled, projectOfWorkspace, pushOf } from "./events";
 import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
 import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
+import { TOOL_HEADER } from "./toolusage";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
 import { aliasPath, upstreamRequest } from "./gitalias";
 import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
@@ -833,7 +834,7 @@ export default {
         // The last response's unacknowledged directives, shown with the tool's result.
         let directives: { seq: number; from: string; body: string }[] = [];
         const project = fixed ?? chosen!;
-        const call = async (method: string, p: string, body?: unknown) => {
+        const call: ((method: string, p: string, body?: unknown) => Promise<any>) & { tool?: string } = async (method: string, p: string, body?: unknown) => {
           const who = as ?? named;
           if (!PROJECT_NAME.test(project) || !(await locate(env, project)).exists) throw new Error(`no project ${project}${grant ? "; list_projects shows yours" : ""}`);
           const headers: Record<string, string> = { "content-type": "application/json" };
@@ -844,6 +845,7 @@ export default {
             headers.authorization = auth;
             if (who) headers[AGENT_HEADER] = who;
           }
+          if (call.tool) headers[TOOL_HEADER] = call.tool;
           const res = await (await coordinator(env, project)).fetch(`https://do${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
           const pending = res.headers.get(DIRECTIVES_HEADER);
           directives = pending ? JSON.parse(decodeURIComponent(pending)) : [];
