@@ -22,3 +22,19 @@ export class HttpError extends Error {
 }
 
 export const json = (data: unknown, status = 200) => Response.json(data, { status });
+
+/** Where agents find their own session log, said wherever Mergery asks for one. */
+export const TRACE_LOG_PLACES = "Claude Code: the newest .jsonl in ~/.claude/projects/<your working directory with / as ->/ (ls -t ~/.claude/projects/*/*.jsonl | head -1). Codex: the newest file under ~/.codex/sessions/. OpenCode: opencode export <session id> > session.json.";
+
+/** A session trace that hasn't been replaced by a later version or removed. */
+export const LIVE_TRACE = "superseded_by IS NULL AND removed_at IS NULL";
+
+export async function sha256(s: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function randomId(bytes = 12): string {
+  const b = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}

@@ -2,7 +2,7 @@
 // ProjectCoordinator as plain functions over the coordinator (see ./context.ts).
 // Pure helpers with no storage stay in ../teams.ts.
 
-import type { Agent, Role } from "../coordinator";
+import type { Agent } from "../coordinator";
 import type { Coord } from "./context";
 import { DIRECTIVE_TTL, HttpError, PRIORITY_RANK, aliveAt, since } from "./shared";
 import { type FileChange } from "../gitops";
