@@ -177,7 +177,7 @@ export async function reviewQueue(co: Coord, actor: string | null) {
 export async function review(co: Coord, actor: Agent, id: number, body: { verdict: "approve" | "request_changes" | "comment"; body?: string; mode?: "code" | "intent"; comments?: { path?: string; line?: number; step?: { trace: number; seq: number }; body: string; blocking?: boolean }[] }) {
   const ch = co.change(id);
   if (!["approve", "request_changes", "comment"].includes(body.verdict)) throw new HttpError(400, "verdict must be approve, request_changes or comment");
-  if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the session traces)");
+  if (body.mode != null && !["code", "intent"].includes(body.mode)) throw new HttpError(400, "mode must be code (you read the diff) or intent (you judged what was asked and decided, from the Intent view: get_intent)");
   const mode = body.mode ?? null;
   if (ch.agent_id === actor.id) throw new HttpError(403, "agents cannot review their own change");
   // A review can't change what already happened; it used to flip merged and

@@ -7,6 +7,7 @@ import { eventsEnabled, projectOfWorkspace, pushOf } from "./events";
 import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
 import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
+import { TOOL_HEADER } from "./toolusage";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
 import { aliasPath, upstreamRequest } from "./gitalias";
 import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
@@ -18,8 +19,10 @@ import { adminReport, pool, type ProjectUsage, type RegistryDump } from "./admin
 import { READ_ONLY, SAMPLE_PROJECT, handleSample, sampleListing } from "./sample";
 import { VERSION_PREFIX, assetVersion, serveVersioned } from "./assets";
 import { type EffectMessage, type EffectReport, consumeDeadEffects, consumeEffects } from "./effects";
+import { INBOX_REFRESH_MS, inboxView, type InboxDigest } from "./inboxes";
 export { ProjectCoordinator } from "./coordinator";
 export { CheckRunner } from "./checks";
+export { GitService } from "./gitservice";
 
 const PROJECT_NAME = /^[a-z0-9][a-z0-9-]{1,40}$/;
 
@@ -377,7 +380,7 @@ async function helpAsk(env: Env, req: Request): Promise<Response> {
 }
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
     // Search engines found the site over plain HTTP. The public hosts only answer on HTTPS.
@@ -434,18 +437,33 @@ export default {
     }
 
     // A person's inbox across every project they belong to: what needs them in each, and a line about each project.
+    // The registry holds each project's digest (src/inboxes.ts), so this asks only the projects it has none of.
     if (path === "/api/inbox" && req.method === "GET") {
       const user = await sessionUser(env, req);
       if (!user) return Response.json({ error: "sign in to see your inbox" }, { status: 401 });
-      const listed = await registry(env).fetch("https://do/registry").then((r) => r.json<{ name: string; private: boolean; jurisdiction: Jurisdiction | null }[]>());
+      const known = await registry(env).fetch(`https://do/registry/inbox?identity=${encodeURIComponent(user.id)}`)
+        .then((r) => r.json<{ digests: { name: string; owner: boolean; at: number; jurisdiction: Jurisdiction | null; digest: InboxDigest }[]; missing: { name: string; jurisdiction: Jurisdiction | null }[] }>());
+      const now = Date.now();
+      const fromDigests = known.digests.map((p) => {
+        located.set(p.name, p.jurisdiction ?? null);
+        return { name: p.name, ...inboxView(p.digest, p.owner, url.origin) };
+      });
+      // An old digest is shown as it is; its project pushes a fresh one for next time (agents go quiet without events).
+      const old = known.digests.filter((p) => now - p.at > INBOX_REFRESH_MS);
+      if (old.length) {
+        const refresh = Promise.all(old.map(async (p) => (await coordinator(env, p.name)).fetch("https://do/inbox-digest").catch(() => null)));
+        if (ctx) ctx.waitUntil(refresh); else await refresh;
+      }
       const headers = { [USER_HEADER]: JSON.stringify(user) };
-      const each = await Promise.all(listed.map(async (p) => {
+      const asked = await Promise.all(known.missing.map(async (p) => {
         located.set(p.name, p.jurisdiction ?? null);
         const r = await (await coordinator(env, p.name)).fetch(`https://do/inbox?origin=${encodeURIComponent(url.origin)}`, { headers })
           .then((x) => (x.ok ? x.json<Record<string, unknown> & { member?: boolean }>() : null)).catch(() => null);
-        return r?.member ? { name: p.name, ...r } : null;
+        if (!r?.member) return null;
+        const { member, ...rest } = r;
+        return { name: p.name, ...rest };
       }));
-      const projects = each.filter((p) => p !== null).map(({ member, ...p }) => p);
+      const projects = [...fromDigests, ...asked.filter((p) => p !== null)];
       return Response.json({ projects, needsYou: projects.reduce((n, p) => n + (((p as any).summary?.needsYou as number) ?? 0), 0) }, { headers: { "cache-control": "no-store" } });
     }
 
@@ -839,7 +857,7 @@ export default {
         // The last response's unacknowledged directives, shown with the tool's result.
         let directives: { seq: number; from: string; body: string }[] = [];
         const project = fixed ?? chosen!;
-        const call = async (method: string, p: string, body?: unknown) => {
+        const call: ((method: string, p: string, body?: unknown) => Promise<any>) & { tool?: string } = async (method: string, p: string, body?: unknown) => {
           const who = as ?? named;
           if (!PROJECT_NAME.test(project) || !(await locate(env, project)).exists) throw new Error(`no project ${project}${grant ? "; list_projects shows yours" : ""}`);
           const headers: Record<string, string> = { "content-type": "application/json" };
@@ -850,6 +868,7 @@ export default {
             headers.authorization = auth;
             if (who) headers[AGENT_HEADER] = who;
           }
+          if (call.tool) headers[TOOL_HEADER] = call.tool;
           const res = await (await coordinator(env, project)).fetch(`https://do${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
           const pending = res.headers.get(DIRECTIVES_HEADER);
           directives = pending ? JSON.parse(decodeURIComponent(pending)) : [];

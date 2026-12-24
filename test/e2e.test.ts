@@ -1812,9 +1812,19 @@ test("a change's intent: the person's asks and decisions, the agent's acts and r
   await admin.review(ch.id, "approve", "Trimming at the source is right");
 
   const base = `${url}/api/projects/${name}`;
-  assert.equal((await fetch(`${base}/changes/${ch.id}/intent`)).status, 401, "intent comes from traces: people only");
-  assert.equal((await fetch(`${base}/changes/${ch.id}/intent`, { headers: { authorization: `Bearer ${ada.key}` } })).status, 403);
+  assert.equal((await fetch(`${base}/changes/${ch.id}/intent`)).status, 401, "a private project's intent is for its members");
+  // An agent reviewer gets the stated part without the trace gate: the person's review, the agent's own account, no trace steps.
+  const rex = admin.as((await admin.addAgent("rex", "reviewer")).key);
+  const stated = await rex.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(stated.traced, false);
+  assert.equal(stated.tracesHidden, 1);
+  assert.match(stated.note, /an owner lets agents read them in Settings/);
+  assert.deepEqual(stated.person.map((p: any) => p.kind), ["review"], "no asks from the trace");
+  assert.ok(stated.agent.length && stated.agent.every((a: any) => a.stated && !a.step), "only the agent's stated acts");
+  assert.deepEqual(stated.evidence, []);
+  assert.equal((await fetch(`${base}/changes/${ch.id}/intent/otlp`, { headers: { authorization: `Bearer ${rex.key}` } })).status, 403, "the OTLP export is all trace");
   const it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(it.tracesHidden, undefined);
   assert.deepEqual(it.paths, ["src/db.js"]);
   assert.deepEqual(it.person.map((p: any) => [p.kind, p.text]), [["ask", "Trim titles before saving"], ["review", "approved: Trimming at the source is right"]]);
   assert.equal(it.traced, true);
@@ -1822,8 +1832,17 @@ test("a change's intent: the person's asks and decisions, the agent's acts and r
   assert.deepEqual(it.agent.filter((a: any) => a.stated).map((a: any) => [a.kind, a.what]), [["loom", `Submitted change #${ch.id}`]], "the agent's own account comes along");
   assert.match(it.agent[0].why, /keeps every caller covered/);
   assert.equal(it.agent[0].trace, tr.id);
+  assert.deepEqual(it.agent[0].step, { trace: tr.id, seq: it.agent[0].seq }, "a step id review_change takes");
   assert.deepEqual(it.evidence.map((e: any) => [e.trace, e.sha256]), [[tr.id, tr.sha256]]);
   assert.deepEqual(it.unexplained, []);
+  // Once an owner lets agents read traces, the agent reviewer sees the steps and can comment on one.
+  await admin.req("POST", "/settings", { traces: { agentsCanRead: true } });
+  const full = await rex.req("GET", `/changes/${ch.id}/intent`);
+  assert.equal(full.traced, true);
+  assert.deepEqual(full.agent.filter((a: any) => !a.stated).map((a: any) => a.kind), ["edit", "command"]);
+  const step = full.agent.find((a: any) => a.step).step;
+  const rv = await rex.req("POST", `/changes/${ch.id}/reviews`, { verdict: "comment", mode: "intent", comments: [{ step, body: "Why trim in db.js and not the form?" }] });
+  assert.ok(rv);
   assert.equal((await admin.change(ch.id)).status !== undefined, true, "the public change view still works");
 });
 
@@ -3638,4 +3657,53 @@ test("a protected change an agent also asks a person to review is one card in Ne
   const detail = await admin.change(ch.id);
   assert.deepEqual(detail.personAsk.map((a: any) => a.kind), ["approval"]);
   assert.match(detail.personAsk[0].why, /protected paths.*ada asked mia to review it/);
+});
+
+test("the inbox reads each project's digest from the registry: members see their projects, strangers don't, and new members appear", { skip: !url, timeout: 60_000 }, async () => {
+  const tag = Date.now().toString(36).slice(-5);
+  const signIn = async (login: string) => ((await fetch(`${url}/auth/dev?login=${login}`, { redirect: "manual" })).headers.get("set-cookie") ?? "").split(";")[0];
+  const [alice, bob] = [`ian${tag}`, `ibo${tag}`];
+  const as = (cookie: string) => (method: string, path: string, body?: unknown) => fetch(`${url}${path}`, { method, headers: { cookie, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const [A, B] = [as(await signIn(alice)), as(await signIn(bob))];
+  await fetch(`${url}/api/admin/creators`, { method: "POST", headers: { authorization: `Bearer ${env.LOOM_ADMIN_TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ login: alice }) });
+  const name = project("e2e-inbox");
+  assert.equal((await A("POST", "/api/projects", { name, description: "inbox" })).status, 200);
+  const inProject = async (who: typeof A) => (await (await who("GET", "/api/inbox")).json()).projects.find((p: any) => p.name === name);
+  // Before its first digest the project is asked directly; afterwards the registry answers. Same answer either way.
+  const first = await inProject(A);
+  assert.equal(first.owner, true);
+  assert.equal(first.description, "inbox");
+  assert.equal(await inProject(B), undefined, "bob isn't a member");
+  assert.equal((await A("POST", `/api/projects/${name}/members`, { login: bob })).status, 200);
+  let seen: any;
+  for (let i = 0; i < 25 && !seen; i++) {
+    seen = await inProject(B);
+    if (!seen) await new Promise((r) => setTimeout(r, 1000));
+  }
+  assert.ok(seen, "bob sees the project once he's added");
+  assert.equal(seen.owner, false);
+  assert.equal(seen.summary.needsYou, seen.items.length);
+  // Once the digest is pushed (at most ~10 s after the last event), alice's view still reads the same.
+  await new Promise((r) => setTimeout(r, 11_000));
+  const later = await inProject(A);
+  assert.equal(later.owner, true);
+  assert.ok(later.items.every((i: any) => i.url.startsWith(url!)), "links carry the origin");
+});
+
+test("old events go to R2: an owner can run a pass, and the project's people list and download what went", { skip: !url, timeout: 30_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-archive");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "archive" });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  // A young project has nothing old enough to move.
+  assert.deepEqual(await admin.req("POST", "/events/archive/now"), { archived: 0, key: null });
+  const listed = await admin.req("GET", "/events/archive");
+  assert.deepEqual(listed.files, []);
+  assert.equal(listed.keepDays, 45);
+  assert.ok(listed.lastPass, "the pass is recorded");
+  await assert.rejects(ada.req("GET", "/events/archive"), /people/, "agents don't read archived events");
+  await assert.rejects(ada.req("POST", "/events/archive/now"), /owners/);
+  await assert.rejects(admin.req("GET", "/events/archive/1-2"), /no archived events/);
+  assert.ok((await admin.req("GET", "/events?after=0")).events.length > 0, "the event feed still answers");
 });

@@ -1,5 +1,6 @@
 import type { ProjectCoordinator } from "./coordinator";
 import type { CheckRunner } from "./checks";
+import type { GitService } from "./gitservice";
 
 export interface Env {
   ARTIFACTS?: Artifacts;
@@ -83,6 +84,10 @@ export interface Env {
   PROJECT: DurableObjectNamespace<ProjectCoordinator>;
   /** Containers that run each project's checks. Absent in local development, where the shim runs them. */
   CHECKS?: DurableObjectNamespace<CheckRunner>;
+  /** The git service: a container per project running native git (src/gitservice.ts). Absent locally unless GIT_SERVICE_URL points at one. */
+  GIT?: DurableObjectNamespace<GitService>;
+  /** A git service started by hand (local development, tests): git-service/server.ts's address. */
+  GIT_SERVICE_URL?: string;
   CONTEXT: R2Bucket;
   /** EU residency: an Artifacts namespace created with jurisdiction "eu", and an R2 bucket created in the EU. Both or neither. */
   ARTIFACTS_EU?: Artifacts;

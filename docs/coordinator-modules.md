@@ -43,6 +43,20 @@ kind to `EffectBody` rather than awaiting it here. Secrets travel sealed. Withou
 `GET /settings/effects`. Test buttons and "Push now" still call inline, since a person waits
 for the answer.
 
+### The git service (task 118)
+
+Two engines answer to the same calls, both typed `GitRepo` (`src/gitops.ts`):
+the in-Worker `Workspace` (isomorphic-git over a MemoryFS, inside the
+project's 128 MB) and `RemoteWorkspace` (`src/gitservice.ts`), a session in
+the project's git service: native git in a container owned by the
+`GitService` Durable Object (`GIT` binding), running `git-service/server.ts`.
+The merge, blame and diff logic both run is `src/gitcore.ts`, so a merge gives
+the same tree and conflicts on either (`test/gitservice.test.ts` checks that).
+The service keeps whole histories, so `isAncestor`'s `deep` and the depth
+arguments mean nothing there. Locally, run the server by hand
+(`PORT=8791 node --import tsx git-service/server.ts`) and set
+`GIT_SERVICE_URL=http://127.0.0.1:8791`.
+
 ## Rules
 
 1. **Plain functions, coordinator first.** A method `private teamRow(id)` becomes
