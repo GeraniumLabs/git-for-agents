@@ -342,9 +342,14 @@ export async function emailPerson(co: Coord, p: Record<string, SqlStorageValue>,
   if (p.emailed_at && Date.now() - (p.emailed_at as number) < (digest ? DIGEST_GAP : EMAIL_GAP)) return; // the next sweep sends them
   const mail = needsYouEmail(co.project, actor.name, fresh, items.length, origin, digest);
   // The send goes through the effects queue, which tries again if it fails; counted as sent now, so the next sweep doesn't send it twice.
-  const to = await addressOf(co, (p.identity as string) ?? null, p.email as string);
-  sendEffect(co, { kind: "email", to, from: co.env.LOOM_EMAIL_FROM!, mail }, `email:${actor.id}`);
-  co.sql.exec("UPDATE agents SET email_seen = ?, emailed_at = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), Date.now(), actor.id);
+  // One person's failure never stops the sweep for the rest: it's logged, and the next sweep tries again.
+  try {
+    const to = await addressOf(co, (p.identity as string) ?? null, p.email as string);
+    sendEffect(co, { kind: "email", to, from: co.env.LOOM_EMAIL_FROM!, mail }, `email:${actor.id}`);
+    co.sql.exec("UPDATE agents SET email_seen = ?, emailed_at = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), Date.now(), actor.id);
+  } catch (e: any) {
+    console.error("email", String(e?.message ?? e));
+  }
 }
 
 export async function testEmail(co: Coord, actor: Agent, origin: string) {

@@ -130,7 +130,8 @@ async function apply(co: Coord, b: EffectBody, r: EffectReport, finished: boolea
       const label = b.op === "merged" ? `merge of #${b.change}` : `${b.op === "retract" ? "retire " : ""}${b.local.replace(":", " ")}`;
       if (!r.ok) {
         console.error("trust", label, r.error);
-        co.setMeta("trust_error", `${label}: ${r.error.slice(0, 300)}`);
+        // Shown once the queue gives up, not on every try in between.
+        if (finished) co.setMeta("trust_error", `${label}: ${r.error.slice(0, 300)}`);
         return;
       }
       co.setMeta("trust_error", null);
