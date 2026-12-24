@@ -67,6 +67,11 @@ export interface Env {
   LOOM_ASK_PER_DAY?: string;
   LOOM_ASK_PER_MINUTE?: string;
   LOOM_ASK_SERVER_PER_DAY?: string;
+  /**
+   * Side effects (email, webhooks, Trust writes, mirror pushes, AI reviews) go out through this Queue
+   * (src/effects.ts) so slow outside calls don't hold a project's object. Without it the object makes them itself.
+   */
+  EFFECTS?: Queue<unknown>;
   /** Cloudflare Email Service: emails people when something needs them. Needs LOOM_EMAIL_FROM on a domain onboarded to Email Service. */
   EMAIL?: SendEmail;
   /** The address Mergery sends from, e.g. loom@example.com. */

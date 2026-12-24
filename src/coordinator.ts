@@ -55,10 +55,12 @@ import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvi
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
 import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, carryApprovals, checkChangeIntent, interdiff, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView } from "./coordinator/events";
-import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
+import { createHook, emailPerson, emailView, hookRows, queueStandin, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
 import { OverviewCoalescer } from "./overview";
+import type { EffectBody, EffectReport, TrustJob } from "./effects";
+import { EFFECTS_SCHEMA, effectsStatus, onReport, queued, sendEffect, sweepEffects, trustEntry } from "./coordinator/effects";
 
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
 export const AGENT_HEADER = "x-loom-agent";
@@ -394,6 +396,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       ${ORG_TABLES}
       ${PERSONAL_TABLES}
       ${READ_CACHE_TABLE}
+      ${EFFECTS_SCHEMA}
       CREATE TABLE IF NOT EXISTS threads (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'discussion',
         task_id INTEGER, change_id INTEGER, path TEXT, line INTEGER, title TEXT,
@@ -1313,6 +1316,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "admin-usage" && m === "GET" && url.hostname === "do") return json(adminUsage(this));
     // From the Worker's queue handler: a push to one of this project's repos (never routed from outside).
     if (a === "artifacts-event" && m === "POST") return json(await onPush(this, body));
+    // From the Worker's effects queue handler (src/effects.ts): how a side effect went, and a Trust entry a
+    // queued retract waits for. Only the Worker's internal calls (host "do") reach these.
+    if (a === "effects" && url.hostname === "do") {
+      if (b === "trust-entry" && m === "GET") return json(trustEntry(this, url.searchParams.get("local") ?? ""));
+      if (b && /^\d+$/.test(b) && m === "POST") return json(await onReport(this, Number(b), body as EffectReport));
+    }
 
     // A preview is reached by its link alone (it carries a token), so it works in a private project too.
     if (a === "preview-serve" && m === "GET" && url.hostname === "do") return await servePreview(this, Number(b), c ?? "", parts.slice(3).join("/"));
@@ -1559,6 +1568,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (m === "DELETE") return json(this.removeKey(actor, c));
     }
     // Main out to GitHub (or any git host): a mirror after every landing, or a push now.
+    // Side effects on the queue: whether they go through it, what waits and what failed lately.
+    if (a === "settings" && b === "effects" && m === "GET") {
+      if (actor.role !== "human") throw new HttpError(403, "only people can see the side-effect queue");
+      return json(effectsStatus(this, actor));
+    }
     if (a === "settings" && b === "mirror") {
       if (actor.role !== "human") throw new HttpError(403, "only people can see or set where main is mirrored");
       if (m === "GET") return json(this.mirrorStatus);
@@ -2667,6 +2681,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (this.mergingSince === passStarted) this.mergingSince = null;
     }
     const mirrorAgain = await mirrorCatchUp(this).catch((e) => { console.error("mirror catch-up", e); return null; });
+    // Side effects whose send to the Queue failed go again; finished ones older than a week are pruned.
+    const effectsAgain = await sweepEffects(this).catch((e) => { console.error("effects sweep", e); return Date.now() + 5 * 60_000; });
     // Retries wait a little; make sure someone comes back for them. A change
     // whose task waits on another task isn't due until that one merges, and
     // the merge that unblocks it picks it up in the loop above. Counting it
@@ -2677,7 +2693,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
     const { at, trip } = nextAlarm(this.breaker, {
-      mirror: mirrorAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
+      mirror: mirrorAgain, effects: effectsAgain, mergeRetry: retry, reviewRequest: deadline, question: asked,
       agentReview: agentReviewDue(this), agentEval: agentEvalDue(this),
       quietTask: nextRelease(this.holdings(), Date.now()), workspaceSweep: done != null ? done + WORKSPACE_GRACE_MS : null,
     }, alarmStarted);
@@ -2774,12 +2790,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const n = this.sql.exec("SELECT id, by, kind, text, paths FROM notes WHERE id = ?", id).toArray()[0];
         if (!n) continue;
         const note = { id, by: n.by as string, kind: n.kind as string, text: n.text as string, paths: JSON.parse((n.paths as string) || "[]") };
-        this.trust(`earlier note ${id}`, (t) => t.remember(local, note.by, this.trustNote(note)));
+        const memory = this.trustNote(note);
+        this.trust(`earlier note ${id}`, (t) => t.remember(local, note.by, memory), { op: "remember", local, agent: note.by, memory });
       } else {
         const d = this.sql.exec("SELECT question, decision, by, paths FROM decisions WHERE id = ?", id).toArray()[0];
         if (!d) continue;
         const dec = { question: d.question as string | null, decision: d.decision as string, paths: JSON.parse((d.paths as string) || "[]") };
-        this.trust(`earlier decision ${id}`, (t) => t.remember(local, (d.by as string) || "mergery", this.trustDecision(dec)));
+        const memory = this.trustDecision(dec), agent = (d.by as string) || "mergery";
+        this.trust(`earlier decision ${id}`, (t) => t.remember(local, agent, memory), { op: "remember", local, agent, memory });
       }
     }
     return waiting.length;
@@ -2856,8 +2874,20 @@ export class ProjectCoordinator extends DurableObject<Env> {
       },
     });
   }
-  trust(label: string, work: (t: TrustLink) => Promise<unknown>) {
+  /**
+   * Send a write to Trust. With the effects queue and a space already made, it goes on the queue as
+   * `job` (src/effects.ts) and the Worker makes the call; otherwise `work` runs here, in order, as
+   * before (the first write to the server's Trust makes the project's space, so that one stays here).
+   */
+  trust(label: string, work: (t: TrustLink) => Promise<unknown>, job?: TrustJob) {
     if (!this.trustOn) return;
+    const own = this.meta("trust_url"), id = this.meta("trust_space"), admin = JSON.parse(this.meta("trust_admin") ?? "null");
+    if (job && queued(this) && id && admin) {
+      if (job.op === "remember" && this.sql.exec("SELECT 1 FROM trust_links WHERE local = ?", job.local).toArray().length) return;
+      const space = { url: own ?? this.env.TRUST_URL!, own: !!own, id, admin: { ct: admin.ct, iv: admin.iv, sealed_by: admin.sealed_by } };
+      sendEffect(this, { kind: "trust", space, ...job } as EffectBody, job.op === "merged" ? `merged:${job.change}` : `${job.op}:${job.local}`);
+      return;
+    }
     const link = this.trustClient();
     this.trustChain = this.trustChain
       .then(() => work(link))
@@ -4871,7 +4901,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const seen = new Set(JSON.parse((h.seen as string) ?? "[]"));
       const fresh = items.filter((i) => !seen.has(i.id));
       this.sql.exec("UPDATE standins SET seen = ? WHERE id = ?", JSON.stringify(items.map((i) => i.id)), h.id);
-      if (fresh.length) await this.deliver(h, fresh.map((i) => ({ ...i, new: true })), origin);
+      if (fresh.length) queueStandin(this, h, fresh.map((i) => ({ ...i, new: true })), origin);
     }
     for (const p of emails) await emailPerson(this, p, all, origin);
     // Stuck work needs no event to need a person, so look again in a while.
@@ -5475,14 +5505,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = row.id as number;
     this.emit("decision.recorded", { actor: actor.id, task: d.task ?? null, change: d.change ?? null, data: { decision: id, kind, question: d.question, text: d.decision, paths } });
     const sent = this.trustDecision({ question: d.question, decision: d.decision, paths });
-    this.trust(`decision ${id}`, (t) => t.remember(`decision:${id}`, actor.id, sent));
+    this.trust(`decision ${id}`, (t) => t.remember(`decision:${id}`, actor.id, sent), { op: "remember", local: `decision:${id}`, agent: actor.id, memory: sent });
     return this.decisionRows("id = ?", id)[0];
   }
 
   private retireDecision(actor: Agent, id: number) {
     this.sql.exec("UPDATE decisions SET retired_at = ? WHERE id = ?", Date.now(), id);
     this.emit("decision.retired", { actor: actor.id, data: { decision: id } });
-    this.trust(`retire decision ${id}`, (t) => t.retract(`decision:${id}`, actor.id, `retired in Mergery by ${actor.name ?? actor.id}`));
+    const reason = `retired in Mergery by ${actor.name ?? actor.id}`, entry = trustEntry(this, `decision:${id}`).entry;
+    this.trust(`retire decision ${id}`, (t) => t.retract(`decision:${id}`, actor.id, reason), { op: "retract", local: `decision:${id}`, agent: actor.id, reason, entry });
     return { ok: true };
   }
 
@@ -5623,7 +5654,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const id = row.id as number;
     if (!quiet) this.emit("note.added", { actor: actor.id, task: body.taskId ?? null, change: body.changeId ?? null, data: { note: id, kind, text, paths } });
     const sent = this.trustNote({ id, by: actor.id, kind, text, paths }, actor.role);
-    this.trust(`note ${id}`, (t) => t.remember(`note:${id}`, actor.id, sent));
+    this.trust(`note ${id}`, (t) => t.remember(`note:${id}`, actor.id, sent), { op: "remember", local: `note:${id}`, agent: actor.id, memory: sent });
     return this.noteRows("id = ?", id)[0];
   }
 
@@ -5642,7 +5673,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (n.by !== actor.id && actor.role !== "human") throw new HttpError(403, "only its author or a person can retire a note; rate_note to dispute it");
     this.sql.exec("UPDATE notes SET retired_at = ?, retired_by = ? WHERE id = ?", Date.now(), actor.id, id);
     this.emit("note.retired", { actor: actor.id, data: { note: id } });
-    this.trust(`retire note ${id}`, (t) => t.retract(`note:${id}`, actor.id, `retired in Mergery by ${actor.name ?? actor.id}`));
+    const reason = `retired in Mergery by ${actor.name ?? actor.id}`, entry = trustEntry(this, `note:${id}`).entry;
+    this.trust(`retire note ${id}`, (t) => t.retract(`note:${id}`, actor.id, reason), { op: "retract", local: `note:${id}`, agent: actor.id, reason, entry });
     return { ok: true };
   }
 

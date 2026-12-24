@@ -14,7 +14,7 @@ each split follows.
 | `src/coordinator/shared.ts` | Small helpers the class and modules share (`HttpError`, `json`, `aliveAt`, …). It imports nothing from `../coordinator`. |
 | `src/coordinator/<area>.ts` | One area's functions, moved from the class. |
 
-Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events), `merge.ts` (the merge queue: passes, retries, conflicts, reconcile, sync, what happens on landing), `mirror.ts` (main out to GitHub, release tags), `checks.ts` (checks, check secrets, git notes, reverts, bisects), `previews.ts`. Pure helpers with no storage stay where they
+Moved so far: `teams.ts` (agent teams), `traces.ts` (session traces, OpenTelemetry streams, attachments), `people.ts` (join codes, people), `quotas.ts` (per-agent scopes, quotas and usage), `tasks.ts`, `reviews.ts`, `events.ts`, `notify.ts`, `git.ts` (remotes and tokens, main's objects, git reads and writes, push events), `merge.ts` (the merge queue: passes, retries, conflicts, reconcile, sync, what happens on landing), `mirror.ts` (main out to GitHub, release tags), `checks.ts` (checks, check secrets, git notes, reverts, bisects), `previews.ts`, `effects.ts` (the side-effect outbox, below). Pure helpers with no storage stay where they
 were (`src/teams.ts`, `src/traces.ts`, `src/billing.ts`…); a module in
 `src/coordinator/` is the part that touched `this`.
 
@@ -28,6 +28,20 @@ The merge queue, the mirror and checks move next to it, each in its own module,
 and call git only through `git.ts`. `commits()` stays in the class (a hot spot)
 but reads through `readCommits`. `alarm()` stays too and calls `mergeBatch` and
 `reconcileMerging`.
+
+### Side effects go through the outbox
+
+Email, webhooks (stand-ins and runners), Trust writes, the mirror's pushes and the review
+agent's model calls don't run in the object. `sendEffect(co, body, key)` in `effects.ts`
+writes the job to the `effects` table and sends it to the `loom-effects` Queue; the Worker
+(`src/effects.ts`) makes the call and reports back to `POST https://do/effects/<id>`, and
+`onReport` records it where the old inline code did (`last_delivery`, `recordMirror`,
+`review()`, `trust_links`). A failed try is retried by the Queue (30 s doubling, 5 tries),
+then the dead-letter queue marks the job dead. New code with a slow outside call adds a
+kind to `EffectBody` rather than awaiting it here. Secrets travel sealed. Without the
+`EFFECTS` binding (local dev) the object runs the job itself. People see the queue at
+`GET /settings/effects`. Test buttons and "Push now" still call inline, since a person waits
+for the answer.
 
 ## Rules
 

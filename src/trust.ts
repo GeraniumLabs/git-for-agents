@@ -30,6 +30,8 @@ export interface TrustOptions {
   mergeTimeoutMs?: number;
   /** Per page while reading memory statuses back. */
   statusTimeoutMs?: number;
+  /** Agent sessions to start from and keep, so a fresh client (one per queued write) reuses them. */
+  sessions?: Map<string, { token: string; id: string; expires: number }>;
 }
 
 /** How long a merge's calls may take before Mergery gives up on them. Trust's first request after a quiet spell can be slow. */
@@ -41,11 +43,12 @@ export const TRUST_SCOPE = "project";
 const SUPERVISOR = "mergery";
 
 export class TrustLink {
-  private sessions = new Map<string, { token: string; id: string; expires: number }>();
+  private readonly sessions: Map<string, { token: string; id: string; expires: number }>;
   private readonly f: typeof fetch;
 
   constructor(private o: TrustOptions) {
     this.f = o.fetch ?? fetch.bind(globalThis);
+    this.sessions = o.sessions ?? new Map();
   }
 
   private async call(token: string | null, method: string, path: string, body?: unknown, timeoutMs = this.o.timeoutMs ?? 5000): Promise<{ status: number; data: any }> {

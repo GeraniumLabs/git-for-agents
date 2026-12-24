@@ -8,7 +8,7 @@ import type { Agent, LoomEvent, Snapshot } from "../coordinator";
 import type { Coord } from "./context";
 import { DELEGATE_ID, HttpError, REVIEW_AGENT_ID, json, randomId, since } from "./shared";
 import { teamMates } from "./teams";
-import { scoreWithModel } from "../analysis";
+import type { EvalScore } from "../analysis";
 import { carriedApprovers, sameDiff } from "../carryover";
 import { buildBrief, fileStats, isHousekeeping } from "../brief";
 import { checkIntent, rankReviewers } from "../delegate";
@@ -16,7 +16,9 @@ import { type Candidate, folderOf } from "../familiarity";
 import { type FileChange, unifiedDiff } from "../gitops";
 import { PRESENT_MS } from "../memory";
 import { needsPerson } from "../notify";
-import { type ReviewModel, reviewChange } from "../reviewer";
+import { type ReviewModel, type ReviewResult } from "../reviewer";
+import type { ModelSource, Sealed } from "../effects";
+import { sendEffect } from "./effects";
 
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
@@ -523,15 +525,20 @@ export function agentEvalDue(co: Coord): number | null {
   return t == null ? null : t + co.reviewAgent.afterMinutes * 60_000;
 }
 
+/** Score a review eval with Mergery's model: the call goes through the effects queue, and applyAgentEval records it. */
 export async function runAgentEval(co: Coord, runId: number, name: string, id: number, head: string) {
-  const model = await reviewModel(co);
+  const model = await modelSource(co);
   if (!model) return co.emit("eval.failed_to_run", { change: id, data: { eval: name, error: "no model connected: set an Anthropic key in Settings, or bind Workers AI" } });
   const refused = await spendReview(co);
   if (refused) return co.emit("eval.failed_to_run", { change: id, data: { eval: name, error: refused } });
   const e = co.evalRow(name);
   const ch = co.change(id);
-  const patch = (await (await co.context.get(`${co.project}/changes/${id}/patch.diff`))?.text()) ?? "";
-  const r = await scoreWithModel(model, { rubric: String(e.rubric ?? ""), title: ch.title as string, summary: String(ch.summary ?? ""), patch });
+  const patchKey = `${co.project}/changes/${id}/patch.diff`;
+  sendEffect(co, { kind: "eval", run: runId, name, change: id, head, model, patchKey, input: { rubric: String(e.rubric ?? ""), title: ch.title as string, summary: String(ch.summary ?? ""), patch: "" } }, `eval:${runId}`);
+}
+
+/** What the model scored, unless the change moved on or an agent scored it meanwhile. */
+export function applyAgentEval(co: Coord, runId: number, name: string, id: number, head: string, r: EvalScore) {
   const row = co.sql.exec("SELECT status FROM eval_runs WHERE id = ?", runId).toArray()[0];
   if (co.change(id).head !== head || row?.status !== "pending") return; // moved on, or an agent scored it meanwhile
   if (!r.ok) return co.emit("eval.failed_to_run", { change: id, data: { eval: name, error: r.reason } });
@@ -540,13 +547,23 @@ export async function runAgentEval(co: Coord, runId: number, name: string, id: n
   co.evalScored(id, name, r.score, notes, REVIEW_AGENT_ID);
 }
 
-
 /** What Mergery's review agent reviews with: Claude with an Anthropic key, otherwise Workers AI; both through AI Gateway. */
 export async function reviewModel(co: Coord): Promise<ReviewModel | null> {
   if (co.env.LOOM_REVIEW_MODEL_URL) return { kind: "claude", apiKey: (await co.projectKey("anthropic")) ?? co.env.ANTHROPIC_API_KEY ?? "dev", baseURL: co.env.LOOM_REVIEW_MODEL_URL };
   const key = (await co.projectKey("anthropic")) ?? co.env.ANTHROPIC_API_KEY;
   if (key) return { kind: "claude", apiKey: key, baseURL: co.env.AI ? await co.env.AI.gateway(co.aiGateway).getUrl("anthropic") : undefined };
   if (co.env.AI) return { kind: "workers-ai", ai: co.env.AI, gateway: co.aiGateway };
+  return null;
+}
+
+/** Where reviewModel() would get its model, as the effects queue carries it: the project's key stays sealed. */
+export async function modelSource(co: Coord): Promise<ModelSource | null> {
+  const row = co.sql.exec("SELECT ct, iv, sealed_by FROM project_keys WHERE kind = 'anthropic'").toArray()[0] as unknown as Sealed | undefined;
+  const sealed = row ? { ct: row.ct, iv: row.iv, sealed_by: row.sealed_by } : null;
+  if (co.env.LOOM_REVIEW_MODEL_URL) return { via: "local", url: co.env.LOOM_REVIEW_MODEL_URL, key: sealed };
+  if (sealed && (await co.projectKey("anthropic"))) return { via: "project", key: sealed, gateway: co.aiGateway };
+  if (co.env.ANTHROPIC_API_KEY) return { via: "server", gateway: co.aiGateway };
+  if (co.env.AI) return { via: "workers-ai", gateway: co.aiGateway };
   return null;
 }
 
@@ -571,31 +588,46 @@ export function reviewAgentSource(co: Coord): string | null {
   return null;
 }
 
+/**
+ * Review a change with Mergery's model. The model call goes through the
+ * effects queue (it takes a minute and holds nothing here); applyAgentReview
+ * records the review when it comes back.
+ */
 export async function runAgentReview(co: Coord, id: number, head: string) {
-  const model = await reviewModel(co);
+  const model = await modelSource(co);
   if (!model) return co.emit("review.agent_failed", { change: id, data: { reason: "no model connected: set an Anthropic key in Settings, or bind Workers AI" } });
   const refused = await spendReview(co);
   if (refused) return co.emit("review.agent_failed", { change: id, data: { reason: refused } });
   co.sql.exec("INSERT OR IGNORE INTO agents (id, name, role, key_hash, created_at, last_seen) VALUES (?, ?, 'reviewer', ?, ?, 0)",
     REVIEW_AGENT_ID, REVIEW_AGENT_ID, `reviewer:${randomId(16)}`, Date.now());
   const detail = await co.changeDetail(id);
-  const r = await reviewChange(model, {
-    title: detail.title, summary: detail.summary ?? "",
-    task: { title: detail.task?.title ?? "", description: detail.task?.description ?? "" },
-    intent: detail.intents.map((i: any) => `${i.description || "(no description)"} (${i.paths.join(", ")})`).join("; "),
-    files: (detail.files as FileChange[]).map((f) => f.path),
-    patch: (await (await co.context.get(`${co.project}/changes/${id}/patch.diff`))?.text()) ?? detail.patch ?? "",
-    brief: detail.brief.reasons.filter((x: any) => x.kind !== "ok").map((x: any) => x.text),
-    checks: co.checks ? { command: co.checks.command, failed: detail.checks && !detail.checks.ok ? String(detail.checks.output ?? "").slice(-3000) || undefined : undefined } : undefined,
-    project: [co.project, co.meta("description")].filter(Boolean).join(": "),
-  });
+  const patchKey = `${co.project}/changes/${id}/patch.diff`;
+  // The patch rides in R2 (the consumer reads it there); the change's own copy only when R2 has none, capped to fit a message.
+  const saved = !!(await co.context.head(patchKey).catch(() => null));
+  sendEffect(co, {
+    kind: "review", change: id, head, model, patchKey: saved ? patchKey : null,
+    input: {
+      title: detail.title, summary: detail.summary ?? "",
+      task: { title: detail.task?.title ?? "", description: detail.task?.description ?? "" },
+      intent: detail.intents.map((i: any) => `${i.description || "(no description)"} (${i.paths.join(", ")})`).join("; "),
+      files: (detail.files as FileChange[]).map((f) => f.path),
+      patch: saved ? "" : String(detail.patch ?? "").slice(0, 60_000),
+      brief: detail.brief.reasons.filter((x: any) => x.kind !== "ok").map((x: any) => x.text),
+      checks: co.checks ? { command: co.checks.command, failed: detail.checks && !detail.checks.ok ? String(detail.checks.output ?? "").slice(-3000) || undefined : undefined } : undefined,
+      project: [co.project, co.meta("description")].filter(Boolean).join(": "),
+    },
+  }, `review:${id}`);
+}
+
+/** The model's review, unless the change moved on while it read. */
+export async function applyAgentReview(co: Coord, id: number, head: string, r: ReviewResult) {
   const now = co.change(id);
   if (now.head !== head || now.status !== "review") return; // it moved on while the model read it
   if (!r.ok) return co.emit("review.agent_failed", { change: id, task: now.task_id, data: { reason: r.reason } });
   const agent: Agent = { id: REVIEW_AGENT_ID, name: REVIEW_AGENT_ID, role: "reviewer" };
   await review(co, agent, id, { verdict: r.verdict, body: `${r.body}
 
-(Mergery's review agent, ${r.model} through AI Gateway. Nobody else was around to review co.)`, comments: r.comments });
+(Mergery's review agent, ${r.model} through AI Gateway. Nobody else was around to review it.)`, comments: r.comments });
 }
 
 /** Ask the next best-placed agent, preferring ones who are around now. */

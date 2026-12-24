@@ -150,11 +150,12 @@ export async function afterMerged(co: Coord, ch: any, commit: string, version: n
   learn(co, ch.agent_id, "wrote", files, ch.symbols ?? {});
   await co.notesFromContext(ch).catch((e) => console.error("notes", e));
   adviseStale(co, ch.id, files.map((f) => f.path));
+  const trustTitle = `#${ch.id} ${ch.title ?? ""}`.trim(), trustPaths = files.map((f) => f.path);
   co.trust(`merge of #${ch.id}`, async (t) => {
-    const { flagged } = await t.merged(ch.agent_id, commit, `#${ch.id} ${ch.title ?? ""}`.trim(), files.map((f) => f.path));
+    const { flagged } = await t.merged(ch.agent_id, commit, trustTitle, trustPaths);
     co.setMeta("trust_last_merge", JSON.stringify({ change: ch.id, commit, stale: flagged.length }));
     if (flagged.length) co.sql.exec("UPDATE trust_links SET status = 'stale', note = ? WHERE entry IN (SELECT value FROM json_each(?))", `#${ch.id}`, JSON.stringify(flagged));
-  });
+  }, { op: "merged", agent: ch.agent_id, commit, title: trustTitle, paths: trustPaths, change: ch.id });
   unblockDependents(co, ch.task_id as number);
   // Rebuild the repo skills index when a landing touched a guide or skill, so the next agent gets the new text.
   if (files.some((f) => isRuleFile(f.path))) co.waitUntil(co.skillIndex().catch((e) => console.error("skills", e)));
