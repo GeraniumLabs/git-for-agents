@@ -4,7 +4,6 @@
 // into main through a queue. Main is only ever written by this object.
 import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
-import { carriedApprovers, sameDiff } from "./carryover";
 import { DivergedError, HISTORY, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, remoteTags, tagOid, unifiedDiff, type FileConflict, type FileChange, type Remote, type TagObject, type TagUpdate } from "./gitops";
 import { mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern } from "./paths";
@@ -53,7 +52,7 @@ import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertA
 import { assertCanReadTraces, attach, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
-import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, checkChangeIntent, interdiff, learn, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
+import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, carryApprovals, checkChangeIntent, interdiff, learn, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView } from "./coordinator/events";
 import { createHook, emailPerson, emailView, hookRows, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertCheckQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
@@ -2415,7 +2414,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const outdated = markOutdated(this, id, analysis.snapshot);
     this.emit("change.updated", { actor: actor.id, task: ch.task_id, change: id, data: { head: analysis.head, files: analysis.files, ...(via ? { via } : {}), ...(outdated.length ? { outdatedThreads: outdated } : {}) } });
     // Merging main in (to clear a conflict or a stale base) moves the head without changing what the change brings: keep its approvals.
-    if (status === "review" && ch.head && ch.head !== analysis.head) await this.carryApprovals(id, ch.head as string, analysis.head, analysis.snapshot);
+    if (status === "review" && ch.head && ch.head !== analysis.head) await carryApprovals(this, id, ch.head as string, analysis.head, analysis.snapshot);
     this.lintNotice(id, ch.task_id, ch.agent_id, analysis.skillLint);
     if (status === "review") {
       if (this.approval(id).ok && !this.openContest(ch.task_id)) {
@@ -2433,28 +2432,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const hint = body.summary != null ? summaryHint(body.summary) : null;
     const explainHint = unexplainedHint(this, id);
     return { ...this.change(id), openThreads: openThreadList(this, id), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
-  }
-
-  /**
-   * Approvals recorded at the change's previous head carry to its new head
-   * when the new head adds and removes exactly the same lines (src/carryover.ts):
-   * the author merged main in, and the code a reviewer approved is the code
-   * that would land. Anything else, or an open objection, needs review again.
-   */
-  private async carryApprovals(id: number, from: string, to: string, now: Snapshot): Promise<string[]> {
-    const rows = this.sql.exec("SELECT reviewer, verdict, vote, mode FROM reviews WHERE change_id = ? AND head = ? ORDER BY id", id, from).toArray();
-    const carry = carriedApprovers(rows.map((r) => ({ reviewer: r.reviewer as string, verdict: r.verdict as string, vote: r.vote as number | null, mode: r.mode as string | null })));
-    if (!carry.length) return [];
-    const was = await this.snapshotOf(id, from);
-    if (!was || !sameDiff(was, now)) return [];
-    const at = Date.now();
-    for (const c of carry) {
-      this.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, 'approve', ?, '[]', ?, ?, ?)",
-        id, c.reviewer, `Carried over from ${from.slice(0, 7)}: the new commit merges main in and brings the same lines.`, to, at, c.mode);
-    }
-    const reviewers = carry.map((c) => c.reviewer);
-    this.emit("review.carried", { change: id, task: this.change(id).task_id, data: { from, to, reviewers, names: reviewers.map((r) => this.agentName(r) ?? r) } });
-    return reviewers;
   }
 
   /**

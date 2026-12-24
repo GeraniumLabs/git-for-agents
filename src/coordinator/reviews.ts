@@ -9,6 +9,7 @@ import type { Coord } from "./context";
 import { DELEGATE_ID, HttpError, REVIEW_AGENT_ID, json, randomId, since } from "./shared";
 import { teamMates } from "./teams";
 import { scoreWithModel } from "../analysis";
+import { carriedApprovers, sameDiff } from "../carryover";
 import { buildBrief, fileStats, isHousekeeping } from "../brief";
 import { checkIntent, rankReviewers } from "../delegate";
 import { type Candidate, folderOf } from "../familiarity";
@@ -42,6 +43,28 @@ export async function snapshotOf(co: Coord, changeId: number, head: string): Pro
 }
 
 /** Threads whose line no longer reads as it did when the comment was written. */
+/**
+ * Approvals recorded at the change's previous head carry to its new head
+ * when the new head adds and removes exactly the same lines (src/carryover.ts):
+ * the author merged main in, and the code a reviewer approved is the code
+ * that would land. Anything else, or an open objection, needs review again.
+ */
+export async function carryApprovals(co: Coord, id: number, from: string, to: string, now: Snapshot): Promise<string[]> {
+  const rows = co.sql.exec("SELECT reviewer, verdict, vote, mode FROM reviews WHERE change_id = ? AND head = ? ORDER BY id", id, from).toArray();
+  const carry = carriedApprovers(rows.map((r) => ({ reviewer: r.reviewer as string, verdict: r.verdict as string, vote: r.vote as number | null, mode: r.mode as string | null })));
+  if (!carry.length) return [];
+  const was = await snapshotOf(co, id, from);
+  if (!was || !sameDiff(was, now)) return [];
+  const at = Date.now();
+  for (const c of carry) {
+    co.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, 'approve', ?, '[]', ?, ?, ?)",
+      id, c.reviewer, `Carried over from ${from.slice(0, 7)}: the new commit merges main in and brings the same lines.`, to, at, c.mode);
+  }
+  const reviewers = carry.map((c) => c.reviewer);
+  co.emit("review.carried", { change: id, task: co.change(id).task_id, data: { from, to, reviewers, names: reviewers.map((x) => co.agentName(x) ?? x) } });
+  return reviewers;
+}
+
 export function markOutdated(co: Coord, changeId: number, snap: Snapshot): number[] {
   const out: number[] = [];
   for (const t of co.sql.exec("SELECT id, path, line, line_text FROM threads WHERE kind = 'review' AND change_id = ? AND status = 'open' AND COALESCE(outdated, 0) = 0", changeId).toArray()) {
