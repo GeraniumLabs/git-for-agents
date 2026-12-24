@@ -8,7 +8,8 @@
 import type { Agent, Role } from "../coordinator";
 import type { Coord } from "./context";
 import { mainRemote, openMain, remote, seed, token } from "./git";
-import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS, since } from "./shared";
+import { mirrorSoon, serialTags, syncTags, tagsPending } from "./mirror";
+import { CheckBudgetError, HttpError, MERGE_IDENTITY, MERGE_STALL_MS } from "./shared";
 import { endTeam } from "./teams";
 import { isTest } from "../brief";
 import { type FileChange, type FileConflict, MERGE_HISTORY, type Remote, WS_DEPTH, Workspace } from "../gitops";
@@ -139,9 +140,9 @@ export function markMerged(co: Coord, ch: any, before: string, commit: string, v
 export async function afterMerged(co: Coord, ch: any, commit: string, version: number, files: FileChange[], data: Record<string, unknown>) {
   co.emit("change.merged", { actor: ch.agent_id, change: ch.id, task: ch.task_id, data: { commit, version, files, ...data } });
   await co.meter("changes", { add: 1 });
-  co.mirrorSoon();
+  mirrorSoon(co);
   // A tag git turned away earlier gets another try.
-  if (co.tagsPending("git")) co.durable.waitUntil(co.serialTags(() => co.syncTags("git")).catch((e) => console.error("tags", e)));
+  if (tagsPending(co, "git")) co.durable.waitUntil(serialTags(co, () => syncTags(co, "git")).catch((e) => console.error("tags", e)));
   if (files.some((f) => isTest(f.path))) co.mainTestsStale = true;
   co.learn(ch.agent_id, "wrote", files, ch.symbols ?? {});
   await co.notesFromContext(ch).catch((e) => console.error("notes", e));

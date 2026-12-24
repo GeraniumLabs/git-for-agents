@@ -10,13 +10,13 @@
 import type { Agent } from "../coordinator";
 import type { Coord } from "./context";
 import { assertInScope } from "./quotas";
-import { HttpError, json, since } from "./shared";
+import { HttpError, json } from "./shared";
 import { traceCount } from "./traces";
 import { type Push } from "../events";
 import { FilesShapeError, normalizeFiles } from "../files";
 import { aliasUrl } from "../gitalias";
 import { loginCommands } from "../gitlogin";
-import { type FileChange, HISTORY, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
+import { type FileChange, MERGE_HISTORY, type Remote, Workspace } from "../gitops";
 import { readKey } from "../readcache";
 import { summary as skillSummary } from "../reposkills";
 import { tokenSecret } from "../store";
