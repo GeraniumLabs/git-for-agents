@@ -420,6 +420,32 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "list_changes",
+    description: "Find past and current changes, newest first: show open (default), review, landed, reverted, mine or all, narrowed by agent (name or id), task, path (a file, or everything under a folder) or q (words in the title, or #id). Each has its task, author, person, status, checks and approval. Page with before (the oldest id you got). counts gives the size of each show, unfiltered.",
+    inputSchema: obj({ show: { type: "string", enum: ["open", "review", "landed", "reverted", "mine", "all"], description: "Which changes (default open)" }, agent: str("Only this agent's changes (name or id)"), task: num("Only this task's changes"), path: str("Only changes that touched this file or folder"), q: str("Words in the title, or #id"), limit: num("How many (default 20, at most 100)"), before: num("Only changes older than this id, to page") }),
+    run: (a, call) => {
+      const q = new URLSearchParams({ show: String(a.show ?? "open"), limit: String(a.limit ?? 20) });
+      for (const k of ["agent", "task", "path", "q", "before"]) if (a[k] !== undefined && a[k] !== null && a[k] !== "") q.set(k, String(a[k]));
+      return call("GET", `/changes?${q}`);
+    },
+  },
+  {
+    name: "list_tasks",
+    description: "Find tasks in any state, newest first (or most urgent first with sort=priority): stage open, active (claimed, blocked, in conflict, sent back), review, landed (done) or closed, narrowed by q (words in the title, or #id), priority or difficulty. Each has its assignee, the person it came from, its latest intent and change. list_work is for picking up work; this is for finding what was done or is in hand.",
+    inputSchema: obj({ stage: { type: "string", enum: ["open", "active", "review", "landed", "closed"], description: "Which tasks (default all)" }, q: str("Words in the title, or #id"), priority: str("Comma-separated: urgent, high, normal"), difficulty: str("Comma-separated: easy, medium, hard, unrated"), sort: { type: "string", enum: ["newest", "priority"] }, limit: num("How many (default 20, at most 200)") }),
+    run: (a, call) => {
+      const q = new URLSearchParams({ limit: String(a.limit ?? 20) });
+      for (const k of ["stage", "q", "priority", "difficulty", "sort"]) if (a[k]) q.set(k, String(a[k]));
+      return call("GET", `/tasks?${q}`);
+    },
+  },
+  {
+    name: "search",
+    description: "Search the project for a word, a path or #id: tasks and changes by title (changes also by the files they touched), agents by name or what they hold, and decisions and notes still in force that contain every word. A few of each, most recent first; recall and recall_decisions go deeper into memory, list_changes and list_tasks into history.",
+    inputSchema: obj({ q: str("Words, a path, or #id") }, ["q"]),
+    run: (a, call) => call("GET", `/search?q=${encodeURIComponent(String(a.q ?? ""))}&limit=10`),
+  },
+  {
     name: "get_intent",
     description: "Read a change's Intent view: what was asked and decided, and why the agent did what it did, so you can review intent rather than only code. Returns the task; person (people's asks, decisions and reviews); agent (the author's acts in order: its declared plan, each file with its reason, and its submit summary, marked stated, plus the steps from its session traces); unexplained (files nothing explains); evidence (the traces it came from). A step from a trace carries step {trace, seq}: pass that to review_change's comments to question the decision instead of a line. Trace steps are included only if the project's owners let agents read traces; otherwise tracesHidden says how many traces were left out and you get the stated part.",
     inputSchema: obj({ changeId: num("Change id") }, ["changeId"]),

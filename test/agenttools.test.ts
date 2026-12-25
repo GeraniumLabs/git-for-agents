@@ -42,3 +42,19 @@ test("log: landed changes, for a path, paged", async () => {
   assert.deepEqual([url(0).searchParams.get("show"), url(0).searchParams.get("limit"), url(0).searchParams.get("path")], ["landed", "20", null]);
   assert.deepEqual([url(1).searchParams.get("path"), url(1).searchParams.get("limit"), url(1).searchParams.get("before")], ["src/coordinator/", "5", "90"]);
 });
+
+test("list_changes, list_tasks and search pass their filters through", async () => {
+  const { tool, url } = await harness(() => ({}));
+  await tool("list_changes", { show: "landed", agent: "ada", task: 7, path: "src/", q: "fix", before: 50 });
+  await tool("list_changes", {});
+  await tool("list_tasks", { stage: "landed", q: "blame" });
+  await tool("search", { q: "src/coordinator/events.ts" });
+  const p = (i: number) => Object.fromEntries(url(i).searchParams);
+  assert.equal(url(0).pathname, "/changes");
+  assert.deepEqual(p(0), { show: "landed", limit: "20", agent: "ada", task: "7", path: "src/", q: "fix", before: "50" });
+  assert.deepEqual(p(1), { show: "open", limit: "20" });
+  assert.equal(url(2).pathname, "/tasks");
+  assert.deepEqual(p(2), { limit: "20", stage: "landed", q: "blame" });
+  assert.equal(url(3).pathname, "/search");
+  assert.equal(p(3).q, "src/coordinator/events.ts");
+});

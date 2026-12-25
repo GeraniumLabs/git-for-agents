@@ -101,6 +101,9 @@ test("the Changes list: open, needs review, needs me, mine and landed, with appr
   assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes/one.txt")).changes.map((c: any) => c.id), [one.id]);
   assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes")).changes.map((c: any) => c.id), [two.id, one.id]);
   assert.equal((await ada.req("GET", "/changes?show=all&path=note")).changes.length, 0, "a folder prefix matches whole names only");
+  assert.deepEqual((await bex.req("GET", "/changes?show=all&agent=ada")).changes.map((c: any) => c.id), [two.id, one.id], "by agent name");
+  assert.equal((await bex.req("GET", "/changes?show=all&agent=bex")).changes.length, 0);
+  assert.deepEqual((await bex.req("GET", `/changes?show=all&task=${one.taskId ?? one.task_id}`)).changes.map((c: any) => c.id), [one.id]);
   const page = await admin.req("GET", "/changes?limit=1");
   assert.equal(page.more, true);
   assert.deepEqual((await admin.req("GET", `/changes?limit=1&before=${page.changes[0].id}`)).changes.map((c: any) => c.id), [one.id]);
