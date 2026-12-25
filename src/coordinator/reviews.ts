@@ -8,6 +8,7 @@ import type { Agent, LoomEvent, Snapshot } from "../coordinator";
 import type { Coord } from "./context";
 import { DELEGATE_ID, HttpError, REVIEW_AGENT_ID, json, randomId, since } from "./shared";
 import { teamMates } from "./teams";
+import { answer, openThread, thread } from "./threads";
 import type { EvalScore } from "../analysis";
 import { carriedApprovers, sameDiff } from "../carryover";
 import { buildBrief, fileStats, isHousekeeping } from "../brief";
@@ -26,7 +27,7 @@ const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
 /** A change's line comments as threads: replies, resolved or not, outdated once the line changed. */
 export function reviewThreads(co: Coord, changeId: number) {
   return co.sql.exec("SELECT id FROM threads WHERE kind = 'review' AND change_id = ? ORDER BY id", changeId).toArray()
-    .map((r) => { const t = co.thread(r.id as number); return { ...t, outdated: !!t.outdated, resolvedByName: co.agentName(t.resolved_by) }; });
+    .map((r) => { const t = thread(co, r.id as number); return { ...t, outdated: !!t.outdated, resolvedByName: co.agentName(t.resolved_by) }; });
 }
 
 /** Open blocking threads, as an author agent needs them: where, what, and what to call. */
@@ -197,7 +198,7 @@ export async function review(co: Coord, actor: Agent, id: number, body: { verdic
   // with a request for changes must be resolved before the change merges.
   const snap = comments.length ? await snapshotOf(co, id, ch.head) : null;
   const threads = comments.map((x) => {
-    const t = co.openThread(actor, { silent: true, kind: "review", changeId: id, path: x.path, line: x.line, body: x.body, to: ch.agent_id });
+    const t = openThread(co, actor, { silent: true, kind: "review", changeId: id, path: x.path, line: x.line, body: x.body, to: ch.agent_id });
     const lineText = x.line && x.path ? snap?.after[x.path]?.split("\n")[x.line - 1] ?? null : null;
     co.sql.exec("UPDATE threads SET head = ?, line_text = ?, blocking = ?, trace_id = ?, trace_seq = ? WHERE id = ?", ch.head, lineText, (x.blocking ?? body.verdict === "request_changes") ? 1 : 0, x.step?.trace ?? null, x.step?.seq ?? null, t.id);
     return t.id as number;
@@ -681,11 +682,11 @@ export function sweepReviewRequests(co: Coord) {
 export function sweepQuestions(co: Coord) {
   const now = Date.now();
   for (const r of co.sql.exec("SELECT id FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL AND deadline <= ?", now).toArray()) {
-    const t = co.thread(r.id as number);
+    const t = thread(co, r.id as number);
     const asker: Agent = { id: t.created_by, name: co.agentName(t.created_by) ?? t.created_by, role: "builder" };
     const text = `No one answered in time, so ${asker.name} goes ahead with its default: ${t.default_answer}`;
     co.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", t.id, asker.id, text, now);
-    co.answer(t, asker, t.default_answer, true);
+    answer(co, t, asker, t.default_answer, true);
   }
   return co.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
 }
