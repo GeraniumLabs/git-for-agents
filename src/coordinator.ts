@@ -19,7 +19,7 @@ import { symbolsTouched } from "./familiarity";
 import { type CheckSize } from "./checks";
 import { EMPTY_DELIVERABLES, EMPTY_RECORD, deliverableRates, describeDeliverables, tally, trust, type DeliverableRecord, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
-import { countTests, isHousekeeping, isTest, suggestCheck } from "./brief";
+import { countTests, isTest, suggestCheck } from "./brief";
 import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
@@ -41,7 +41,7 @@ import { keepIds, readIds } from "./tasklists";
 import { type Difficulty, difficultyFilter } from "./difficulty";
 import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parsePromoteTo, parseTaskKind, utf8Bytes, validateDeliverableInput, type PromoteTo } from "./deliverables";
-import { filterStackUndeclared, validateBaseChange } from "./stacking";
+import { validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
 import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readModeSetting, type ModeSetting } from "./reviewmode";
@@ -58,7 +58,7 @@ import { registryRoute } from "./coordinator/registry";
 import { answer, answerGroup, openThread, post, reopenThread, resolveThread, thread, threads } from "./coordinator/threads";
 import { assertCanReadTraces, attach, canReadTraces, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
-import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
+import { activeIntents, adoptIntents, checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds, undeclared } from "./coordinator/tasks";
 import { agentEvalDue, agentReviewDue, assignReviewer, briefFor, carryApprovals, checkChangeIntent, interdiff, markOutdated, openBlockingThreads, openThreadList, rankedCandidates, requestReviewers, respondToReview, review, reviewAgentSource, reviewModel, reviewQueue, reviewRequests, reviewTasks, reviewThreads, reviewerCandidates, reviewersLeft, sweepAgentEvals, sweepAgentReviews, sweepQuestions, sweepReviewRequests, takeReview } from "./coordinator/reviews";
 import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView } from "./coordinator/events";
 import { createHook, emailPerson, emailView, hookRows, queueStandin, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
@@ -1180,14 +1180,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
       explained: c.explained ? JSON.parse(c.explained as string) : {},
     } as any;
   }
-  activeIntents(excludeAgent?: string) {
-    return this.sql
-      .exec("SELECT * FROM intents WHERE released_at IS NULL")
-      .toArray()
-      .filter((r) => r.agent_id !== excludeAgent)
-      .map((r) => ({ ...r, paths: JSON.parse(r.paths as string), reasons: r.reasons ? JSON.parse(r.reasons as string) : {} })) as any[];
-  }
-
   // ── HTTP entry point (called by the Worker) ──────────────────────────────
 
   async fetch(req: Request): Promise<Response> {
@@ -1979,7 +1971,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!analysis.files.length) throw new HttpError(400, "the workspace has no changes against main");
     assertInScope(this, actor, analysis.files.map((f) => f.path), "change");
 
-    this.adoptIntents(body.taskId, actor.id, analysis.files);
+    adoptIntents(this, body.taskId, actor.id, analysis.files);
     const existing = this.sql.exec("SELECT id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", body.taskId).toArray()[0];
     if (existing) return this.updateChange(actor, existing.id as number, body);
     const baseChangeId = body.baseChangeId === undefined ? null : body.baseChangeId;
@@ -1987,7 +1979,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const check = this.checkBaseChange(null, baseChangeId);
       if (!check.ok) throw new HttpError(400, check.error);
     }
-    const undeclared = this.undeclared(body.taskId, analysis.files, baseChangeId);
+    const outside = undeclared(this, body.taskId, analysis.files, baseChangeId);
 
     const now = Date.now();
     assertChangeQuota(this, actor);
@@ -1999,14 +1991,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
       .exec(`INSERT INTO changes (task_id, agent_id, workspace, title, summary, head, base, base_version, status, files, undeclared, symbols, explained, created_at, updated_at, human, base_change_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         body.taskId, actor.id, task.workspace, body.title ?? task.title, body.summary ?? "", analysis.head, analysis.base, wsRow.base_version,
-        status, JSON.stringify(analysis.files), JSON.stringify(undeclared), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id), baseChangeId)
+        status, JSON.stringify(analysis.files), JSON.stringify(outside), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id), baseChangeId)
       .one();
     const id = row.id as number;
     this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?), skill_lint = ? WHERE id = ?", body.taskId, analysis.skillLint, id);
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
     await this.saveContext(id, actor, body, analysis.patch, analysis.head, analysis.snapshot);
     await checkChangeIntent(this, id, analysis.patch);
-    this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}), ...(status === "queued" && this.reviewModeFor(submitTeam).mode === "turbo" ? { turbo: true } : {}) } });
+    this.emit("change.submitted", { actor: actor.id, task: body.taskId, change: id, data: { title: body.title ?? task.title, files: analysis.files, undeclared: outside, status, ...(noReview && status === "queued" && this.requiredApprovals > 0 ? { noReview: this.noReviewPaths } : {}), ...(status === "queued" && this.reviewModeFor(submitTeam).mode === "turbo" ? { turbo: true } : {}) } });
     this.lintNotice(id, body.taskId, actor.id, analysis.skillLint);
     // A reviewer can find the change, approve it and the queue land it while
     // the context is saved; then there's nothing left to ask for or enqueue.
@@ -2048,10 +2040,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (!check.ok) throw new HttpError(400, check.error);
     }
     const status = this.requiredFor(analysis.files, ch.team as number | null) > 0 || this.guardedFiles(analysis.files, ch.team as number | null).length || this.openContest(ch.task_id) || personApproves(this, id) ? "review" : "queued";
-    this.adoptIntents(ch.task_id, ch.agent_id, analysis.files);
+    adoptIntents(this, ch.task_id, ch.agent_id, analysis.files);
     const explained = { ...ch.explained, ...explanationsOf(body.explanations) };
     this.sql.exec("UPDATE changes SET head = ?, base = ?, files = ?, undeclared = ?, symbols = ?, explained = ?, status = ?, summary = COALESCE(?, summary), conflicts = NULL, base_change_id = ?, skill_lint = ?, updated_at = ? WHERE id = ?",
-      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(this.undeclared(ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, analysis.skillLint, Date.now(), id);
+      analysis.head, analysis.base, JSON.stringify(analysis.files), JSON.stringify(undeclared(this, ch.task_id, analysis.files, baseChangeId)), JSON.stringify(analysis.symbols), JSON.stringify(explained), status, body.summary ?? null, baseChangeId, analysis.skillLint, Date.now(), id);
     // An update (or a sync) without new context keeps what the author said
     // at submit; new context is merged over it, key by key.
     const prev = contextOf((await (await this.context.get(`${this.project}/changes/${id}/context.json`))?.json<{ context?: unknown }>())?.context);
@@ -2123,59 +2115,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.meta("rules_protected") !== "off";
   }
 
-  /**
-   * The task an intent is for. An intent without one never counts for any
-   * change, so every file the agent then touches reads as outside its intent.
-   * Agents leave it out (or spell it task_id); when they hold one task it can
-   * only be that one, and when they hold several we ask rather than guess.
-   */
-  intentTask(actor: Agent, body: Record<string, any>): number | undefined {
-    const given = body.taskId ?? body.task_id ?? body.task;
-    if (given != null && given !== "") {
-      const id = Number(given);
-      if (!Number.isInteger(id)) throw new HttpError(400, `taskId must be a task number, not ${JSON.stringify(given)}`);
-      this.task(id);
-      return id;
-    }
-    const held = this.sql.exec("SELECT id, title FROM tasks WHERE assignee = ? AND status NOT IN ('merged','abandoned') ORDER BY id", actor.id).toArray();
-    if (held.length === 1) return held[0].id as number;
-    if (held.length > 1) throw new HttpError(400, `pass taskId: you (${actor.name}) hold ${held.length} tasks (${held.map((t) => `#${t.id} ${t.title}`).join("; ")}). If sub-agents share your key, give each its own name with \`as\`.`);
-    return undefined;
-  }
-
-  /**
-   * Intents the author declared without a task, adopted by the task whose
-   * change touches their paths, when the task has none of its own. Covers
-   * intents declared before declare_intent filled the task in.
-   */
-  private adoptIntents(taskId: number, agentId: string, files: FileChange[]) {
-    if (this.sql.exec("SELECT 1 FROM intents WHERE task_id = ? LIMIT 1", taskId).toArray().length) return;
-    const loose = this.sql.exec("SELECT id, paths FROM intents WHERE task_id IS NULL AND agent_id = ? AND released_at IS NULL", agentId).toArray();
-    for (const r of loose) {
-      const paths = JSON.parse(r.paths as string) as string[];
-      if (files.some((f) => paths.some((p) => matches(p, f.path)))) this.sql.exec("UPDATE intents SET task_id = ? WHERE id = ?", taskId, r.id);
-    }
-  }
-
   private checkBaseChange(changeId: number | null, baseChangeId: number | null | undefined) {
     return validateBaseChange(changeId, baseChangeId, (id) => {
       const row = this.sql.exec("SELECT id, base_change_id FROM changes WHERE id = ?", id).toArray()[0];
       if (!row) return null;
       return { id: row.id as number, baseChangeId: (row.base_change_id as number | null) ?? null };
     });
-  }
-
-  /** Files a change touches that its task never declared an intent for (excluding parent stack files). Lockfiles and ignore lists don't need declaring. */
-  undeclared(taskId: number, files: FileChange[], baseChangeId?: number | null): string[] {
-    const declared = this.sql.exec("SELECT paths FROM intents WHERE task_id = ?", taskId).toArray().flatMap((r) => JSON.parse(r.paths as string) as string[]);
-    const parentFiles: string[] = [];
-    if (baseChangeId != null) {
-      const parent = this.sql.exec("SELECT files FROM changes WHERE id = ?", baseChangeId).toArray()[0];
-      if (parent?.files) {
-        for (const f of JSON.parse(parent.files as string) as FileChange[]) parentFiles.push(f.path);
-      }
-    }
-    return filterStackUndeclared(files.map((f) => f.path), declared, parentFiles, isHousekeeping);
   }
 
   requestReview(id: number, author: string) {
@@ -5396,7 +5341,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (!areas.has(k)) areas.set(k, { path: k, agents: new Set(), intents: 0, inFlight: 0, merged: 0, conflicts: 0 });
       return areas.get(k)!;
     };
-    for (const i of this.activeIntents()) for (const p of new Set((i.paths as string[]).map(folder))) { const a = get(p, true); a.intents++; a.agents.add(i.agent_id); }
+    for (const i of activeIntents(this)) for (const p of new Set((i.paths as string[]).map(folder))) { const a = get(p, true); a.intents++; a.agents.add(i.agent_id); }
     for (const c of this.sql.exec("SELECT files, agent_id FROM changes WHERE status IN ('review','queued','merging','conflict','changes_requested','checks_failed')").toArray()) {
       for (const f of new Set((JSON.parse(c.files as string) as FileChange[]).map((f) => f.path))) { const a = get(f); a.inFlight++; a.agents.add(c.agent_id as string); }
     }
@@ -5420,7 +5365,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const root = path === "(root)";
     const prefix = path.replace(/\/?$/, "/");
     const inside = (p: string) => root ? !p.replace(/\*.*$/, "").includes("/") : p.startsWith(prefix) || p.replace(/\*.*$/, "") === prefix.slice(0, -1);
-    const intents = this.activeIntents().filter((i) => (i.paths as string[]).some(inside)).map((i) => ({
+    const intents = activeIntents(this).filter((i) => (i.paths as string[]).some(inside)).map((i) => ({
       agent: i.agent_id as string, agentName: this.agentName(i.agent_id) ?? i.agent_id, task: i.task_id as number, taskTitle: (this.sql.exec("SELECT title FROM tasks WHERE id = ?", i.task_id).toArray()[0]?.title as string) ?? null,
       paths: (i.paths as string[]).filter(inside), since: i.created_at as number,
     }));
@@ -5915,7 +5860,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return {
       delegate: { ...this.delegateConfig, id: DELEGATE_ID, jevConnected: !!this.jevSource(), jevUses: this.jevSource() },
       project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: remoteUrl(this, this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
-      agents, agentStates: this.agentStates(), tasks, reviewTasks: reviewTasks(this), intents: this.activeIntents(), changes, reviews, events,
+      agents, agentStates: this.agentStates(), tasks, reviewTasks: reviewTasks(this), intents: activeIntents(this), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
       threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => thread(this, r.id as number)),
     };

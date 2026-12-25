@@ -17,6 +17,8 @@ import { PRESENT_MS } from "../memory";
 import { anyOverlap, matches, normalizePattern } from "../paths";
 import { RELEASE_MS, canTakeOver } from "../presence";
 import { TaskListError, parseIds, readIds } from "../tasklists";
+import { isHousekeeping } from "../brief";
+import { filterStackUndeclared } from "../stacking";
 
 /** Task ids from a request field: a list of ids of tasks on this board, or a 400 saying what's wrong. */
 export function taskIds(co: Coord, field: string, value: unknown, self?: number): number[] {
@@ -245,12 +247,68 @@ export function releaseTask(co: Coord, actor: Agent, taskId: number, reason?: st
   co.emit("task.released", { actor: actor.id, task: taskId, data: { reason: reason ?? "" } });
   return co.task(taskId);
 }
+/** Intents nobody has released, paths and reasons parsed; excludeAgent leaves one agent's out. */
+export function activeIntents(co: Coord, excludeAgent?: string) {
+  return co.sql
+    .exec("SELECT * FROM intents WHERE released_at IS NULL")
+    .toArray()
+    .filter((r) => r.agent_id !== excludeAgent)
+    .map((r) => ({ ...r, paths: JSON.parse(r.paths as string), reasons: r.reasons ? JSON.parse(r.reasons as string) : {} })) as any[];
+}
+
+/**
+ * The task an intent is for. An intent without one never counts for any
+ * change, so every file the agent then touches reads as outside its intent.
+ * Agents leave it out (or spell it task_id); when they hold one task it can
+ * only be that one, and when they hold several we ask rather than guess.
+ */
+export function intentTask(co: Coord, actor: Agent, body: Record<string, any>): number | undefined {
+  const given = body.taskId ?? body.task_id ?? body.task;
+  if (given != null && given !== "") {
+    const id = Number(given);
+    if (!Number.isInteger(id)) throw new HttpError(400, `taskId must be a task number, not ${JSON.stringify(given)}`);
+    co.task(id);
+    return id;
+  }
+  const held = co.sql.exec("SELECT id, title FROM tasks WHERE assignee = ? AND status NOT IN ('merged','abandoned') ORDER BY id", actor.id).toArray();
+  if (held.length === 1) return held[0].id as number;
+  if (held.length > 1) throw new HttpError(400, `pass taskId: you (${actor.name}) hold ${held.length} tasks (${held.map((t) => `#${t.id} ${t.title}`).join("; ")}). If sub-agents share your key, give each its own name with \`as\`.`);
+  return undefined;
+}
+
+/**
+ * Intents the author declared without a task, adopted by the task whose
+ * change touches their paths, when the task has none of its own. Covers
+ * intents declared before declare_intent filled the task in.
+ */
+export function adoptIntents(co: Coord, taskId: number, agentId: string, files: FileChange[]) {
+  if (co.sql.exec("SELECT 1 FROM intents WHERE task_id = ? LIMIT 1", taskId).toArray().length) return;
+  const loose = co.sql.exec("SELECT id, paths FROM intents WHERE task_id IS NULL AND agent_id = ? AND released_at IS NULL", agentId).toArray();
+  for (const r of loose) {
+    const paths = JSON.parse(r.paths as string) as string[];
+    if (files.some((f) => paths.some((p) => matches(p, f.path)))) co.sql.exec("UPDATE intents SET task_id = ? WHERE id = ?", taskId, r.id);
+  }
+}
+
+/** Files a change touches that its task never declared an intent for (excluding parent stack files). Lockfiles and ignore lists don't need declaring. */
+export function undeclared(co: Coord, taskId: number, files: FileChange[], baseChangeId?: number | null): string[] {
+  const declared = co.sql.exec("SELECT paths FROM intents WHERE task_id = ?", taskId).toArray().flatMap((r) => JSON.parse(r.paths as string) as string[]);
+  const parentFiles: string[] = [];
+  if (baseChangeId != null) {
+    const parent = co.sql.exec("SELECT files FROM changes WHERE id = ?", baseChangeId).toArray()[0];
+    if (parent?.files) {
+      for (const f of JSON.parse(parent.files as string) as FileChange[]) parentFiles.push(f.path);
+    }
+  }
+  return filterStackUndeclared(files.map((f) => f.path), declared, parentFiles, isHousekeeping);
+}
+
 
 export async function declareIntent(co: Coord, actor: Agent, body: { taskId?: number; paths: string[]; description?: string; reasons?: unknown }) {
   let paths = (body.paths ?? []).map(normalizePattern).filter(Boolean);
   if (!paths.length) throw new HttpError(400, "paths is required");
   assertInScope(co, actor, paths, "declare an intent on", true);
-  body = { ...body, taskId: co.intentTask(actor, body) };
+  body = { ...body, taskId: intentTask(co, actor, body) };
   const reasons = explanationsOf(body.reasons);
   // Declaring again for the same task widens the intent you already have, rather than stacking another.
   const had = body.taskId != null ? co.sql.exec("SELECT * FROM intents WHERE agent_id = ? AND task_id = ? AND released_at IS NULL ORDER BY id DESC LIMIT 1", actor.id, body.taskId).toArray()[0] : undefined;
@@ -274,7 +332,7 @@ export async function declareIntent(co: Coord, actor: Agent, body: { taskId?: nu
   // Attempts at the same contest overlap by design; that isn't a collision.
   const siblings = new Set<number>(body.taskId && co.task(body.taskId).attempt ? co.contestAttempts(co.task(body.taskId).parent).map((t) => t.id as number) : []);
   // Only what's new can newly collide: a widened intent doesn't warn others again about paths they already heard of.
-  const overlaps = co.activeIntents(actor.id)
+  const overlaps = activeIntents(co, actor.id)
     .filter((i) => !siblings.has(i.task_id))
     .map((i) => ({ intent: i.id, agent: i.agent_id, agentName: co.agentName(i.agent_id), task: i.task_id, description: i.description, paths: anyOverlap(added, i.paths) }))
     .filter((o) => o.paths.length);
@@ -305,7 +363,7 @@ export async function declareIntent(co: Coord, actor: Agent, body: { taskId?: nu
 /** A task's open change re-checks which of its files are outside the intent, once the intent grew. */
 export function refreshUndeclared(co: Coord, taskId: number) {
   for (const c of co.sql.exec("SELECT id, files, base_change_id FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned','closed')", taskId).toArray()) {
-    co.sql.exec("UPDATE changes SET undeclared = ? WHERE id = ?", JSON.stringify(co.undeclared(taskId, JSON.parse(c.files as string), (c.base_change_id as number | null) ?? null)), c.id);
+    co.sql.exec("UPDATE changes SET undeclared = ? WHERE id = ?", JSON.stringify(undeclared(co, taskId, JSON.parse(c.files as string), (c.base_change_id as number | null) ?? null)), c.id);
   }
 }
 

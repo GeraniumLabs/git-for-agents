@@ -7,6 +7,7 @@
 
 import type { Agent, Role } from "../coordinator";
 import type { Coord } from "./context";
+import { activeIntents } from "./tasks";
 import { mainRemote, openMain, openRepo, remote, token } from "./git";
 import { mirrorSoon, serialTags, syncTags, tagsPending } from "./mirror";
 import { learn } from "./reviews";
@@ -482,7 +483,7 @@ export function countMergeFailure(co: Coord, ch: any, error: string, reconciled 
 
 /** Main moved: tell every other active agent whose work touches what landed. */
 export function adviseStale(co: Coord, mergedChange: number, paths: string[]) {
-  const intents = co.activeIntents();
+  const intents = activeIntents(co);
   const notified = new Set<string>();
   for (const i of intents) {
     const hit = paths.filter((p) => i.paths.some((pat: string) => matches(pat, p)));
