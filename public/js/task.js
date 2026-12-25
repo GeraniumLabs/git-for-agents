@@ -49,7 +49,7 @@ function deliverableMain(t, dv) {
     ${dv.attachments?.length ? panel("Attachments", attachmentsHtml(dv.attachments, { where: false }), `<small>${dv.attachments.length}</small>`) : ""}
     ${links ? panel("Links", links) : ""}
     ${context ? panel("Context", context) : ""}
-    ${reviews.length ? panel("Reviews of this revision", reviews.map((r) => `<div class="card inbox"><div class="kicker">${delivPill(r.verdict)} · ${esc(r.reviewerName ?? r.reviewer)} · ${ago(r.createdAt)} ago</div>${r.feedback ? `<div class="md">${md(r.feedback)}</div>` : ""}</div>`).join("")) : ""}`;
+    ${reviews.length ? panel("Reviews of this revision", reviews.map((r) => `<div class="card inbox"><div class="kicker">${delivPill(r.verdict)} · ${esc(r.reviewerName ?? r.reviewer)} · ${ago(r.createdAt)} ago${r.promotedNoteId ? ` · kept as note #${r.promotedNoteId}` : ""}${r.promotedDecisionId ? ` · kept as decision #${r.promotedDecisionId}` : ""}</div>${r.feedback ? `<div class="md">${md(r.feedback)}</div>` : ""}</div>`).join("")) : ""}`;
 }
 /** The side column: the review box for a person, and every revision. */
 function deliverableSide(t, dv) {
@@ -63,6 +63,8 @@ function deliverableSide(t, dv) {
       <p class="meta">Approving marks task #${t.id} done and frees the tasks waiting on it. Requesting revisions sends your feedback to ${esc(name(d.agentId))}, who hands in a new revision.</p>
       <label class="dv-fb-label" for="dv-feedback">Feedback <span class="meta">(Markdown; needed to request revisions)</span></label>
       <textarea id="dv-feedback" rows="5" placeholder="What's good, and what has to change"></textarea>
+      <label class="check dv-promote"><input type="checkbox" id="dv-promote"> On approval, keep it for the agents who come after as a <select id="dv-promote-kind" aria-label="Keep it as"><option value="note">note</option><option value="decision">decision</option></select></label>
+      <p class="meta dv-promote-help">A note is what agents learn; a decision is a rule they follow. It says the deliverable's title and the start of its body, linked to task #${t.id}.</p>
       <div class="row dv-actions"><button id="dv-approve" title="Approve and mark the task done (a)">Approve and mark done</button><button class="ghost" id="dv-revise" title="Send it back with your feedback (r)">Request revisions</button></div>
       <p class="meta dv-keys">Keys: <kbd>a</kbd> approve · <kbd>r</kbd> write feedback</p></div></section>`;
   const revs = dv.revisions.length > 1 ? panel("Revisions", dv.revisions.map((r) => `<div class="qrow${r.revision === d?.revision ? " on" : ""}">${r.revision === d?.revision ? `<b>Revision ${r.revision}</b>` : `<a data-dv-rev="${r.revision}">Revision ${r.revision}</a>`} <span class="grow ellipsis">${esc(r.title)}</span>${delivPill(r.status)}<span class="meta">${ago(r.createdAt)} ago</span></div>`).join(""), `<small>${dv.revisions.length}</small>`) : "";
@@ -117,7 +119,8 @@ function wireDeliverable(t, dv) {
     const feedback = fb.value.trim();
     for (const b of box.querySelectorAll("button")) b.disabled = true;
     try {
-      await act("POST", `/tasks/${t.id}/deliverables/${d.revision}/review`, { verdict, feedback: feedback || undefined });
+      const keep = verdict === "approved" && $("#dv-promote")?.checked ? { kind: $("#dv-promote-kind").value } : undefined;
+      await act("POST", `/tasks/${t.id}/deliverables/${d.revision}/review`, { verdict, feedback: feedback || undefined, promoteTo: keep });
     } catch {
       // A newer revision may have come in while the person read this one; the reload shows it.
       for (const b of box.querySelectorAll("button")) b.disabled = false;
@@ -126,7 +129,7 @@ function wireDeliverable(t, dv) {
       return;
     }
     track("deliverable_reviewed", { verdict });
-    toast(verdict === "approved" ? `Approved. Task #${t.id} is done.` : `Sent back to ${name(d.agentId)} with your feedback.`);
+    toast(verdict === "approved" ? `Approved. Task #${t.id} is done.${$("#dv-promote")?.checked ? ` Kept as a ${$("#dv-promote-kind").value}.` : ""}` : `Sent back to ${name(d.agentId)} with your feedback.`);
     loadTask(t.id);
   };
   $("#dv-approve").onclick = async () => {

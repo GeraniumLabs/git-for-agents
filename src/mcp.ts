@@ -264,12 +264,13 @@ const TOOLS: Tool[] = [
   },
   {
     name: "review_deliverable",
-    description: "Human review for a deliverable task awaiting review. Approve to mark the task done and unblock dependents, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
+    description: "Human review for a deliverable task awaiting review (a person, or a stand-in key with the approve_deliverables right). Approve to mark the task done and unblock dependents, optionally keeping it as a note or decision with promoteTo, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
     inputSchema: obj({
       taskId: num("Deliverable task id"),
       revision: num("Revision number being reviewed (409 if stale)"),
       verdict: { type: "string", enum: ["approved", "revision_requested"] },
       feedback: str("Markdown review feedback (required when verdict='revision_requested', max 16 KB)"),
+      promoteTo: { type: "object", description: "Only with verdict 'approved': keep what it settled for the agents who come after. {kind: 'note' | 'decision', noteKind?: fact|gotcha|convention|howto, text?: defaults to the title and start of the body, question?: for a decision, paths?: path patterns it bears on}" },
     }, ["taskId", "revision", "verdict"]),
     run: (a, call) => call("POST", `/tasks/${a.taskId}/deliverables/review`, a),
   },
