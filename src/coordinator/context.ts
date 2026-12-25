@@ -31,7 +31,6 @@ export type Coord = Pick<ProjectCoordinator,
   | "decisionRows"
   | "explainedFor"
   | "humansMap"
-  | "profile"
   | "project"
   | "projectKey"
   | "taskFrom"
@@ -127,4 +126,6 @@ export type Coord = Pick<ProjectCoordinator,
   | "previewSettings"
   | "citing"
   | "threadPaths"
+  | "noteRows"
+  | "trustOf"
 >;

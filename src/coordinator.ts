@@ -26,7 +26,6 @@ import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type I
 import { checkSize } from "./attachments";
 import { redact, traceKeys, traceLimits } from "./traces";
 import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
-import { searchWords } from "./search";
 import { needsPerson } from "./notify";
 import { foldReviewAsks, type ReviewAskRow } from "./reviewasks";
 import { MAX_FILE_BYTES, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
@@ -53,6 +52,7 @@ import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, 
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
 import { addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertLeads, assignTeamTask, closeTeam, createTeam, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { activity, profile, search } from "./coordinator/activity";
 import { answer, answerGroup, openThread, post, reopenThread, resolveThread, thread, threads } from "./coordinator/threads";
 import { assertCanReadTraces, attach, canReadTraces, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
@@ -1489,10 +1489,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "teams" && b && c === "review-mode") return json(this.reviewModeView(Number(b)));
       if (a === "teams" && b && !c) return json(teamView(this, Number(b)));
       if (a === "teams" && b && c === "bundle" && !d) return json(teamBundle(this, Number(b)));
-      if (a === "search") return json(this.search(url.searchParams));
+      if (a === "search") return json(search(this, url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
-      if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
-      if (a === "agents" && b && c !== "limits") return json(this.profile(b));
+      if (a === "agents" && b && c === "trust") return json(this.trustOf(profile(this, b).agent.id));
+      if (a === "agents" && b && c !== "limits") return json(profile(this, b));
       if (a === "events" && !b) return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
       if (a === "tasks" && !b) return json(listTasks(this, url.searchParams));
       if (a === "changes" && !b) return json(listChanges(this, url.searchParams, await this.viewer(req)));
@@ -1507,7 +1507,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "changes" && b && c !== "intent") return json(await this.changeDetail(Number(b)));
       if (a === "review-tasks") return json(reviewTasks(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
       if (a === "reviews") return json(await reviewQueue(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
-      if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
+      if (a === "activity") return json(activity(this, url.searchParams.get("agent"), url.searchParams.get("range")));
       if (a === "usage" && b === "tools") return json(this.toolUsage.summary(Number(url.searchParams.get("days") ?? 30) || 30));
       if (a === "files") return this.metered(req, a, b, url.searchParams, await readFiles(this, url.searchParams));
       if (a === "codemap") {
@@ -1655,7 +1655,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (m === "POST") return json(setEmail(this, actor, body.email));
     }
     if (a === "agents" && b && c === "limits") {
-      const target = this.profile(b).agent;
+      const target = profile(this, b).agent;
       if (m === "GET") { if (!actor.owner && actor.id !== target.id) throw new HttpError(403, "only owners and the agent itself see its limits"); return json(limitsView(this, target.id)); }
       ownerOnly("set an agent's limits");
       return json(setAgentLimits(this, actor, target.id, body));
@@ -1676,11 +1676,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "agents" && b && c === "human" && m === "POST") {
       ownerOnly("say whose agent this is");
-      return json(this.setAgentHuman(actor, this.profile(b).agent.id, body.login ?? body.human ?? null));
+      return json(this.setAgentHuman(actor, profile(this, b).agent.id, body.login ?? body.human ?? null));
     }
     if (a === "agents" && b && c === "key" && m === "POST") {
       ownerOnly("replace another agent's key");
-      return json(await rotateKey(this, actor, this.profile(b).agent.id));
+      return json(await rotateKey(this, actor, profile(this, b).agent.id));
     }
     if (a === "agents" && !b && m === "POST") {
       ownerOnly("add agents");
@@ -2596,7 +2596,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** A person-readable track record and the weight it earns. */
-  private trustOf(agent: string) {
+  trustOf(agent: string) {
     const record = this.trackRecord(agent);
     return { ...trust(record), record };
   }
@@ -5537,40 +5537,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Find agents, tasks, changes and files by name, title, path or number. */
-  private search(q: URLSearchParams) {
-    const text = (q.get("q") ?? "").trim();
-    const state = q.get("state");
-    const limit = Math.min(Number(q.get("limit") ?? 20), 200);
-    // instr, not LIKE: Durable Object SQLite refuses a LIKE pattern over 50 bytes, and a pasted path is longer.
-    const like = text.toLowerCase();
-    const num = Number(text.replace(/^#/, ""));
-    let agents = this.agentStates(
-      text ? "WHERE instr(lower(a.name), ?) > 0 OR instr(lower(a.id), ?) > 0 OR a.id IN (SELECT assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ?) OR a.id IN (SELECT agent_id FROM intents WHERE released_at IS NULL AND instr(lower(paths), ?) > 0) OR a.id IN (SELECT agent_id FROM changes WHERE id = ?)" : "",
-      ...(text ? [like, like, like, num || -1, like, num || -1] : []),
-    ).filter((a) => a.state !== "human" || !state);
-    // "present": every agent that isn't away, the ones a person might steer right now.
-    // A state's list matches the dashboard's count: one row per name, in its busiest state.
-    if (state) {
-      const records = new Map<string, number>();
-      for (const a of agents) if (a.state !== "human") records.set(a.name.trim().toLowerCase(), (records.get(a.name.trim().toLowerCase()) ?? 0) + 1);
-      agents = byName(agents).map((a) => ({ ...a, records: records.get(a.name.trim().toLowerCase()) ?? 1 }));
-    }
-    if (state === "present") agents = agents.filter((a) => a.state !== "human" && a.state !== "away" && a.state !== "gone");
-    else if (state) agents = agents.filter((a) => a.state === state);
-    agents.sort((a, b) => b.lastSeen - a.lastSeen);
-    const total = agents.length;
-    const tasks = text ? this.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ? ORDER BY updated_at DESC LIMIT 8", like, num || -1).toArray().map((t) => ({ ...t, assigneeName: this.agentName(t.assignee as string) })) : [];
-    const changes = text ? this.sql.exec("SELECT id, title, status, agent_id FROM changes WHERE instr(lower(title), ?) > 0 OR id = ? OR instr(lower(files), ?) > 0 ORDER BY updated_at DESC LIMIT 8", like, num || -1, like).toArray().map((c) => ({ ...c, agentName: this.agentName(c.agent_id as string) })) : [];
-    // Decisions and agent notes still in force, matched by every word that carries the query.
-    const words = text ? searchWords(text) : [];
-    const all = (expr: string) => words.map(() => `instr(lower(${expr}), ?) > 0`).join(" AND ");
-    const decisions = words.length ? this.decisionRows(`retired_at IS NULL AND ${all("coalesce(question, '') || ' ' || decision || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
-      .map((d: any) => ({ id: d.id, kind: d.kind, question: d.question, decision: d.decision, paths: d.paths, by: d.by, byName: d.byName, task: d.task_id, change: d.change_id, createdAt: d.created_at })) : [];
-    const notes = words.length ? this.noteRows(`retired_at IS NULL AND ${all("text || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
-      .map((n) => ({ id: n.id, kind: n.kind, text: n.text, paths: n.paths, by: n.by, byName: n.byName, task: n.task, change: n.change, createdAt: n.createdAt })) : [];
-    return { agents: agents.slice(0, limit), total, tasks, changes, decisions, notes };
-  }
-
   /** One agent, when someone needs to track it down. */
   /** Wake for whichever comes first: a queued merge retry or a review request deadline. */
   async armAlarm(at: number) {
@@ -5627,84 +5593,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.env.LOOM_AI_GATEWAY || "default";
   }
 
-  // ── contribution activity, for the grids ───────────────────────────────
-
-  /** Commits, changes and reviews per time bucket: a year of days, or finer for a young project. */
-  private activity(agent: string | null, range: string | null) {
-    const now = Date.now();
-    const types = { "workspace.committed": "commits", "change.submitted": "changes", "review.submitted": "reviews" } as const;
-    const id = agent ? this.sql.exec("SELECT id FROM agents WHERE id = ? OR name = ?", agent, agent).toArray()[0]?.id as string : null;
-    if (agent && !id) throw new HttpError(404, `no agent ${agent}`);
-    const first = (this.sql.exec(`SELECT MIN(ts) AS t FROM events WHERE type IN ('workspace.committed','change.submitted','review.submitted')${id ? " AND actor = ?" : ""}`, ...(id ? [id] : [])).one().t as number) ?? now;
-    const year = range === "year" || (range !== "recent" && now - first > 7 * 86400_000);
-    let start: number, bucketMs: number, n: number;
-    if (year) {
-      // GitHub's layout: 53 week columns ending this week, Sunday at the top.
-      bucketMs = 86400_000;
-      const today = new Date(now); today.setHours(0, 0, 0, 0);
-      start = today.getTime() - (52 * 7 + today.getDay()) * bucketMs;
-      n = 53 * 7;
-    } else {
-      // Pick the smallest tidy square size that fits the project's life in 26 columns.
-      n = 26 * 7;
-      const span = Math.max(now - first, 5 * 60_000);
-      const NICE = [2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].map((s) => s * 1000);
-      bucketMs = NICE.find((b) => b * n >= span * 1.1) ?? 86400_000;
-      start = Math.floor((now - bucketMs * (n - 1)) / bucketMs) * bucketMs;
-    }
-    const cells = Array.from({ length: n }, () => ({ commits: 0, changes: 0, reviews: 0 }));
-    const rows = this.sql.exec(`SELECT CAST((ts - ?) / ? AS INTEGER) AS b, type, COUNT(*) AS n FROM events
-                                WHERE ts >= ? AND type IN ('workspace.committed','change.submitted','review.submitted')${id ? " AND actor = ?" : ""} GROUP BY b, type`,
-      start, bucketMs, start, ...(id ? [id] : [])).toArray();
-    for (const r of rows) {
-      const c = cells[r.b as number];
-      if (c) c[types[r.type as keyof typeof types]] += r.n as number;
-    }
-    return { range: year ? "year" : "recent", start, bucketMs, now, agent: id, cells };
-  }
-
-  /** What an agent has reviewed, and how fast it answers review requests. */
-  private reviewStats(id: string) {
-    const v = this.sql.exec("SELECT verdict, COUNT(*) AS n FROM reviews WHERE reviewer = ? GROUP BY verdict", id).toArray();
-    const waits = this.sql.exec("SELECT done_at - created_at AS w FROM review_requests WHERE reviewer = ? AND status = 'done' AND done_at IS NOT NULL ORDER BY w", id).toArray().map((r) => r.w as number);
-    const by = Object.fromEntries(v.map((r) => [r.verdict, r.n]));
-    return { approved: by.approve ?? 0, changesRequested: by.request_changes ?? 0, comments: by.comment ?? 0, answered: waits.length, medianResponseMs: waits.length ? waits[Math.floor(waits.length / 2)] : null };
-  }
-
-  /** The code an agent knows best: files it wrote or reviewed, with the symbols it touched. */
-  private knows(id: string) {
-    const rows = this.sql.exec("SELECT path, symbol, kind, n, last_at FROM familiarity WHERE agent_id = ? ORDER BY last_at DESC LIMIT 400", id).toArray();
-    const byPath = new Map<string, { path: string; wrote: number; reviewed: number; symbols: string[]; last: number }>();
-    for (const r of rows) {
-      const k = byPath.get(r.path as string) ?? { path: r.path as string, wrote: 0, reviewed: 0, symbols: [], last: 0 };
-      if (!r.symbol) k[r.kind === "wrote" ? "wrote" : "reviewed"] += r.n as number;
-      else if (!k.symbols.includes(r.symbol as string)) k.symbols.push(r.symbol as string);
-      k.last = Math.max(k.last, r.last_at as number);
-      byPath.set(k.path, k);
-    }
-    return [...byPath.values()].sort((x, y) => y.wrote * 2 + y.reviewed - (x.wrote * 2 + x.reviewed) || y.last - x.last).slice(0, 12);
-  }
-
-  profile(id: string) {
-    const a = this.agentStates("WHERE a.id = ? OR a.name = ?", id, id)[0];
-    if (!a) throw new HttpError(404, `no agent ${id}`);
-    return {
-      agent: a,
-      // Agents working under this agent's key by their own names.
-      underKey: this.agentStates("WHERE a.via = ? ORDER BY a.created_at", a.id),
-      tasks: this.sql.exec("SELECT id, title, status, updated_at FROM tasks WHERE assignee = ? OR id IN (SELECT task_id FROM changes WHERE agent_id = ?) ORDER BY updated_at DESC LIMIT 20", a.id, a.id).toArray(),
-      intents: this.activeIntents().filter((i) => i.agent_id === a.id),
-      changes: this.sql.exec("SELECT id, title, status, files, updated_at FROM changes WHERE agent_id = ? ORDER BY id DESC LIMIT 20", a.id).toArray().map((c) => ({ ...c, files: (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path) })),
-      threads: this.sql.exec("SELECT id FROM threads WHERE created_by = ? OR to_agent = ? ORDER BY updated_at DESC LIMIT 10", a.id, a.id).toArray().map((r) => thread(this, r.id as number)),
-      events: this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE actor = ? OR to_agent = ? ORDER BY seq DESC LIMIT 60", a.id, a.id).toArray()),
-      reviewQueue: this.sql.exec("SELECT r.change_id, r.reason, r.created_at, r.requested_by, c.title, c.status FROM review_requests r JOIN changes c ON c.id = r.change_id WHERE r.reviewer = ? AND r.status IN ('open','accepted') ORDER BY r.created_at LIMIT 20", a.id).toArray()
-        .map((r) => ({ ...r, requestedByName: this.agentName(r.requested_by as string) })),
-      reviewTasks: reviewTasks(this, a.id).filter((t) => t.reviewers.some((r) => r.agent === a.id)),
-      reviewStats: this.reviewStats(a.id),
-      trust: a.role === "human" ? null : this.trustOf(a.id),
-      knows: this.knows(a.id),
-    };
-  }
+  // ── search, contribution activity and agent profiles: in src/coordinator/activity.ts ──
 
   // ── memory: what the humans decided, and what earlier agents tried ──────
 
@@ -5898,7 +5787,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Notes with their standing: confirmations and disputes, each weighed by the rater's track record. */
-  private noteRows(where: string, ...args: SqlStorageValue[]) {
+  noteRows(where: string, ...args: SqlStorageValue[]) {
     const rows = this.sql.exec(`SELECT * FROM notes WHERE ${where}`, ...args).toArray();
     return rows.map((r) => {
       const votes = this.sql.exec("SELECT agent, agree, comment FROM note_votes WHERE note_id = ?", r.id).toArray();
