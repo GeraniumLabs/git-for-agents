@@ -226,7 +226,7 @@ test("stackRelativeDiff shows only what a stacked change adds on top of its base
   // The child holds the base's work (a1, b1), changes b again and adds c.
   const child = { before: { "a.ts": "a0", "b.ts": "b0", "c.ts": null }, after: { "a.ts": "a1", "b.ts": "b2", "c.ts": "c1" } };
   assert.deepEqual(stackRelativeDiff(child, base, d), { files: ["b.ts", "c.ts"], patch: "b.ts: b1 -> b2\nc.ts: null -> c1\n" });
-  // The child put a base file back the way main has it.
-  const undo = { before: { "a.ts": "a0" }, after: {} };
-  assert.deepEqual(stackRelativeDiff(undo, base, d).files, ["a.ts", "b.ts"]);
+  // A base file the child's snapshot doesn't cover isn't shown as a revert of the base's work.
+  const partial = { before: { "c.ts": null }, after: { "c.ts": "c1" } };
+  assert.deepEqual(stackRelativeDiff(partial, base, d).files, ["c.ts"]);
 });

@@ -297,16 +297,19 @@ export interface StackSnapshot {
 /**
  * A stacked change's own diff: from its base's head to its own, instead of
  * from main. Each change's snapshot covers the files it touches against main,
- * so a file only one of them touches reads as main has it. Mergery's review
+ * so a file the base doesn't touch reads as main has it. Mergery's review
  * agent reads this, so it stops calling the base's work out of scope.
  */
 export function stackRelativeDiff(child: StackSnapshot, base: StackSnapshot, diff: (path: string, was: string | null, now: string | null) => string): { files: string[]; patch: string } {
   const main = (path: string) => path in child.before ? child.before[path] : (base.before[path] ?? null);
   let patch = "";
   const files: string[] = [];
-  for (const path of [...new Set([...Object.keys(child.after), ...Object.keys(base.after)])].sort()) {
+  // Only the files the child's snapshot covers. A file the base changed and the child's doesn't cover is one the
+  // child reads as main has it: either it never had the base's newer commits or it put the file back. Neither is
+  // the child's own work to judge, and showing it as a revert of the base misleads the reviewer.
+  for (const path of Object.keys(child.after).sort()) {
     const was = path in base.after ? base.after[path] : main(path);
-    const now = path in child.after ? child.after[path] : main(path);
+    const now = child.after[path];
     if (was === now) continue;
     const d = diff(path, was, now);
     if (d) { patch += d; files.push(path); }
