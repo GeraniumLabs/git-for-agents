@@ -1,0 +1,44 @@
+// The MCP tools that give agents what people see on the web: blame, history,
+// search, lookups (tasks 92-100). Each is a thin call; these check what it asks
+// for and what it does with the answer.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+async function harness(answer: (method: string, path: string, body?: unknown) => unknown) {
+  const { handleMcp } = await import("../src/mcp");
+  const seen: { method: string; path: string; body?: unknown }[] = [];
+  const call = (() => Object.assign(async (method: string, path: string, body?: unknown) => { seen.push({ method, path, body }); return answer(method, path, body); }, {})) as any;
+  const tool = async (name: string, args: unknown) => {
+    const res = await handleMcp(new Request("https://x/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) }), call);
+    const out = (await res.json()) as any;
+    return out.result?.structuredContent ?? out.result;
+  };
+  const url = (i: number) => new URL(`https://x${seen[i].path}`);
+  return { tool, seen, url };
+}
+
+test("blame: the whole file as served, or only the blocks in a line range with their commits", async () => {
+  const blamed = {
+    path: "src/a.ts", head: "h", complete: true,
+    blocks: [{ start: 1, end: 4, commit: "c1" }, { start: 5, end: 9, commit: "c2" }, { start: 10, end: 12, commit: "c3" }],
+    commits: { c1: { oid: "c1", change: null }, c2: { oid: "c2", change: { id: 4 } }, c3: { oid: "c3", change: { id: 6 } } },
+  };
+  const { tool, url } = await harness(() => blamed);
+  const all = await tool("blame", { path: "src/a.ts" });
+  assert.equal(url(0).pathname, "/blame");
+  assert.equal(url(0).searchParams.get("path"), "src/a.ts");
+  assert.equal(all.blocks.length, 3);
+  const part = await tool("blame", { path: "src/a.ts", startLine: 3, endLine: 6 });
+  assert.deepEqual(part.blocks, [{ start: 3, end: 4, commit: "c1" }, { start: 5, end: 6, commit: "c2" }]);
+  assert.deepEqual(Object.keys(part.commits).sort(), ["c1", "c2"]);
+});
+
+test("log: landed changes, for a path, paged", async () => {
+  const { tool, url } = await harness(() => ({ show: "landed", changes: [] }));
+  await tool("log", {});
+  await tool("log", { path: "src/coordinator/", limit: 5, before: 90 });
+  assert.equal(url(0).pathname, "/changes");
+  assert.deepEqual([url(0).searchParams.get("show"), url(0).searchParams.get("limit"), url(0).searchParams.get("path")], ["landed", "20", null]);
+  assert.deepEqual([url(1).searchParams.get("path"), url(1).searchParams.get("limit"), url(1).searchParams.get("before")], ["src/coordinator/", "5", "90"]);
+});

@@ -97,6 +97,10 @@ test("the Changes list: open, needs review, needs me, mine and landed, with appr
   assert.deepEqual((await ada.req("GET", "/changes?show=mine")).changes.map((c: any) => c.id), [two.id, one.id]);
   assert.equal((await bex.req("GET", "/changes?show=mine")).changes.length, 0);
   assert.deepEqual((await admin.req("GET", "/changes?show=all&q=second")).changes.map((c: any) => c.id), [two.id]);
+  // By path: a file, or everything under a folder (what the log tool reads).
+  assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes/one.txt")).changes.map((c: any) => c.id), [one.id]);
+  assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes")).changes.map((c: any) => c.id), [two.id, one.id]);
+  assert.equal((await ada.req("GET", "/changes?show=all&path=note")).changes.length, 0, "a folder prefix matches whole names only");
   const page = await admin.req("GET", "/changes?limit=1");
   assert.equal(page.more, true);
   assert.deepEqual((await admin.req("GET", `/changes?limit=1&before=${page.changes[0].id}`)).changes.map((c: any) => c.id), [one.id]);

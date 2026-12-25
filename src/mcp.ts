@@ -396,6 +396,30 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "blame",
+    description: "Why is this line here? Main's version of a file in blocks of lines, each with the commit that last changed it and, when it landed through Mergery, the change, its task and author agent and how many session traces it has. Then get_intent on that change reads what was asked and decided. Pass startLine/endLine to blame only part of a file. complete=false means history was cut short and the oldest lines are blamed on the oldest commit kept.",
+    inputSchema: obj({ path: str("File on main"), startLine: num("First line to blame (1-based)"), endLine: num("Last line to blame") }, ["path"]),
+    run: async (a, call) => {
+      const r = await call("GET", `/blame?path=${encodeURIComponent(a.path)}`);
+      const lo = Number(a.startLine) || 1, hi = Number(a.endLine) || Infinity;
+      if (lo === 1 && hi === Infinity) return r;
+      const blocks = (r.blocks ?? []).filter((b: any) => b.end >= lo && b.start <= hi).map((b: any) => ({ ...b, start: Math.max(b.start, lo), end: Math.min(b.end, hi) }));
+      const used = new Set(blocks.map((b: any) => b.commit));
+      return { ...r, blocks, commits: Object.fromEntries(Object.entries(r.commits ?? {}).filter(([oid]) => used.has(oid))) };
+    },
+  },
+  {
+    name: "log",
+    description: "Recent history: the changes that landed on main, newest first, each with its task, author agent, person, when it landed and its commit (mergedCommit). Pass path for the history of one file or everything under a folder. Page with before (the oldest id you got). get_change or get_intent on one reads it.",
+    inputSchema: obj({ path: str("A file, or a folder (everything under it)"), limit: num("How many (default 20, at most 100)"), before: num("Only changes older than this change id, to page") }),
+    run: (a, call) => {
+      const q = new URLSearchParams({ show: "landed", limit: String(a.limit ?? 20) });
+      if (a.path) q.set("path", String(a.path));
+      if (a.before) q.set("before", String(a.before));
+      return call("GET", `/changes?${q}`);
+    },
+  },
+  {
     name: "get_intent",
     description: "Read a change's Intent view: what was asked and decided, and why the agent did what it did, so you can review intent rather than only code. Returns the task; person (people's asks, decisions and reviews); agent (the author's acts in order: its declared plan, each file with its reason, and its submit summary, marked stated, plus the steps from its session traces); unexplained (files nothing explains); evidence (the traces it came from). A step from a trace carries step {trace, seq}: pass that to review_change's comments to question the decision instead of a line. Trace steps are included only if the project's owners let agents read traces; otherwise tracesHidden says how many traces were left out and you get the stated part.",
     inputSchema: obj({ changeId: num("Change id") }, ["changeId"]),

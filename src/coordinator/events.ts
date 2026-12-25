@@ -233,6 +233,9 @@ export function listChanges(co: Coord, q: URLSearchParams, viewer: Agent | null)
   const limit = Math.max(1, Math.min(100, Number(q.get("limit") ?? 50) || 50));
   const before = Number(q.get("before") ?? 0) || null;
   const text = (q.get("q") ?? "").trim().toLowerCase();
+  // Only changes that touched a file, or anything under a folder (path ends in / or names a folder).
+  const path = (q.get("path") ?? "").trim().replace(/^\/+/, "");
+  const dir = path.replace(/\/+$/, "") + "/";
   const DONE = "('merged','closed','abandoned')";
   const reverted = "c.id IN (SELECT t.reverts FROM tasks t JOIN changes r ON r.task_id = t.id WHERE t.reverts IS NOT NULL AND r.status NOT IN ('abandoned','closed'))";
   const person = viewer?.role === "human" ? viewer.id : null;
@@ -259,8 +262,10 @@ export function listChanges(co: Coord, q: URLSearchParams, viewer: Agent | null)
   const count = (k: Show) => { const [w, a] = cond(k); return co.sql.exec(`SELECT COUNT(*) AS n FROM changes c WHERE ${w}`, ...a).one().n as number; };
   const counts = Object.fromEntries(SHOWS.map((k) => [k, count(k)]));
   const [w, a] = cond(show);
-  const where = [w, text ? "(instr(lower(c.title), ?) > 0 OR c.id = ?)" : "1", before ? "c.id < ?" : "1"].join(" AND ");
-  const args: SqlStorageValue[] = [...a, ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...(before ? [before] : [])];
+  // substr, not LIKE: Durable Object SQLite refuses LIKE patterns over 50 bytes.
+  const touches = "EXISTS (SELECT 1 FROM json_each(c.files) j WHERE json_extract(j.value, '$.path') = ? OR substr(json_extract(j.value, '$.path'), 1, ?) = ?)";
+  const where = [w, text ? "(instr(lower(c.title), ?) > 0 OR c.id = ?)" : "1", before ? "c.id < ?" : "1", path ? touches : "1"].join(" AND ");
+  const args: SqlStorageValue[] = [...a, ...(text ? [text, Number(text.replace(/^#/, "")) || -1] : []), ...(before ? [before] : []), ...(path ? [path, dir.length, dir] : [])];
   const rows = co.sql.exec(`SELECT c.id, c.task_id, c.agent_id, c.title, c.status, c.files, c.checks, c.human, c.created_at, c.updated_at, c.merged_commit FROM changes c WHERE ${where} ORDER BY c.id DESC LIMIT ?`, ...args, limit + 1).toArray();
   const humans = co.humansMap();
   const list = rows.slice(0, limit).map((c) => {
@@ -278,7 +283,7 @@ export function listChanges(co: Coord, q: URLSearchParams, viewer: Agent | null)
       revertedBy: c.status === "merged" ? revertOf(co, c.id as number) : null,
     };
   });
-  return { show, changes: list, more: rows.length > limit, counts, signedIn: !!viewer };
+  return { show, ...(path ? { path } : {}), changes: list, more: rows.length > limit, counts, signedIn: !!viewer };
 }
 
 /** One task on its own: who holds it, its intents, changes, conversations and history. */
