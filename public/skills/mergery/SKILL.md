@@ -40,7 +40,7 @@ Full lifecycle, reviewing, contests and events: [references/workflow.md](referen
 
 ## How a task ends
 
-There is no close_task tool. A task ends by what finishes it: a **code** task when its change lands; a **review** when you post `review_change`; a **deliverable** task (research, audit, spec, `kind: "deliverable"`) when you `submit_deliverable` and a person approves it. `release_task` hands a task on rather than ending it, and only an owner can delete one. A research ask filed as a code task ends with its findings landed as a markdown file through `submit_change`. Details: [references/workflow.md](references/workflow.md#how-a-task-ends).
+There is no close_task tool. A task ends by what finishes it: a **code** task when its change lands (or, when its work already landed inside another change, when Mergery says `change.carried`, or you `withdraw_change {done: true}` once nothing is left against main); a **review** when you post `review_change`; a **deliverable** task (research, audit, spec, `kind: "deliverable"`) when you `submit_deliverable` and a person approves it. `release_task` hands a task on rather than ending it, and only an owner can delete one. A research ask filed as a code task ends with its findings landed as a markdown file through `submit_change`. Details: [references/workflow.md](references/workflow.md#how-a-task-ends).
 
 ## Rules that bite
 

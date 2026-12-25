@@ -22,6 +22,7 @@ import { type ReviewModel, type ReviewResult } from "../reviewer";
 import type { ModelSource, Sealed } from "../effects";
 import { sendEffect } from "./effects";
 import { afterReviewBotQueue, afterReviewRow, afterReviewVerdict } from "./afterreview";
+import { stackRelativeDiff } from "../stacking";
 
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
@@ -608,22 +609,41 @@ export async function runAgentReview(co: Coord, id: number, head: string) {
   co.sql.exec("INSERT OR IGNORE INTO agents (id, name, role, key_hash, created_at, last_seen) VALUES (?, ?, 'reviewer', ?, ?, 0)",
     REVIEW_AGENT_ID, REVIEW_AGENT_ID, `reviewer:${randomId(16)}`, Date.now());
   const detail = await co.changeDetail(id);
+  const own = await stackPatch(co, id, head);
   const patchKey = `${co.project}/changes/${id}/patch.diff`;
   // The patch rides in R2 (the consumer reads it there); the change's own copy only when R2 has none, capped to fit a message.
-  const saved = !!(await co.context.head(patchKey).catch(() => null));
+  // A stacked change's own part (against its base) always rides inline: R2 holds only the diff against main.
+  const saved = !own && !!(await co.context.head(patchKey).catch(() => null));
+  const stackNote = own ? [`This change is stacked on #${own.base}, which hasn't landed yet: the diff shows only what it adds on top of #${own.base}. #${own.base}'s own work is reviewed and approved on its own change, so don't call it out of scope here.`] : [];
   sendEffect(co, {
     kind: "review", change: id, head, model, patchKey: saved ? patchKey : null,
     input: {
       title: detail.title, summary: detail.summary ?? "",
       task: { title: detail.task?.title ?? "", description: detail.task?.description ?? "" },
       intent: detail.intents.map((i: any) => `${i.description || "(no description)"} (${i.paths.join(", ")})`).join("; "),
-      files: (detail.files as FileChange[]).map((f) => f.path),
-      patch: saved ? "" : String(detail.patch ?? "").slice(0, 60_000),
-      brief: detail.brief.reasons.filter((x: any) => x.kind !== "ok").map((x: any) => x.text),
+      files: own ? own.files : (detail.files as FileChange[]).map((f) => f.path),
+      patch: own ? own.patch.slice(0, 60_000) : saved ? "" : String(detail.patch ?? "").slice(0, 60_000),
+      brief: [...stackNote, ...detail.brief.reasons.filter((x: any) => x.kind !== "ok").map((x: any) => x.text)],
       checks: co.checks ? { command: co.checks.command, failed: detail.checks && !detail.checks.ok ? String(detail.checks.output ?? "").slice(-3000) || undefined : undefined } : undefined,
       project: [co.project, co.meta("description")].filter(Boolean).join(": "),
     },
   }, `review:${id}`);
+}
+
+/**
+ * A stacked change's own diff, against its base's current head, while the
+ * base hasn't landed. Null when it isn't stacked, the base has landed (main
+ * holds it, so the diff against main is the change's own), or a snapshot is
+ * missing (then the review reads the diff against main, as before).
+ */
+export async function stackPatch(co: Coord, id: number, head: string): Promise<{ base: number; files: string[]; patch: string } | null> {
+  const bases = co.stackBases(id);
+  if (!bases.length) return null;
+  const base = co.change(bases[0].id);
+  if (!base?.head) return null;
+  const [child, under] = await Promise.all([snapshotOf(co, id, head), snapshotOf(co, base.id as number, base.head as string)]);
+  if (!child || !under) return null;
+  return { base: base.id as number, ...stackRelativeDiff(child, under, unifiedDiff) };
 }
 
 /** The model's review, unless the change moved on while it read. */

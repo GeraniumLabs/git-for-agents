@@ -209,7 +209,7 @@ function renderAttention() {
     if (it.kind === "stuck") {
       return box(`<div class="kicker">Stuck · ${esc(it.reason)} · ${ago(it.since)}</div><div>${it.change ? `<a data-change="${it.change}">${esc(it.detail)}</a>` : esc(it.detail ?? "")}${it.agent ? ` · ${who(it.agent)}` : ""}</div>${it.todo ? `<div class="meta"><b>What to do:</b> ${esc(it.todo)}</div>` : ""}${stuckActions(it)}`, "q");
     }
-    return box(`<div class="kicker">Approval · touches protected paths · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${asksLine(it.asks)}${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
+    return box(`<div class="kicker">Approval · touches protected paths${it.stack ? ` · stacked on #${it.stack.on}` : ""} · ${ago(it.since)}</div><div><a data-change="${it.change}">#${it.change} ${esc(it.title)}</a> · ${who(it.agent)}</div><div class="files mono">${it.files.map(esc).join("  ")}</div>${it.stack ? `<div class="warn">${esc(it.stack.text)}</div>` : ""}${asksLine(it.asks)}${escalation(it.escalated)}${S.me ? `<div class="row"><button data-change="${it.change}">Review</button></div>` : signInToAct("approve")}`, "q");
   }).join("") || `<p class="empty">Nothing needs a person right now.</p>`);
   wire($("#attention"));
   wireStuckActions($("#attention"));
@@ -451,7 +451,7 @@ $("#decision-save").onclick = async () => {
 
 // ── activity: notable by default, everything on request ────────────────
 const NOTABLE = new Set(["deliverable.submitted", "deliverable.approved", "deliverable.revision_requested", "change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
+  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "change.carried", "change.empty", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published",
   "contest.ready", "contest.decided", "note.added", "team.created", "team.closed", "team.lead"]);
 // Agent-to-agent chatter: notable in a small swarm, noise in a big one.
@@ -792,7 +792,7 @@ export function describe(e) {
     case "trace.added": return ["", `${who} uploaded a session trace${e.change_id ? ` for #${e.change_id}` : ""} (${plural(d.steps ?? 0, ["step", "steps"])}${d.redactions ? `, ${d.redactions} secret${d.redactions === 1 ? "" : "s"} removed` : ""})`];
     case "trace.removed": return ["", `${who} deleted a session trace`];
     case "attachment.removed": return ["", `${who} removed the attachment ${esc(d.name)}`];
-    case "change.queued": return ["", `#${e.change_id} entered the merge queue (position ${d.position})`];
+    case "change.queued": return ["", d.waitsForChange ? `#${e.change_id} is approved and waits in the merge queue until #${d.waitsForChange} lands (it's stacked on it)` : `#${e.change_id} entered the merge queue (position ${d.position})`];
     case "merge.started": return ["", `Merging #${e.change_id}…`];
     case "change.merged": return ["merged", `${who}'s change #${e.change_id} landed on main <span class="mono">${(d.commit ?? "").slice(0, 7)}</span> (v${d.version})${d.noReview ? " without review" : ""}`];
     case "workspace.conflict": return ["conflict", `Syncing ${to}'s workspace hit a conflict in ${d.conflicts.map((c) => `<span class="mono">${esc(c.path)}</span>${c.causedBy.length ? ` (with ${esc(c.causedBy.join(", "))})` : ""}`).join(", ")}. Hunks sent back for resolution.`];
@@ -801,6 +801,8 @@ export function describe(e) {
     case "merge.failed": return ["conflict", `Merging #${e.change_id} failed ${d.attempts} times (${esc(d.error)}). Sent back to ${to}.`];
     case "merge.reconciled": return ["merged", `#${e.change_id} was already on main <span class="mono">${(d.commit ?? "").slice(0, 7)}</span>; its unfinished merge was completed${who && e.actor ? ` by ${who}` : ""} (v${d.version})`];
     case "change.withdrawn": return ["", `#${e.change_id} was withdrawn by ${esc(d.by ?? "Mergery")}${d.reason ? `: ${esc(d.reason)}` : ""}`];
+    case "change.carried": return ["merged", `#${e.change_id} is done without landing on its own: its work is already on main${d.by ? ` (landed with #${esc(d.by)})` : ""}${d.closedBy && d.closedBy !== "Mergery" ? `, closed by ${esc(d.closedBy)}` : ""}${d.reason ? `: ${esc(d.reason)}` : ""}`];
+    case "change.empty": return ["", `#${e.change_id} has nothing left against main; back to its author`];
     case "checks.budget": return ["conflict", esc(d.advice ?? `The checks are out of minutes; the merge queue waits until ${new Date(d.until).toLocaleString()}`)];
     case "plan.usage": return ["stale", esc(d.advice)];
     case "checks.started": return ["", `Running the checks on main with ${d.changes.map((x) => `#${x}`).join(", ")}: <span class="mono">${esc(d.command)}</span>`];

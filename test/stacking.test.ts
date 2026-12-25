@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import {
+  BASE_LANDED_SQL,
+  stackRelativeDiff,
+  stackSentence,
+  unlandedBases,
   buildTeamBundleSummary,
   filterStackUndeclared,
   orderStackedChanges,
@@ -167,4 +172,61 @@ test("buildTeamBundleSummary reports blocked reasons and combined checks status"
   ]);
   assert.equal(mixedChecks.checksStatus, "pending");
   assert.equal(mixedChecks.allReady, true);
+});
+
+// Task 154: a stacked change waits in the merge queue until its base lands.
+test("the merge queue skips a stacked change whose base hasn't landed", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE changes (id INTEGER PRIMARY KEY, status TEXT, base_change_id INTEGER)");
+  const rows: [number, string, number | null][] = [
+    [131, "review", null], [133, "review", 131], [135, "review", 133], [136, "queued", 135], // Dec 25: #136 landed first
+    [140, "merged", null], [141, "queued", 140], // base landed: free to go
+    [150, "queued", null], // not stacked
+    [160, "abandoned", null], [161, "queued", 160], // base withdrawn: held
+  ];
+  for (const r of rows) db.prepare("INSERT INTO changes VALUES (?, ?, ?)").run(...r);
+  const due = db.prepare(`SELECT c.id FROM changes c WHERE c.status = 'queued' AND ${BASE_LANDED_SQL} ORDER BY c.id`).all().map((r: any) => r.id);
+  assert.deepEqual(due, [141, 150]);
+  db.prepare("UPDATE changes SET status = 'merged' WHERE id IN (131, 133, 135)").run();
+  const after = db.prepare(`SELECT c.id FROM changes c WHERE c.status = 'queued' AND ${BASE_LANDED_SQL} ORDER BY c.id`).all().map((r: any) => r.id);
+  assert.deepEqual(after, [136, 141, 150]);
+});
+
+test("unlandedBases walks the stack down to the first landed base, safe from cycles", () => {
+  const rows: Record<number, any> = {
+    135: { id: 135, title: "blame", status: "review", baseChangeId: 133 },
+    133: { id: 133, title: "search", status: "queued", baseChangeId: 131 },
+    131: { id: 131, title: "log", status: "merged", baseChangeId: 120 },
+    120: { id: 120, title: "old", status: "review", baseChangeId: null },
+    7: { id: 7, title: "a", status: "review", baseChangeId: 8 },
+    8: { id: 8, title: "b", status: "review", baseChangeId: 7 },
+  };
+  const look = (id: number) => rows[id];
+  assert.deepEqual(unlandedBases(135, look).map((b) => b.id), [135, 133]);
+  assert.deepEqual(unlandedBases(131, look), []);
+  assert.deepEqual(unlandedBases(null, look), []);
+  assert.deepEqual(unlandedBases(7, look).map((b) => b.id), [7, 8]);
+  assert.deepEqual(unlandedBases(999, look), []);
+});
+
+test("stackSentence names the base, its state, and what to do when it was withdrawn", () => {
+  assert.equal(stackSentence([]), null);
+  const one = stackSentence([{ id: 135, title: "blame", status: "review" }])!;
+  assert.match(one, /Stacked on #135 “blame” \(in review\)/);
+  assert.match(one, /lands only after #135 has/);
+  const many = stackSentence([{ id: 135, title: "blame", status: "review" }, { id: 133, title: "", status: "abandoned" }])!;
+  assert.match(many, /sits on #133 \(withdrawn\)/);
+  assert.match(many, /each of those has/);
+  assert.match(many, /baseChangeId null/);
+});
+
+test("stackRelativeDiff shows only what a stacked change adds on top of its base", () => {
+  const d = (path: string, was: string | null, now: string | null) => `${path}: ${was} -> ${now}\n`;
+  const base = { before: { "a.ts": "a0", "b.ts": "b0" }, after: { "a.ts": "a1", "b.ts": "b1" } };
+  // The child holds the base's work (a1, b1), changes b again and adds c.
+  const child = { before: { "a.ts": "a0", "b.ts": "b0", "c.ts": null }, after: { "a.ts": "a1", "b.ts": "b2", "c.ts": "c1" } };
+  assert.deepEqual(stackRelativeDiff(child, base, d), { files: ["b.ts", "c.ts"], patch: "b.ts: b1 -> b2\nc.ts: null -> c1\n" });
+  // A base file the child's snapshot doesn't cover isn't shown as a revert of the base's work.
+  const partial = { before: { "c.ts": null }, after: { "c.ts": "c1" } };
+  assert.deepEqual(stackRelativeDiff(partial, base, d).files, ["c.ts"]);
 });
