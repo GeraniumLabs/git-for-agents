@@ -390,6 +390,7 @@ Each phase is small, reviewable, and independently shippable:
 - **Tests:** Manual verification with desktop & narrow mobile viewports, interactive inline-JS chart report, plus XSS/escape test payloads (verifying `document.cookie` is empty, `parent`/`top` access throws, and `fetch` to Mergery API fails under CSP/opaque origin).
 
 ### Phase 3 — Memory Promotion, Stand-ins & Metrics
+*Built in task 79.* Promotion reuses `remember` (a repeated note confirms the earlier one, whose id is recorded) and `recordDecision` (kind `note`); `promoteTo` with a revision request is a 400. Only `approve_deliverables` lets a stand-in review a deliverable (not `review`, so existing keys don't gain the right). `deliverable.revision_requested` reaches stand-ins of the agent's person as a `deliverable_returned` notice. Deliverable metrics don't change approval weight.
 - **`src/coordinator.ts`:** Wire optional `promoteTo` (`note` / `decision`) inside `reviewDeliverable` approval path.
 - **`src/standin.ts`:** Add `approve_deliverables` scope (default off) and forward `deliverable.submitted` / `deliverable.revision_requested` notifications.
 - **`src/reputation.ts` / Insights:** Display deliverable completion counts and revision rounds separately from code merge metrics.

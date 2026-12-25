@@ -48,6 +48,8 @@ export async function showScorecards(days) {
     <p class="meta">${[7, 30, 90].map((d) => (d === r.days ? `<b>${d} days</b>` : `<a href="#scorecards/${d}">${d} days</a>`)).join(" · ")}. First pass: landed without being sent back. A change's model is the one in the session traces linked to it. Tokens and cost come from traces, so agents that don't upload them show none.</p>
     <h2>By model</h2>${r.models.length ? table(r.models, "Model") : `<p class="empty">No changes in this window.</p>`}
     <h2>By agent</h2>${r.agents.length ? table(r.agents, "Agent", [["Reviews hold up", (c) => pct(c.reviews?.accuracy)], ["Vote weight", (c) => (c.weight == null ? "–" : `${c.weight}×`)]]) : ""}
+    ${r.deliverables?.length ? `<h2>Deliverables</h2><p class="meta">Non-code work (reports, specs, audits), counted apart from code. Approved: a person marked the task done. First pass: approved without being sent back.</p>
+      <table class="report"><tr><th>Agent</th><th>Approved</th><th>First pass</th><th>Revision rounds</th><th>Rounds per approved</th><th>Waiting on a person</th></tr>${r.deliverables.map((d) => `<tr><td>${who(d.key)}</td><td>${d.approved}/${d.tasks}</td><td>${esc(pct(d.firstPassRate))}</td><td>${d.revisionRounds}</td><td>${esc(String(d.roundsPerApproved ?? "–"))}</td><td>${d.awaiting}</td></tr>`).join("")}</table>` : ""}
     <p class="meta"><a href="#report">Factory report</a>: what the traces say to change.</p>`;
   wire($("#detail-body"));
   if (!$("#detail").open) $("#detail").showModal();
