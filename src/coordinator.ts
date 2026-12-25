@@ -1321,7 +1321,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         const map = await this.codeMap(change);
         if (b === "status") return json({ head: map.head, files: map.files.length, lastBuild: this.lastMapBuild, cache: this.codeMaps.size() });
         if (b === "search") return this.metered(req, a, b, url.searchParams, { head: map.head, query: url.searchParams.get("q") ?? "", results: searchMap(map, url.searchParams.get("q") ?? "", Math.min(Number(url.searchParams.get("limit") ?? 15) || 15, 50)) });
-        if (b === "symbol") return this.metered(req, a, b, url.searchParams, { head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "") });
+        if (b === "symbol") return this.metered(req, a, b, url.searchParams, { head: map.head, ...findSymbol(map, url.searchParams.get("name") ?? "", { affected: url.searchParams.get("affected") === "1" }) });
         const view = mapView(map, url.searchParams.get("path") ?? "", url.searchParams.get("detail") === "1");
         return this.metered(req, a, b, url.searchParams, { ...view, ...(change ? { change } : {}), notes: this.notesUnder(view.path), files: view.files, skipped: map.skipped, totalFiles: map.files.length });
       }
