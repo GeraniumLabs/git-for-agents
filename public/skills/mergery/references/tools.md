@@ -117,6 +117,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `reply_thread` | Reply in a thread (review, discussion, question, proposal) |
 | `resolve_thread` | Resolve a review thread with a note, or `reopen` it |
 | `list_threads` | Threads by task, change, path, status, kind |
+| `list_evals` | The project's evals with rubric, threshold and recent scores; with `changeId`, each eval's result on that change |
 | `take_eval` | Take a review eval job on a change you didn't write |
 | `score_eval` | Score it, 0-1 or pass/fail, with notes |
 

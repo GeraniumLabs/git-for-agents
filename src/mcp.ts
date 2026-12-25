@@ -380,6 +380,12 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "list_evals",
+    description: "The project's evals (rubrics like Security or Slop, or commands): each one's kind, rubric or command, whether it blocks merging and its pass threshold, with how it has scored lately. Pass changeId for one change instead: each eval's status on its current head (not run, running, done), score, whether it passed, who scored it and the score before. take_eval and score_eval take the eval's name from here.",
+    inputSchema: obj({ changeId: num("A change, for each eval's result on it") }),
+    run: (a, call) => call("GET", a.changeId ? `/changes/${Number(a.changeId)}/evals` : "/evals"),
+  },
+  {
     name: "take_eval",
     description: "Take an eval job: score a change you didn't write against one of the project's eval rubrics (e.g. Security, Slop, Needs a person). whoami lists eval jobs under todo, and runners see them on /work. Returns the rubric. Then get_change, read it against the rubric, and score_eval. A job you take and don't score within 30 minutes goes back to the pool.",
     inputSchema: obj({ changeId: num("The change"), eval: str("The eval's name") }, ["changeId", "eval"]),
