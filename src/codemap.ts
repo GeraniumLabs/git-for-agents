@@ -6,7 +6,13 @@
 // parser: good enough to navigate by, and it works for any language.
 
 export interface MapSymbol { name: string; kind: "function" | "class" | "type" | "const" | "method"; line: number; end: number; exported: boolean }
-export interface MapFile { path: string; lang: string; lines: number; bytes: number; symbols: MapSymbol[]; imports: string[]; importedBy: string[]; words: string[] }
+/**
+ * A call site: the name called and its line. A name that starts with "." was called as a method
+ * (`x.name(`). Which declaration it reaches, and which declaration it sits in, are worked out when asked
+ * (see findSymbol), so an outline depends only on its own file's text.
+ */
+export type CallSite = [name: string, line: number];
+export interface MapFile { path: string; lang: string; lines: number; bytes: number; symbols: MapSymbol[]; imports: string[]; importedBy: string[]; words: string[]; calls?: CallSite[] }
 /**
  * What a file's text says, with nothing that depends on where it sits: a function of the blob (and the
  * language its extension picks), so it can be cached by blob oid and reused at any head, in any
@@ -18,7 +24,7 @@ export type Outline = Omit<MapFile, "path" | "importedBy">;
  * The outline format. Bump it whenever outline() would give a different answer for the same text (a new
  * rule, a new field): cached outlines carry it in their key, so old ones are simply never read again.
  */
-export const OUTLINE_VERSION = 2;
+export const OUTLINE_VERSION = 3;
 export interface CodeMap { head: string; builtAt: number; files: MapFile[]; skipped: number }
 
 const LANGS: Record<string, string> = {
@@ -62,6 +68,12 @@ const RULES: Record<string, Rule[]> = {
   ],
 };
 const KEYWORDS = new Set(["if", "for", "while", "switch", "catch", "return", "function", "constructor", "else", "do", "try", "with"]);
+/** Words followed by "(" that aren't calls of anything a map could declare. */
+const NOT_CALLS = new Set([...KEYWORDS, "typeof", "instanceof", "await", "yield", "delete", "void", "in", "of", "case", "throw", "super", "import", "require", "elif", "and", "or", "not", "assert", "lambda", "def", "fn", "func", "match", "sizeof", "foreach", "until", "unless", "when", "loop"]);
+const CALL = /(\.\s*)?\b([A-Za-z_$][\w$]*)\s*(?:<[\w$.,\s[\]|&]*>)?\(/g;
+/** Languages whose call sites are worth recording. */
+const CALL_LANGS = new Set(["typescript", "javascript", "vue", "svelte", "python", "go", "rust", "ruby", "java", "kotlin", "swift", "c", "cpp", "csharp", "php"]);
+export const MAX_CALLS = 1500;
 
 const IMPORTS: RegExp[] = [
   /^\s*import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/, /\brequire\(\s*['"]([^'"]+)['"]\s*\)/, /^\s*export\s+[^'"]*\s+from\s+['"]([^'"]+)['"]/, /\bimport\(\s*['"]([^'"]+)['"]\s*\)/,
@@ -100,10 +112,37 @@ export function outlineText(lang: string, text: string): Outline {
     }
   }
   endLines(lines, symbols, lang);
+  const calls = CALL_LANGS.has(lang) ? callSites(lines, symbols, lang) : [];
   // The identifiers it uses, for search: distinct words of three characters or more.
   const words = new Set<string>();
   for (const w of text.match(/[A-Za-z_][A-Za-z0-9_]{2,40}/g) ?? []) { words.add(w); if (words.size >= 600) break; }
-  return { lang, lines: lines.length, bytes: text.length, symbols, imports: [...imports].slice(0, 100), words: [...words] };
+  return { lang, lines: lines.length, bytes: text.length, symbols, imports: [...imports].slice(0, 100), words: [...words], calls };
+}
+
+/**
+ * Every `name(` and `.name(` in the text, strings and line comments left out, one entry per name per
+ * line, not counting a declaration's own line (`function name(` isn't a call of it).
+ */
+function callSites(lines: string[], symbols: MapSymbol[], lang: string): CallSite[] {
+  const declared = new Set(symbols.map((s) => `${s.name}:${s.line}`));
+  const out: CallSite[] = [];
+  for (let i = 0; i < lines.length && out.length < MAX_CALLS; i++) {
+    if (lines[i].length > 400) continue;
+    let l = stripLine(lines[i], lang);
+    if (lang === "python") l = l.replace(/#.*$/, "");
+    if (/^\s*(\*|\/\*)/.test(l)) continue;
+    const seen = new Set<string>();
+    for (const m of l.matchAll(CALL)) {
+      const name = m[2];
+      if (NOT_CALLS.has(name) || declared.has(`${name}:${i + 1}`)) continue;
+      const key = (m[1] ? "." : "") + name;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push([key, i + 1]);
+      if (out.length >= MAX_CALLS) break;
+    }
+  }
+  return out;
 }
 
 /** A line with its string literals emptied and its line comment cut, so brackets in them don't count. */
@@ -218,13 +257,160 @@ export function searchMap(map: CodeMap, query: string, limit = 15) {
   return hits.sort((a, b) => b.score - a.score || b.importedBy - a.importedBy).slice(0, limit);
 }
 
-/** Where a symbol is declared, and the files that use it. */
-export function findSymbol(map: CodeMap, name: string) {
-  const defs = map.files.flatMap((f) => f.symbols.filter((s) => s.name === name).map((s) => ({ path: f.path, line: s.line, end: s.end, kind: s.kind, exported: s.exported })));
+type Def = { path: string; line: number; end: number; kind: MapSymbol["kind"]; exported: boolean };
+/**
+ * How a call was tied to a declaration. "import": the calling file imports the file declaring it;
+ * "same-file": declared in the calling file. Both are resolved. "unique": the only declaration of that
+ * name in the map, a guess. "ambiguous": several declarations and nothing to choose between them.
+ */
+export type EdgeHow = "import" | "same-file" | "unique" | "ambiguous";
+type Site = { file: MapFile; line: number; dotted: boolean };
+type Index = { defs: Map<string, Def[]>; calls: Map<string, Site[]>; byPath: Map<string, MapFile> };
+
+// Built once per map, in memory, from its outlines: nothing stored, nothing to recompute when a file changes.
+const indexes = new WeakMap<CodeMap, Index>();
+function indexOf(map: CodeMap): Index {
+  let ix = indexes.get(map);
+  if (ix) return ix;
+  ix = { defs: new Map(), calls: new Map(), byPath: new Map() };
+  for (const f of map.files) {
+    ix.byPath.set(f.path, f);
+    for (const s of f.symbols) {
+      const d = ix.defs.get(s.name) ?? [];
+      d.push({ path: f.path, line: s.line, end: s.end, kind: s.kind, exported: s.exported });
+      ix.defs.set(s.name, d);
+    }
+    for (const [key, line] of f.calls ?? []) {
+      const dotted = key.startsWith(".");
+      const name = dotted ? key.slice(1) : key;
+      const c = ix.calls.get(name) ?? [];
+      c.push({ file: f, line, dotted });
+      ix.calls.set(name, c);
+    }
+  }
+  indexes.set(map, ix);
+  return ix;
+}
+
+/**
+ * Which declaration a call from a file reaches: the one the file imports, then one in the same file,
+ * then the only one of that name; otherwise ambiguous. A method call (`x.name(`) only reaches a method,
+ * or a function the file imports (`ns.name(` on `import * as ns`); a plain call never reaches a method.
+ * Null when no declaration could be the callee (`/re/.test(` when the map's only `test` is a function).
+ */
+export function resolveCall(from: MapFile, dotted: boolean, defs: Def[]): { how: EdgeHow; def?: Def } | null {
+  const imported = defs.filter((d) => d.path !== from.path && from.imports.includes(d.path) && (dotted ? d.exported || d.kind === "method" : d.exported && d.kind !== "method"));
+  if (imported.length === 1) return { how: "import", def: imported[0] };
+  const fit = defs.filter((d) => (d.kind === "method") === dotted || (!dotted && d.kind === "class"));
+  const same = fit.filter((d) => d.path === from.path);
+  if (same.length) return { how: "same-file", def: same[0] };
+  if (imported.length > 1) return { how: "ambiguous" };
+  if (fit.length === 1) return { how: "unique", def: fit[0] };
+  return fit.length ? { how: "ambiguous" } : null;
+}
+
+/** The innermost declaration a line sits in. */
+function enclosing(f: MapFile, line: number): MapSymbol | undefined {
+  let best: MapSymbol | undefined;
+  for (const s of f.symbols) if (s.line <= line && line <= s.end && s.kind !== "type" && (!best || s.line >= best.line)) best = s;
+  return best;
+}
+
+const RESOLVED = (h: EdgeHow) => h === "import" || h === "same-file";
+const at = (d: Def) => `${d.path}:${d.line}`;
+export const CALLER_SITES = 60, CALLER_FILES = 25, SITES_PER_FILE = 10, CALLEES = 40, AFFECTED = 30;
+
+/** Calls of a name, each with the declaration it reaches and the declaration it's made from. */
+function callsOf(ix: Index, name: string) {
+  const defs = ix.defs.get(name) ?? [];
+  if (!defs.length) return [];
+  return (ix.calls.get(name) ?? []).flatMap((c) => {
+    const r = resolveCall(c.file, c.dotted, defs);
+    return r ? [{ ...c, ...r, from: enclosing(c.file, c.line) }] : [];
+  });
+}
+
+/**
+ * Where a symbol is declared; who calls it (by file, with the calling declaration and line, each edge
+ * tagged with how it was resolved); what it calls; the files that mention it without calling it; and,
+ * with affected, the callers of its callers. Capped, with counts, to stay small for hub symbols.
+ */
+export function findSymbol(map: CodeMap, name: string, opts: { affected?: boolean } = {}) {
+  const ix = indexOf(map);
+  const defs = ix.defs.get(name) ?? [];
   const defPaths = new Set(defs.map((d) => d.path));
-  const usedIn = map.files.filter((f) => !defPaths.has(f.path) && f.words.includes(name)).map((f) => ({ path: f.path, imports: f.imports.filter((i) => defPaths.has(i)) }));
+  const many = defs.length > 1;
+
+  // Callers, grouped by file.
+  const calls = callsOf(ix, name);
+  const groups = new Map<string, { path: string; how: EdgeHow; sites: string[]; n: number }>();
+  for (const c of calls) {
+    const key = `${c.file.path}\0${c.how}\0${many && c.def ? at(c.def) : ""}`;
+    const g = groups.get(key) ?? { path: c.file.path, how: c.how, ...(many && c.def ? { to: at(c.def) } : {}), sites: [], n: 0 };
+    g.n++;
+    g.sites.push(`${c.from?.name ?? "(top level)"}:${c.line}`);
+    groups.set(key, g);
+  }
+  const ordered = [...groups.values()].sort((a, b) => Number(RESOLVED(b.how)) - Number(RESOLVED(a.how)) || Number(b.how === "unique") - Number(a.how === "unique") || b.n - a.n || a.path.localeCompare(b.path));
+  let budget = CALLER_SITES;
+  const callers = ordered.slice(0, CALLER_FILES).map(({ n, sites, ...g }) => {
+    const shown = sites.slice(0, Math.max(1, Math.min(SITES_PER_FILE, budget)));
+    budget -= shown.length;
+    return { ...g, sites: shown, ...(n > shown.length ? { more: n - shown.length } : {}) };
+  });
+  const listed = callers.reduce((n, g) => n + g.sites.length, 0);
+
+  // Callees: what each declaration (up to three) calls, when the map declares it.
+  const callees: { name: string; how: EdgeHow; at?: string; from?: string }[] = [];
+  const seen = new Set<string>();
+  let external = 0;
+  for (const d of defs.slice(0, 3)) {
+    const f = ix.byPath.get(d.path)!;
+    for (const [key, line] of f.calls ?? []) {
+      if (line < d.line || line > d.end) continue;
+      const dotted = key.startsWith(".");
+      const callee = dotted ? key.slice(1) : key;
+      const cd = ix.defs.get(callee);
+      if (!cd?.length) { external++; continue; }
+      const r = resolveCall(f, dotted, cd);
+      if (!r || (dotted && r.how === "ambiguous")) { external++; continue; }
+      const id = `${callee}\0${r.def ? at(r.def) : ""}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      callees.push({ name: callee, how: r.how, ...(r.def ? { at: at(r.def) } : {}), ...(many ? { from: at(d) } : {}) });
+    }
+  }
+  callees.sort((a, b) => Number(RESOLVED(b.how)) - Number(RESOLVED(a.how)));
+
+  // Files that mention it without calling it: types, references, re-exports.
+  const callerPaths = new Set(calls.map((c) => c.file.path));
+  const usedIn = map.files.filter((f) => !defPaths.has(f.path) && !callerPaths.has(f.path) && f.words.includes(name)).map((f) => ({ path: f.path, imports: f.imports.filter((i) => defPaths.has(i)) }));
   usedIn.sort((a, b) => b.imports.length - a.imports.length || a.path.localeCompare(b.path));
-  return { name, defs, usedIn: usedIn.slice(0, 50), moreUses: Math.max(0, usedIn.length - 50) };
+
+  // Affected: callers of the calling declarations, one level up, skipping ambiguous edges.
+  let affected: string[] | undefined, moreAffected = 0;
+  if (opts.affected) {
+    const level1 = new Map<string, MapSymbol & { path: string }>();
+    for (const c of calls) if (c.how !== "ambiguous" && c.from) level1.set(`${c.file.path}:${c.from.name}`, { ...c.from, path: c.file.path });
+    const up = new Set<string>();
+    for (const fn of level1.values()) {
+      for (const c of callsOf(ix, fn.name)) {
+        if (c.how === "ambiguous" || !c.def || c.def.path !== fn.path || c.def.line !== fn.line || !c.from) continue;
+        const id = `${c.file.path}:${c.from.name}`;
+        if (!level1.has(id)) up.add(id);
+      }
+    }
+    affected = [...up].sort().slice(0, AFFECTED);
+    moreAffected = Math.max(0, up.size - AFFECTED);
+  }
+
+  return {
+    name, defs,
+    callers, callSites: calls.length, callerFiles: groups.size, ...(calls.length > listed ? { moreCallSites: calls.length - listed } : {}),
+    callees: callees.slice(0, CALLEES), ...(callees.length > CALLEES ? { moreCallees: callees.length - CALLEES } : {}), ...(external ? { externalCalls: external } : {}),
+    usedIn: usedIn.slice(0, 20), moreUses: Math.max(0, usedIn.length - 20),
+    ...(affected ? { affected, ...(moreAffected ? { moreAffected } : {}) } : {}),
+  };
 }
 
 /** The map under a folder, compact: folders with their size, and files with what they export. */
