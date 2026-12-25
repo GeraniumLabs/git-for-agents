@@ -22,6 +22,7 @@ export type Coord = Pick<ProjectCoordinator,
   | "task"
   | "change"
   | "approval"
+  | "reviewModeFor"
   | "createTask"
   | "assign"
   | "maybeEnqueue"

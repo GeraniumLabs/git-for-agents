@@ -97,6 +97,13 @@ test("the Changes list: open, needs review, needs me, mine and landed, with appr
   assert.deepEqual((await ada.req("GET", "/changes?show=mine")).changes.map((c: any) => c.id), [two.id, one.id]);
   assert.equal((await bex.req("GET", "/changes?show=mine")).changes.length, 0);
   assert.deepEqual((await admin.req("GET", "/changes?show=all&q=second")).changes.map((c: any) => c.id), [two.id]);
+  // By path: a file, or everything under a folder (what the log tool reads).
+  assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes/one.txt")).changes.map((c: any) => c.id), [one.id]);
+  assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes")).changes.map((c: any) => c.id), [two.id, one.id]);
+  assert.equal((await ada.req("GET", "/changes?show=all&path=note")).changes.length, 0, "a folder prefix matches whole names only");
+  assert.deepEqual((await bex.req("GET", "/changes?show=all&agent=ada")).changes.map((c: any) => c.id), [two.id, one.id], "by agent name");
+  assert.equal((await bex.req("GET", "/changes?show=all&agent=bex")).changes.length, 0);
+  assert.deepEqual((await bex.req("GET", `/changes?show=all&task=${one.taskId ?? one.task_id}`)).changes.map((c: any) => c.id), [one.id]);
   const page = await admin.req("GET", "/changes?limit=1");
   assert.equal(page.more, true);
   assert.deepEqual((await admin.req("GET", `/changes?limit=1&before=${page.changes[0].id}`)).changes.map((c: any) => c.id), [one.id]);
@@ -2426,6 +2433,10 @@ test("ask Mergery about a change or an incident, cited to trace steps; the incid
   assert.deepEqual(adaSc.models, []);
   assert.deepEqual(Object.keys(adaSc.agents.find((x: any) => x.name === "ada")).sort(), ["changes", "checksFailed", "closed", "conflicts", "firstPassRate", "key", "landed", "medianHoursToLand", "name", "person", "reverted", "revertRate", "reviews", "reworkPerChange", "weight"].sort(), "only fields that don't come from traces");
   assert.ok(adaSc.tracesHidden >= 3, JSON.stringify(adaSc));
+  // Who knows b.txt: ada wrote it (who_knows reads this), and the root's own files count the same.
+  const knows = (await (await fetch(`${base}/area?path=b.txt`, { headers: { authorization: `Bearer ${ada.key}` } })).json() as any).knows;
+  assert.ok(knows.some((k: any) => k.agentName === "ada" && k.wrote >= 1 && k.person === false), JSON.stringify(knows));
+  assert.ok((await admin.req("GET", "/area?path=(root)")).knows.some((k: any) => k.agentName === "ada"));
 });
 
 test("with no agent around to score a review eval, Mergery's review agent scores it", { skip: !url, timeout: 90_000 }, async () => {
@@ -2534,6 +2545,7 @@ test("the code map: a project's files, exports and imports over HTTP and MCP, re
   const sym = await mcp("find_symbol", { name: "slugifyTitle" });
   assert.deepEqual(sym.defs.map((d: any) => [d.path, d.line, d.exported]), [["src/slug.js", 1, true]]);
   assert.deepEqual(sym.usedIn.map((u: any) => [u.path, u.imports]), [["src/use.js", ["src/slug.js"]]]);
+  assert.deepEqual(sym.callers.map((c: any) => [c.path, c.how, c.sites]), [["src/use.js", "import", ["go:2"]]]);
   const file = await mcp("code_map", { path: "src/slug.js" });
   assert.deepEqual(file.files[0].importedBy, ["src/use.js"]);
   // Built incrementally after the landing: only the two new files were parsed, and reading it again parsed nothing.
@@ -3792,4 +3804,57 @@ test("review modes: Cautious needs a person on every change, Turbo lands on gree
   assert.equal(back.mode, "auto");
   const audit = (await admin.events(0, 0)).events.filter((e: any) => e.type === "settings.changed" && e.data.changes?.some((x: any) => x.setting === "reviewMode"));
   assert.ok(audit.length >= 4);
+});
+
+test("Turbo review after landing: a Turbo landing opens a review, an approval clears it, an objection opens a held revert", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-turbo-after");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "turbo after", requiredApprovals: 1, files: { "src/a.js": "a\n", "src/b.js": "b\n" } });
+  await admin.req("POST", "/settings", { checks: { command: "true" }, reviewMode: { mode: "turbo", minutes: 60 } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bo = admin.as((await admin.addAgent("bo", "builder")).key);
+  const until = async (id: number, ok: (c: any) => boolean) => {
+    for (let i = 0; i < 60; i++) { const c = await admin.change(id); if (ok(c)) return c; await new Promise((r) => setTimeout(r, 500)); }
+    return admin.change(id);
+  };
+  const land = async (title: string, files: Record<string, string>) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, Object.keys(files), title);
+    await ada.write(ws, files, title);
+    const c = await ada.submit(t.id, title, "", { plan: [title] });
+    return until(c.id, (x) => x.status === "merged" && !!x.afterReview);
+  };
+
+  const good = await land("Good", { "src/a.js": "a2\n" });
+  assert.equal(good.status, "merged", "Turbo lands on green checks");
+  assert.equal(good.afterReview?.status, "open", "and opens a review after landing");
+  const asked = (await admin.events(0, 0)).events.find((e: any) => e.type === "review.requested" && e.change_id === good.id && e.data.afterLanding);
+  assert.ok(asked, "review.requested goes out with afterLanding");
+  await assert.rejects(ada.review(good.id, "approve", "mine"), /own change/);
+  const ok = await bo.review(good.id, "approve", "read it, fine");
+  assert.equal(ok.afterReview.status, "approved");
+  assert.equal((await admin.change(good.id)).afterReview.status, "approved", "an approval clears it");
+  await assert.rejects(bo.review(good.id, "approve", "again"), /409/);
+
+  const bad = await land("Bad", { "src/b.js": "oops\n" });
+  const no = await bo.review(bad.id, "request_changes", "this breaks b");
+  assert.equal(no.afterReview.status, "reverting");
+  assert.ok(no.afterReview.revert, "an objection opens a revert");
+  const revert = await admin.change(no.afterReview.revert);
+  assert.equal(revert.reverts, bad.id);
+  assert.equal(revert.status, "review", "Turbo or not, Mergery's own revert waits for a person");
+  assert.equal(revert.approval.humanNeeded, true);
+  const needs = (await admin.events(0, 0)).events.find((e: any) => e.type === "approval.needs_human" && e.change_id === revert.id);
+  assert.match(needs.data.reason, /after it landed in Turbo/);
+
+  // Out of Turbo, nothing opens a review after landing.
+  await admin.req("POST", "/settings", { reviewMode: "auto", requiredApprovals: 0 });
+  const t = await ada.createTask("Calm", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, ["src/a.js"], "calm");
+  await ada.write(ws, { "src/a.js": "a3\n" }, "calm");
+  const calm = await until((await ada.submit(t.id, "Calm", "", { plan: ["calm"] })).id, (x) => x.status === "merged");
+  assert.equal(calm.afterReview, null);
 });
