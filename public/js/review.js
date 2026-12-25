@@ -146,7 +146,9 @@ export function readyApprove() {
 
 function drawReview() {
   const { c, rv } = S.review;
-  const canReview = S.me && !["merged", "abandoned", "closed"].includes(c.status) && S.me.id !== c.agent_id;
+  // A Turbo landing whose review after landing is open can still be reviewed: approve clears it, request changes opens a revert.
+  const afterOpen = c.status === "merged" && c.afterReview?.status === "open";
+  const canReview = S.me && (afterOpen || !["merged", "abandoned", "closed"].includes(c.status)) && S.me.id !== c.agent_id;
   const patch = S.review.since ? S.review.inter.patch : c.patch;
   const files = colorPatch(parsePatch(patch));
   const briefOf = new Map(c.brief.files.map((f) => [f.path, f]));
@@ -212,7 +214,7 @@ function drawReview() {
           <textarea id="rv-body" rows="2" placeholder="Review summary (optional)"></textarea>
           <div class="row"><span class="meta grow" id="rv-pending"></span>
             <button data-verdict="comment" class="ghost" title="Send your line comments without a verdict">Comment</button>
-            <button data-verdict="request_changes" class="ghost" title="Send it back: the change can't merge until the author answers your threads and pushes again">Request changes</button>
+            <button data-verdict="request_changes" class="ghost" title="${afterOpen ? "It already landed in Turbo: asking for changes opens a revert" : "Send it back: the change can't merge until the author answers your threads and pushes again"}">${afterOpen ? "Request changes (revert)" : "Request changes"}</button>
             <button data-verdict="approve" title="Count your approval toward the weight this change needs. A person's approval always counts one">Approve</button></div>
         </div>` : ""}
       </section>
@@ -356,7 +358,7 @@ function whyPanel(c, rv) {
   const asked = new Set(rv.requested.filter((r) => r.status === "open").map((r) => r.reviewer));
   const inReview = ["review", "changes_requested"].includes(c.status);
   return `
-    <section class="panel"><div class="panel-head"><h2>Approval</h2><small title="${S.state?.project?.approvalMode === "count" ? "Every approval counts one (Settings)" : "Each agent's approval counts by its track record (Settings can make every approval count one). A person's approval always counts one"}">${S.state?.project?.approvalMode === "count" ? "every approval counts one" : "weighted by track record"}</small></div><div class="panel-body">${c.approval?.reviewMode && c.approval.reviewMode.mode !== "auto" ? `<p class="meta"><span class="pill">${c.approval.reviewMode.mode === "turbo" ? "Turbo" : "Cautious"}</span> ${esc(c.approval.reviewMode.note)}</p>` : ""}${meter}</div></section>
+    <section class="panel"><div class="panel-head"><h2>Approval</h2><small title="${S.state?.project?.approvalMode === "count" ? "Every approval counts one (Settings)" : "Each agent's approval counts by its track record (Settings can make every approval count one). A person's approval always counts one"}">${S.state?.project?.approvalMode === "count" ? "every approval counts one" : "weighted by track record"}</small></div><div class="panel-body">${c.afterReview ? `<p class="meta"><span class="pill${c.afterReview.status === "approved" ? " merged" : c.afterReview.status === "open" ? "" : " changes_requested"}">Turbo · reviewed after</span> ${esc(c.afterReview.note)}${c.afterReview.revert ? ` <a href="#change/${c.afterReview.revert}">Revert #${c.afterReview.revert}</a>` : ""}${c.afterReview.stuck ? ` <span class="pill changes_requested">unreviewed over an hour</span>` : ""}</p>` : ""}${c.approval?.reviewMode && c.approval.reviewMode.mode !== "auto" ? `<p class="meta"><span class="pill">${c.approval.reviewMode.mode === "turbo" ? "Turbo" : "Cautious"}</span> ${esc(c.approval.reviewMode.note)}</p>` : ""}${meter}</div></section>
     ${c.checks ? `<section class="panel"><div class="panel-head"><h2>Checks</h2><span class="pill ${c.checks.ok ? "merged" : "conflict"}">${c.checks.ok ? "passed" : "failed"}</span></div><div class="panel-body"><p class="meta"><span class="mono">${esc(c.checks.command)}</span> on main with this change${c.checks.alongside?.length ? ` after ${c.checks.alongside.map((x) => `#${x}`).join(", ")}` : ""}, ${Math.round(c.checks.ms / 100) / 10}s.</p>${c.checks.ok ? "" : `<pre class="diff">${esc(c.checks.output.slice(-3000))}</pre>`}</div></section>` : ""}
     <section class="panel"><div class="panel-head"><h2>Intent</h2><small>what it said it would touch</small></div><div class="panel-body">
       ${c.intents.length ? c.intents.map((i) => `<div>${esc(i.description)}</div><div class="mono meta">${i.paths.map(esc).join(", ")}</div>`).join("") : `<p class="meta">No intent was declared.</p>`}

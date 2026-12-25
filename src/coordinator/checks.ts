@@ -315,8 +315,11 @@ export function personApproves(co: Coord, id: number): boolean {
   return task != null && co.meta(`person_approves:t${task}`) === "1";
 }
 
-/** hold: a revert Mergery opens by itself, which waits for a person's approval instead of going straight to the queue. */
-export async function revertChange(co: Coord, actor: Agent, id: number, body: { reason?: string }, hold = false) {
+/**
+ * hold: a revert Mergery opens by itself, which waits for a person's approval instead of going straight to the queue.
+ * why: what Needs a person says about a held revert (an auto-bisect's broken checks unless given).
+ */
+export async function revertChange(co: Coord, actor: Agent, id: number, body: { reason?: string }, hold = false, why?: string) {
   const ch = co.change(id);
   if (ch.status !== "merged" || !ch.merged_commit) throw new HttpError(409, `change ${id} hasn't landed (${ch.status}); close it instead`);
   const open = co.sql.exec("SELECT t.id, c.id AS change FROM tasks t LEFT JOIN changes c ON c.task_id = t.id AND c.status NOT IN ('abandoned','closed') WHERE t.reverts = ? AND t.status NOT IN ('closed','abandoned')", id).toArray()[0];
@@ -354,7 +357,7 @@ export async function revertChange(co: Coord, actor: Agent, id: number, body: { 
   const rid = (submitted as any).id as number;
   const byPerson = !hold && (actor.role === "human" || actor.id === "admin");
   if (hold) {
-    co.emit("approval.needs_human", { change: rid, task: taskId, data: { paths: [], reason: `Mergery found that change #${id} broke the checks and opened this revert; a person decides whether it lands` } });
+    co.emit("approval.needs_human", { change: rid, task: taskId, data: { paths: [], reason: why ?? `Mergery found that change #${id} broke the checks and opened this revert; a person decides whether it lands` } });
   }
   if (byPerson && co.change(rid).status === "review") await enqueue(co, rid);
   co.emit("change.reverting", { actor: actor.id, change: id, task: ch.task_id, to: ch.agent_id, data: { revert: rid, title: ch.title, reason, queued: byPerson, auto: hold } });
