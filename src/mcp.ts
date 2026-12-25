@@ -195,7 +195,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "find_symbol",
-    description: "Where a function, class or type is declared (file, first and last line, whether it's exported); who calls it (callers by file, each as callingFunction:line); what it calls (callees); and files that mention it without calling it. Each edge says how it was found: import or same-file are resolved, unique is a guess by name, ambiguous means several declarations fit. Pass affected for callers of those callers too. Use it to see what a change to a symbol would affect.",
+    description: "Where a function, class or type is declared (file, first and last line, whether it's exported); who calls it (callers by file, each as callingFunction:line); what it calls (callees); and every other file that mentions it (usedIn), the files importing its definition first. Each edge says how it was found: import or same-file are resolved, unique is a guess by name, ambiguous means several declarations fit. Pass affected for callers of those callers too. Use it to see what a change to a symbol would affect.",
     inputSchema: obj({ name: str("The exact name, e.g. trimTitle"), affected: { type: "boolean", description: "Also list callers of the callers (two levels up)" }, changeId: num("A change id: look in that change's files instead of main's") }, ["name"]),
     run: (a, call) => call("GET", `/codemap/symbol?name=${encodeURIComponent(a.name)}${a.affected ? "&affected=1" : ""}${a.changeId ? `&change=${a.changeId}` : ""}`),
   },

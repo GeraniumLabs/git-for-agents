@@ -31,6 +31,7 @@ test("on Mergery's own source: search, find a symbol, and a folder view", () => 
   assert.ok(top.why.some((w) => w.includes("maskSecrets")));
   const sym = findSymbol(map, "maskSecrets");
   assert.deepEqual(sym.defs.map((d) => d.path), ["src/mask.ts"]);
+  assert.ok(sym.usedIn.some((u) => u.path === "src/checks.ts" && u.imports.includes("src/mask.ts")));
   assert.ok(sym.callers.some((c) => c.path === "src/checks.ts" && c.how === "import"), JSON.stringify(sym.callers));
   assert.ok(map.files.find((f) => f.path === "src/mask.ts")!.importedBy.includes("src/checks.ts"));
   const root = mapView({ ...map, files: map.files.map((f) => ({ ...f })) }, "");

@@ -2545,6 +2545,7 @@ test("the code map: a project's files, exports and imports over HTTP and MCP, re
   const sym = await mcp("find_symbol", { name: "slugifyTitle" });
   assert.deepEqual(sym.defs.map((d: any) => [d.path, d.line, d.exported]), [["src/slug.js", 1, true]]);
   assert.deepEqual(sym.usedIn.map((u: any) => [u.path, u.imports]), [["src/use.js", ["src/slug.js"]]]);
+  assert.deepEqual(sym.callers.map((c: any) => [c.path, c.how, c.sites]), [["src/use.js", "import", ["go:2"]]]);
   const file = await mcp("code_map", { path: "src/slug.js" });
   assert.deepEqual(file.files[0].importedBy, ["src/use.js"]);
   // Built incrementally after the landing: only the two new files were parsed, and reading it again parsed nothing.
