@@ -451,7 +451,7 @@ $("#decision-save").onclick = async () => {
 
 // ── activity: notable by default, everything on request ────────────────
 const NOTABLE = new Set(["deliverable.submitted", "deliverable.approved", "deliverable.revision_requested", "change.conflict", "checks.failed", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
+  "agent.paused", "agent.resumed", "decision.recorded", "settings.key_saved", "settings.key_removed", "member.added", "member.removed", "standin.acted", "standin.created", "standin.revoked", "project.visibility", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "change.carried", "change.empty", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published",
   "contest.ready", "contest.decided", "note.added", "team.created", "team.closed", "team.lead"]);
 // Agent-to-agent chatter: notable in a small swarm, noise in a big one.
@@ -801,6 +801,8 @@ export function describe(e) {
     case "merge.failed": return ["conflict", `Merging #${e.change_id} failed ${d.attempts} times (${esc(d.error)}). Sent back to ${to}.`];
     case "merge.reconciled": return ["merged", `#${e.change_id} was already on main <span class="mono">${(d.commit ?? "").slice(0, 7)}</span>; its unfinished merge was completed${who && e.actor ? ` by ${who}` : ""} (v${d.version})`];
     case "change.withdrawn": return ["", `#${e.change_id} was withdrawn by ${esc(d.by ?? "Mergery")}${d.reason ? `: ${esc(d.reason)}` : ""}`];
+    case "change.carried": return ["merged", `#${e.change_id} is done without landing on its own: its work is already on main${d.by ? ` (landed with #${esc(d.by)})` : ""}${d.closedBy && d.closedBy !== "Mergery" ? `, closed by ${esc(d.closedBy)}` : ""}${d.reason ? `: ${esc(d.reason)}` : ""}`];
+    case "change.empty": return ["", `#${e.change_id} has nothing left against main; back to its author`];
     case "checks.budget": return ["conflict", esc(d.advice ?? `The checks are out of minutes; the merge queue waits until ${new Date(d.until).toLocaleString()}`)];
     case "plan.usage": return ["stale", esc(d.advice)];
     case "checks.started": return ["", `Running the checks on main with ${d.changes.map((x) => `#${x}`).join(", ")}: <span class="mono">${esc(d.command)}</span>`];

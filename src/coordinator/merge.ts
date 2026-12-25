@@ -22,6 +22,7 @@ import { matches } from "../paths";
 import { isRuleFile } from "../reposkills";
 import { readIds } from "../tasklists";
 import { openAfterReview } from "./afterreview";
+import { closeCarriedAfterLanding } from "./carried";
 
 /** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
 const RECONCILE_HISTORY = 50;
@@ -272,6 +273,8 @@ export async function landMerge(co: Coord, staged: Staged, carry?: { w: GitRepo 
   for (const [n, { ch, before, commit }] of live.entries()) {
     out.push({ id: ch.id as number, before, commit, version: versions[n], files: await w.changes(before, commit).catch(() => ch.files as FileChange[]) });
   }
+  // Open changes whose commits just came in with these (a change stacked on them landed first): done, no approval needed (./carried.ts).
+  if (staged.tip !== staged.main) await closeCarriedAfterLanding(co, w, staged.tip, out.map((l) => ({ id: l.id, commit: l.commit })));
   return out;
 }
 
@@ -561,7 +564,7 @@ export async function sync(co: Coord, actor: Agent, target: { taskId?: number; c
     co.sql.exec("UPDATE changes SET base_version = ? WHERE id = ?", co.mainVersion, ch.id);
     co.sql.exec("UPDATE tasks SET status = 'in_review' WHERE id = ?", taskId);
     const owner = actor.id === "admin" ? { id: ch.agent_id, name: co.agentName(ch.agent_id)!, role: "builder" as Role } : actor;
-    await co.updateChange(owner, ch.id, { summary: ch.summary });
+    await co.updateChange(owner, ch.id, { summary: ch.summary }, "sync");
   }
   return { status: "synced", head: commit, change: ch ? co.change(ch.id) : null };
 }

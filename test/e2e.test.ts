@@ -3863,3 +3863,72 @@ test("Turbo review after landing: a Turbo landing opens a review, an approval cl
   const calm = await until((await ada.submit(t.id, "Calm", "", { plan: ["calm"] })).id, (x) => x.status === "merged");
   assert.equal(calm.afterReview, null);
 });
+
+test("a change whose work landed inside another change closes with its task, no approval needed", { skip: !url, timeout: 180_000 }, async () => {
+  const { Mergery, sleep } = await import("../demo/client.mjs");
+  const name = project("e2e-carried");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "carried changes", requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bo = admin.as((await admin.addAgent("bo", "builder")).key);
+  const until = async (f: () => Promise<boolean>) => { for (let i = 0; i < 80 && !(await f()); i++) await sleep(250); };
+
+  // Ada's change waits for review.
+  const ta = await ada.createTask("Add a", "");
+  const ca = await ada.claim(ta.id);
+  await ada.intent(ta.id, ["a.txt"], "a");
+  await ada.write(ca.workspace.name, { "a.txt": "a\n" }, "add a");
+  const cha = await ada.submit(ta.id, ta.title, "add a", {});
+  assert.equal((await ada.change(cha.id)).status, "review");
+
+  // Bo builds on Ada's commits (a real git client), and his change lands first, carrying hers.
+  const tb = await bo.createTask("Add b on top of a", "");
+  const cb = await bo.claim(tb.id);
+  await bo.intent(tb.id, ["a.txt", "b.txt"], "b");
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const dir = await mkdtemp(`${tmpdir()}/loom-carried-`);
+  const git = (token: string, ...a: string[]) => run("git", ["-c", `http.extraHeader=Authorization: Bearer ${token}`, "-c", "user.name=bo", "-c", "user.email=bo@example.com", ...a], { cwd: dir });
+  await git(cb.workspace.token, "clone", cb.workspace.remote, ".");
+  await git(ca.workspace.token, "pull", "--no-rebase", "--no-edit", ca.workspace.remote, "main");
+  await writeFile(`${dir}/b.txt`, "b\n");
+  await git(cb.workspace.token, "add", "b.txt");
+  await git(cb.workspace.token, "commit", "-m", "add b");
+  await git(cb.workspace.token, "push", "origin", "HEAD:main");
+  const headB = (await git(cb.workspace.token, "rev-parse", "HEAD")).stdout.trim();
+  await until(async () => (await admin.req("GET", "/events?after=0")).events.some((e: any) => e.type === "workspace.pushed" && e.data.head === headB));
+  const chb = await bo.submit(tb.id, tb.title, "add b, on top of a", {});
+  await admin.review(chb.id, "approve", "ok");
+  await until(async () => (await bo.change(chb.id)).status === "merged");
+  assert.equal((await bo.change(chb.id)).status, "merged");
+
+  // Ada's change is done: nothing approved it, its work came in with Bo's.
+  await until(async () => (await ada.change(cha.id)).status === "merged");
+  const a = await ada.change(cha.id);
+  assert.equal(a.status, "merged");
+  assert.equal(a.carried?.change, chb.id, "it names the landing that carried it");
+  assert.equal(a.carried?.how, "landed");
+  assert.equal((await admin.req("GET", `/tasks/${ta.id}`)).task.status, "merged");
+  const events = (await admin.req("GET", "/events?after=0")).events;
+  assert.ok(events.some((e: any) => e.type === "change.carried" && e.change_id === cha.id && e.data.by === chb.id));
+  assert.ok(!events.some((e: any) => e.type === "review.submitted" && e.change_id === cha.id), "no review was needed");
+
+  // The same edit landed some other way: the author closes it once nothing differs from main, not before.
+  const tc = await ada.createTask("Add c", "");
+  const cc = await ada.claim(tc.id);
+  await ada.intent(tc.id, ["c.txt"], "c");
+  await ada.write(cc.workspace.name, { "c.txt": "c\n", "d.txt": "d\n" }, "add c and d");
+  const chc = await ada.submit(tc.id, tc.title, "add c and d", {});
+  await assert.rejects(ada.req("POST", `/changes/${chc.id}/withdraw`, { done: true, reason: "main has it" }), /409/, "files still differ");
+  const td = await bo.createTask("Add c and d too", "");
+  const cd = await bo.claim(td.id);
+  await bo.intent(td.id, ["c.txt", "d.txt"], "c");
+  await bo.write(cd.workspace.name, { "c.txt": "c\n", "d.txt": "d\n" }, "add c and d");
+  const chd = await bo.submit(td.id, td.title, "add c and d", {});
+  await admin.review(chd.id, "approve", "ok");
+  await until(async () => (await bo.change(chd.id)).status === "merged");
+  const closed = await ada.req("POST", `/changes/${chc.id}/withdraw`, { done: true, reason: "bo landed the same files" });
+  assert.equal(closed.status, "merged");
+  assert.equal(closed.carried.how, "author");
+  assert.equal((await admin.req("GET", `/tasks/${tc.id}`)).task.status, "merged");
+});
