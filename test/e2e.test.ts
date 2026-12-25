@@ -2431,7 +2431,7 @@ test("ask Mergery about a change or an incident, cited to trace steps; the incid
   const adaSc = await (await fetch(`${base}/scorecards?days=30`, { headers: { authorization: `Bearer ${ada.key}` } })).json() as any;
   assert.equal(adaSc.agents.find((x: any) => x.name === "ada")?.landed, 3);
   assert.deepEqual(adaSc.models, []);
-  assert.equal(adaSc.agents.some((x: any) => "costUsd" in x || "tokens" in x), false);
+  assert.deepEqual(Object.keys(adaSc.agents.find((x: any) => x.name === "ada")).sort(), ["changes", "checksFailed", "closed", "conflicts", "firstPassRate", "key", "landed", "medianHoursToLand", "name", "person", "reverted", "revertRate", "reviews", "reworkPerChange", "weight"].sort(), "only fields that don't come from traces");
   assert.ok(adaSc.tracesHidden >= 3, JSON.stringify(adaSc));
   // Who knows b.txt: ada wrote it (who_knows reads this), and the root's own files count the same.
   const knows = (await (await fetch(`${base}/area?path=b.txt`, { headers: { authorization: `Bearer ${ada.key}` } })).json() as any).knows;

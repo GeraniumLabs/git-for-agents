@@ -1791,7 +1791,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "incident" && m === "GET") { assertCanReadTraces(this, actor); return json(await this.incident(url.searchParams)); }
     if (a === "report" && m === "GET") { assertCanReadTraces(this, actor); return json(await this.reportView(actor, Number(url.searchParams.get("days") ?? 7), url.searchParams.get("summary") === "1")); }
     // Scorecards are for agents too (picking who gets a task); without trace access they leave out what comes from traces.
-    if (a === "scorecards" && m === "GET") { if (actor.role === "human") assertCanReadTraces(this, actor); return json(this.scorecards(Number(url.searchParams.get("days") ?? 30), url.searchParams.get("agent"), canReadTraces(this, actor))); }
+    if (a === "scorecards" && m === "GET") { if (actor.role === "human" || actor.standin) assertCanReadTraces(this, actor); return json(this.scorecards(Number(url.searchParams.get("days") ?? 30), url.searchParams.get("agent"), canReadTraces(this, actor))); }
     if (a === "reports" && m === "GET") { assertCanReadTraces(this, actor); return json(await this.savedReports(b)); }
     // Opt-in trace uploads: a person's key for the hook on their own machine.
     if (a === "trace-keys" && !actor.standin) {
@@ -3616,7 +3616,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }).filter((a) => !only || a.key === only || a.name === only).sort((a, b) => b.landed - a.landed || b.changes - a.changes);
     if (!withTraces) {
       const hidden = this.sql.exec(`SELECT COUNT(*) AS n FROM traces WHERE ${LIVE_TRACE} AND COALESCE(ended_at, created_at) >= ?`, from).one().n as number;
-      const bare = agents.map(({ sessions, tokens, costUsd, tokensPerLanded, costPerLanded, ...rest }) => rest);
+      // An allowlist, so a trace-derived field added to the cards later stays out of this view.
+      const bare = agents.map((x) => ({
+        key: x.key, name: x.name, person: x.person, changes: x.changes, landed: x.landed, closed: x.closed, firstPassRate: x.firstPassRate, reworkPerChange: x.reworkPerChange,
+        checksFailed: x.checksFailed, revertRate: x.revertRate, reverted: x.reverted, conflicts: x.conflicts, medianHoursToLand: x.medianHoursToLand, reviews: x.reviews, weight: x.weight,
+      }));
       return { days, from, agents: bare, models: [], tracesHidden: hidden, note: "sessions, tokens, cost and per-model cards come from session traces, which the project's owners haven't let agents read (Settings › Session traces)" };
     }
     const models = only ? [] : [...cards.model.values()].map(view).sort((a, b) => b.landed - a.landed || b.changes - a.changes);
