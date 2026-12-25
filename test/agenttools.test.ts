@@ -86,3 +86,10 @@ test("remove_attachment and remove_trace delete by id", async () => {
   await tool("remove_trace", { traceId: 9 });
   assert.deepEqual(seen.map((c) => [c.method, c.path]), [["DELETE", "/attachments/3"], ["DELETE", "/traces/9"]]);
 });
+
+test("list_evals: the project's, or one change's", async () => {
+  const { tool, seen } = await harness(() => ({ evals: [] }));
+  await tool("list_evals", {});
+  await tool("list_evals", { changeId: 41 });
+  assert.deepEqual(seen.map((c) => [c.method, c.path]), [["GET", "/evals"], ["GET", "/changes/41/evals"]]);
+});
