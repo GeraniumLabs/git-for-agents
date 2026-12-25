@@ -10,6 +10,9 @@ import {
   splitPatchByFile,
   workersAiJson,
   reviewChange,
+  WORKERS_AI_FALLBACK_LABEL,
+  WORKERS_AI_FALLBACK_MODEL,
+  WORKERS_AI_REVIEW_MODEL,
 } from "../src/reviewer";
 
 const input = { title: "Trim titles", summary: "", task: { title: "Trim titles", description: "Strip spaces" }, intent: "trim (src/db.js)", files: ["src/db.js"], patch: "x".repeat(100), brief: [], project: "p" };
@@ -182,6 +185,29 @@ test("a GLM answer cut off by the token budget says so, rather than 'empty answe
   assert.ok(!r.ok);
   assert.match(r.reason, /ran out of room/);
   assert.match(r.reason, /16000 tokens/);
+});
+
+test("an empty Workers AI answer is tried again, then on a second model, before the review gives up", async () => {
+  const calls: string[] = [];
+  const answers = [() => { throw new Error("empty answer"); }, () => ({ choices: [{ message: { content: "" } }] })];
+  const ai = { run: async (model: string, body: any) => {
+    calls.push(`${model}${body.reasoning_effort ? ":" + body.reasoning_effort : ""}`);
+    const next = answers.shift();
+    if (next) return next();
+    return { choices: [{ finish_reason: "stop", message: { content: '{"verdict":"approve","summary":"Fine.","comments":[]}' } }] };
+  } } as any;
+  const r = await reviewChange({ kind: "workers-ai", ai }, input);
+  assert.ok(r.ok && r.verdict === "approve", JSON.stringify(r));
+  assert.equal(r.ok && r.model, WORKERS_AI_FALLBACK_LABEL);
+  assert.deepEqual(calls, [`${WORKERS_AI_REVIEW_MODEL}:low`, `${WORKERS_AI_REVIEW_MODEL}:low`, WORKERS_AI_FALLBACK_MODEL]);
+});
+
+test("GLM running out of room isn't retried on GLM; the second model gets one try", async () => {
+  const calls: string[] = [];
+  const ai = { run: async (model: string) => { calls.push(model); return { choices: [{ finish_reason: "length", message: { content: "" } }], usage: { completion_tokens: 16000 } }; } } as any;
+  const r = await reviewChange({ kind: "workers-ai", ai }, input);
+  assert.ok(!r.ok);
+  assert.deepEqual(calls, [WORKERS_AI_REVIEW_MODEL, WORKERS_AI_FALLBACK_MODEL]);
 });
 
 test("the prompt explains the brief's signals and shows failing check output", () => {

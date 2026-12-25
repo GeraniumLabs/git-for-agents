@@ -2928,6 +2928,56 @@ test("a person's approval survives merging main in when the change's lines stay 
   assert.equal(again.approval.humanNeeded, true, "changed lines need the person again");
 });
 
+test("fixing a conflict word by word keeps the approval, and a person the change doesn't need isn't asked again", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-conflict-carry");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  const head = "import { a, c, e } from \"x\";\n";
+  await admin.createProject({ name, description: "carry", requiredApprovals: 1, files: { "src/a.js": head + "one\n", "src/b.js": head + "two\n" } });
+  await admin.req("POST", "/protect", { paths: ["src/a.js"] });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bex = admin.as((await admin.addAgent("bex", "builder")).key);
+  const until = async (id: number, ok: (c: any) => boolean) => {
+    for (let i = 0; i < 60; i++) { const c = await admin.change(id); if (ok(c)) return c; await new Promise((r) => setTimeout(r, 500)); }
+    return admin.change(id);
+  };
+  const work = async (who: any, title: string, files: Record<string, string>) => {
+    const t = await who.createTask(title, "");
+    const ws = (await who.claim(t.id)).workspace.name;
+    await who.intent(t.id, Object.keys(files), title);
+    await who.write(ws, files, title);
+    return { t, ch: await who.submit(t.id, title, "", { plan: [title] }) };
+  };
+  // Both edit the import line of each file: ada adds b, bex adds d.
+  const A = await work(ada, "Add b", { "src/a.js": head.replace("a, c", "a, b, c") + "one\n", "src/b.js": head.replace("a, c", "a, b, c") + "two\n" });
+  const B = await work(bex, "Add d", { "src/a.js": head.replace("c, e", "c, d, e") + "one\n", "src/b.js": head.replace("c, e", "c, d, e") + "two\n" });
+  await admin.review(B.ch.id, "approve", "ok");
+  assert.equal((await until(B.ch.id, (c) => c.status === "merged")).status, "merged");
+  await admin.review(A.ch.id, "approve", "ok");
+  assert.equal((await until(A.ch.id, (c) => c.status === "conflict")).status, "conflict");
+
+  const merged = "import { a, b, c, d, e } from \"x\";\n";
+  await ada.sync(A.t.id, { "src/a.js": merged + "one\n", "src/b.js": merged + "two\n" });
+  const landed = await until(A.ch.id, (c) => c.status === "merged");
+  assert.equal(landed.status, "merged", `the person's approval carried over the mechanical fix: ${JSON.stringify(landed.approval)}`);
+  const evs = (await admin.events(0, 0)).events.filter((e: any) => e.change_id === A.ch.id);
+  assert.ok(evs.some((e: any) => e.type === "review.carried"));
+
+  // A change no rule needs a person for: after its conflict fix, the person who approved it isn't asked again.
+  const C = await work(ada, "Edit b", { "src/b.js": merged.replace("a, b", "a, b, b2") + "two\n" });
+  const D = await work(bex, "Edit b too", { "src/b.js": merged.replace("d, e", "d, d2, e") + "two\n" });
+  await admin.review(D.ch.id, "approve", "ok");
+  await until(D.ch.id, (c) => c.status === "merged");
+  await admin.review(C.ch.id, "approve", "ok");
+  // b.js isn't protected, so the merge queue takes it on jo's approval and finds the conflict.
+  assert.equal((await until(C.ch.id, (c) => c.status === "conflict")).status, "conflict");
+  // Take a side (no carry), so the change is back in review.
+  await ada.sync(C.t.id, { "src/b.js": merged.replace("a, b", "a, b, b2") + "two\n" });
+  assert.equal((await admin.change(C.ch.id)).status, "review");
+  const requeued = (await admin.events(0, 0)).events.filter((e: any) => e.type === "review.requeued" && e.change_id === C.ch.id).pop();
+  assert.deepEqual(requeued?.data.askedAgain, [], "the person who approved it isn't asked again");
+});
+
 // Needs a Trust server too (github.com/GeraniumLabs/Trust), and Mergery started with TRUST_URL
 // pointing at it. LOOM_E2E_TRUST=1 says that's set up.
 test("with the Trust add-on on, notes and decisions are mirrored (earlier ones too), and a merge flags the memories on files it changed", { skip: !url || !process.env.LOOM_E2E_TRUST, timeout: 120_000 }, async () => {

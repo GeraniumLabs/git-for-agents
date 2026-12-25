@@ -2110,6 +2110,17 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const people = this.sql.exec(`SELECT DISTINCT a.id FROM agents a WHERE a.role = 'human' AND a.id != ? AND a.id != 'admin' AND (
         a.id IN (SELECT reviewer FROM review_requests WHERE change_id = ?) OR a.id IN (SELECT reviewer FROM reviews WHERE change_id = ?))`, author.id, id, id).toArray().map((r) => r.id as string);
     const last = this.sql.exec("SELECT reviewer FROM reviews WHERE change_id = ? AND verdict = 'request_changes' ORDER BY id DESC LIMIT 1", id).toArray()[0];
+    // Fixing a conflict with main is no new round for a person the change doesn't need: agents and the review
+    // bot see it again, and a person is asked only when its files need one or they asked for changes last time.
+    // (In project mergery, 4 of 9 such asks in a day went to a person no rule needed.)
+    if (before.status === "conflict") {
+      const ch = this.change(id);
+      const needed = this.guardedFiles(ch.files as FileChange[], ch.team as number | null).length > 0 || personApproves(this, id);
+      if (!needed) {
+        const objected = new Set(this.sql.exec("SELECT reviewer FROM reviews r WHERE change_id = ? AND id = (SELECT MAX(id) FROM reviews WHERE change_id = r.change_id AND reviewer = r.reviewer AND verdict != 'comment') AND verdict = 'request_changes'", id).toArray().map((r) => r.reviewer as string));
+        people.splice(0, people.length, ...people.filter((p) => objected.has(p)));
+      }
+    }
     const why = before.status === "checks_failed" ? "its checks failed" : before.status === "conflict" ? "it conflicted with main" : last ? `${this.agentName(last.reviewer as string)} asked for changes` : "it was reworked";
     for (const p of people) assignReviewer(this, id, p, author.id, `back for review after ${why}; you were asked last round`);
     this.emit("review.requeued", { actor: author.id, change: id, task: before.task_id, data: { from: before.status, why, askedAgain: people, askedAgainNames: people.map((p) => this.agentName(p)) } });

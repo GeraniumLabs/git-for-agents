@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { carriedApprovers, sameDiff } from "../src/carryover.ts";
+import { carriedApprovers, mechanicalMerge, onlyMergedMain, sameDiff } from "../src/carryover.ts";
 
 const lines = (n: number, tag = "") => Array.from({ length: n }, (_, i) => `line ${i}${tag}`).join("\n") + "\n";
 
@@ -28,4 +28,24 @@ test("approvals carry only when nobody's last word at that head asks for changes
   assert.deepEqual(carriedApprovers([{ reviewer: "jo", verdict: "approve" }, { reviewer: "bot", verdict: "request_changes" }]), [], "an open objection stops everything");
   assert.deepEqual(carriedApprovers([{ reviewer: "bot", verdict: "request_changes" }, { reviewer: "bot", verdict: "approve" }]), [{ reviewer: "bot", mode: null }], "a later approval answers one's own objection");
   assert.deepEqual(carriedApprovers([{ reviewer: "ada", verdict: "approve", vote: 1 }]), [], "contest votes don't carry");
+});
+
+test("a conflict on one line resolves word by word when the two sides touched different words", () => {
+  const base = "import { a, c, e } from \"x\";\nrest\n";
+  const ours = "import { a, b, c, e } from \"x\";\nrest\n"; // the change adds b
+  const theirs = "import { a, c, d, e } from \"x\";\nrest\n"; // main added d
+  assert.equal(mechanicalMerge(base, ours, theirs), "import { a, b, c, d, e } from \"x\";\nrest\n");
+  assert.equal(mechanicalMerge("x = 1\n", "x = 2\n", "x = 3\n"), null, "both changed the same word: a judgment");
+});
+
+test("an approval carries over a conflict fix that is exactly the mechanical merge, and not over one that picks a side", () => {
+  const base = "import { a, c, e } from \"x\";\nconst n = 1;\n";
+  const approved = { before: { "m.ts": base }, after: { "m.ts": base.replace("a, c", "a, b, c").replace("n = 1", "n = 2") } };
+  const main2 = base.replace("c, e", "c, d, e");
+  const fixed = { before: { "m.ts": main2 }, after: { "m.ts": "import { a, b, c, d, e } from \"x\";\nconst n = 2;\n" } };
+  assert.equal(sameDiff(approved, fixed), false, "the import line differs, so the plain rule misses it");
+  assert.equal(onlyMergedMain(approved, fixed), true);
+  // Dropping main's d (taking the change's side) is a decision, as is adding anything new.
+  assert.equal(onlyMergedMain(approved, { before: fixed.before, after: { "m.ts": "import { a, b, c, e } from \"x\";\nconst n = 2;\n" } }), false);
+  assert.equal(onlyMergedMain(approved, { before: fixed.before, after: { "m.ts": fixed.after["m.ts"] + "extra();\n" } }), false);
 });

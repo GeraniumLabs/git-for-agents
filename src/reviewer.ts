@@ -48,6 +48,9 @@ export const CLAUDE_REVIEW_MODEL = "claude-opus-5-5";
 export const WORKERS_AI_REVIEW_MODEL = "@cf/zai-org/glm-5.3";
 /** How Mergery names the Workers AI model in reviews and Settings. */
 export const WORKERS_AI_REVIEW_LABEL = "GLM 5.3 on Workers AI";
+/** The Workers AI model a review falls back to when GLM fails twice. */
+export const WORKERS_AI_FALLBACK_MODEL = "@cf/moonshotai/kimi-k2.6";
+export const WORKERS_AI_FALLBACK_LABEL = "Kimi K2.6 on Workers AI";
 
 /**
  * The JSON a Workers AI model answered with. Older models (Llama) put it in
@@ -328,8 +331,31 @@ async function runReviewCall(m: ReviewModel, prompt: string, files: string[], tr
       throw e;
     }
   }
+  // Workers AI answers empty or cut-off now and then ("Workers AI unavailable (empty answer)" 14 times in
+  // project mergery, Dec 22-25), and each miss left a change with no verdict for a person to pick up. Try
+  // GLM again once, then a second model, before giving up.
+  const attempts: { model: string; label: string; glm: boolean }[] = [
+    { model: WORKERS_AI_REVIEW_MODEL, label: WORKERS_AI_REVIEW_LABEL, glm: true },
+    { model: WORKERS_AI_REVIEW_MODEL, label: WORKERS_AI_REVIEW_LABEL, glm: true },
+    { model: WORKERS_AI_FALLBACK_MODEL, label: WORKERS_AI_FALLBACK_LABEL, glm: false },
+  ];
+  const reasons: string[] = [];
+  let outOfRoom = false;
+  for (const a of attempts) {
+    // The same model with the same budget runs out of room again: go straight to the other one.
+    if (a.glm && outOfRoom) continue;
+    const r = await workersAiReview(m, a, prompt, files, truncated);
+    if (r.ok) return r;
+    reasons.push(r.reason);
+    if (a.glm && /ran out of room/.test(r.reason)) outOfRoom = true;
+  }
+  return { ok: false, reason: [...new Set(reasons)].join("; ") };
+}
+
+/** One review call to a Workers AI model. */
+async function workersAiReview(m: Extract<ReviewModel, { kind: "workers-ai" }>, a: { model: string; label: string; glm: boolean }, prompt: string, files: string[], truncated: boolean): Promise<ReviewResult> {
   try {
-    const out = await m.ai.run(WORKERS_AI_REVIEW_MODEL as any, {
+    const out = await m.ai.run(a.model as any, {
       messages: [{ role: "system", content: SYSTEM }, { role: "user", content: prompt }],
       // Workers AI wants the schema wrapped with a name: a bare schema is ignored, and the model answers in whatever shape it likes.
       response_format: { type: "json_schema", json_schema: { name: "review", schema: SCHEMA, strict: true } },
@@ -337,14 +363,14 @@ async function runReviewCall(m: ReviewModel, prompt: string, files: string[], tr
       // low, high and max; anything else (medium included) means max, which reasoned through all
       // 16k tokens on a 6k-token change and left no room for the answer. Low answers in seconds.
       max_completion_tokens: 16_000,
-      reasoning_effort: "low",
+      ...(a.glm ? { reasoning_effort: "low" } : {}),
     } as any, m.gateway ? { gateway: { id: m.gateway, metadata: { loom: "review" } } } : undefined);
     if ((out as any)?.choices?.[0]?.finish_reason === "length") {
-      return { ok: false, reason: `${WORKERS_AI_REVIEW_LABEL} ran out of room before finishing the review (${(out as any)?.usage?.completion_tokens ?? "?"} tokens, most of them reasoning)` };
+      return { ok: false, reason: `${a.label} ran out of room before finishing the review (${(out as any)?.usage?.completion_tokens ?? "?"} tokens, most of them reasoning)` };
     }
-    return parseReview(workersAiJson(out), files, truncated, WORKERS_AI_REVIEW_LABEL);
+    return parseReview(workersAiJson(out), files, truncated, a.label);
   } catch (e: any) {
-    if (e instanceof SyntaxError) return { ok: false, reason: `${WORKERS_AI_REVIEW_LABEL}'s review wasn't valid JSON (${e.message.slice(0, 60)})` };
+    if (e instanceof SyntaxError) return { ok: false, reason: `${a.label}'s review wasn't valid JSON (${e.message.slice(0, 60)})` };
     return { ok: false, reason: `Workers AI unavailable (${String(e?.message ?? e).slice(0, 80)})` };
   }
 }

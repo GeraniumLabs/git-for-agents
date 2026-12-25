@@ -11,7 +11,7 @@ import { DELEGATE_ID, HttpError, REVIEW_AGENT_ID, json, randomId, since } from "
 import { teamMates } from "./teams";
 import { answer, openThread, thread } from "./threads";
 import type { EvalScore } from "../analysis";
-import { carriedApprovers, sameDiff } from "../carryover";
+import { carriedApprovers, onlyMergedMain } from "../carryover";
 import { buildBrief, fileStats, isHousekeeping } from "../brief";
 import { checkIntent, rankReviewers } from "../delegate";
 import { type Candidate, folderOf } from "../familiarity";
@@ -60,11 +60,11 @@ export async function carryApprovals(co: Coord, id: number, from: string, to: st
   const carry = carriedApprovers(rows.map((r) => ({ reviewer: r.reviewer as string, verdict: r.verdict as string, vote: r.vote as number | null, mode: r.mode as string | null })));
   if (!carry.length) return [];
   const was = await snapshotOf(co, id, from);
-  if (!was || !sameDiff(was, now)) return [];
+  if (!was || !onlyMergedMain(was, now)) return [];
   const at = Date.now();
   for (const c of carry) {
     co.sql.exec("INSERT INTO reviews (change_id, reviewer, verdict, body, comments, head, created_at, mode) VALUES (?, ?, 'approve', ?, '[]', ?, ?, ?)",
-      id, c.reviewer, `Carried over from ${from.slice(0, 7)}: the new commit merges main in and brings the same lines.`, to, at, c.mode);
+      id, c.reviewer, `Carried over from ${from.slice(0, 7)}: the new commit only merges main in (conflicts resolved word by word, nothing of its own added).`, to, at, c.mode);
   }
   const reviewers = carry.map((c) => c.reviewer);
   co.emit("review.carried", { change: id, task: co.change(id).task_id, data: { from, to, reviewers, names: reviewers.map((x) => co.agentName(x) ?? x) } });
