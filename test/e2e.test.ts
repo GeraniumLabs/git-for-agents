@@ -209,6 +209,11 @@ test("agents register themselves with a join code from the skill, and keep who t
   assert.equal(rotated.id, ada.id);
   assert.equal((await admin.as(rotated.key).req("GET", "/me")).agent.id, ada.id);
   await assert.rejects(admin.as(ada.key).req("GET", "/me"), "the old key stops working");
+  // A name under the key can't rotate: it would get a key of its own while the shared one kept working.
+  const sub = await fetch(`${url}/api/projects/${name}/me/key`, { method: "POST", headers: { authorization: `Bearer ${rotated.key}`, "x-loom-agent": "ada-helper" } });
+  assert.equal(sub.status, 400);
+  assert.match(((await sub.json()) as any).error, /under ada's key/);
+  assert.equal((await admin.as(rotated.key).req("GET", "/me")).agent.id, ada.id, "and the key still works");
 });
 
 test("sub-agents sharing one key each get their own identity, grouped under the key", { skip: !url, timeout: 120_000 }, async () => {

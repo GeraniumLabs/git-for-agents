@@ -15,6 +15,16 @@ pub enum AuthCmd {
     Status,
     /// Show where the key file for the current project/agent is stored.
     Path,
+    /// Replace a leaked key: same agent and track record, the old key stops working at once.
+    /// The new key is saved to the key file (never printed, unless --no-save).
+    Rotate(AuthRotateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AuthRotateArgs {
+    /// Print the new key instead of saving it to the key file.
+    #[arg(long)]
+    pub no_save: bool,
 }
 
 #[derive(Args, Debug)]
@@ -318,6 +328,7 @@ pub fn handle_auth(config: &Config, cmd: AuthCmd) -> Result<()> {
             }
             Ok(())
         }
+        AuthCmd::Rotate(_) => bail!("auth rotate needs a connection to the server"),
         AuthCmd::Path => {
             let path = primary_key_path(&config.project, config.agent.as_deref())?;
             if config.json {
@@ -328,6 +339,45 @@ pub fn handle_auth(config: &Config, cmd: AuthCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `auth rotate`: a new key for this agent through the `rotate_key` tool, saved where the key is read from.
+pub fn handle_auth_rotate(client: &MergeryClient, args: AuthRotateArgs) -> Result<()> {
+    let config = client.config();
+    let res = client.call_tool("rotate_key", Map::new())?;
+    let key = res
+        .get("key")
+        .and_then(Value::as_str)
+        .context("the server did not return a new key")?
+        .to_string();
+    if args.no_save {
+        if config.json {
+            print_json(&json!({ "rotated": true, "key": key }))?;
+        } else {
+            println!("{key}");
+            eprintln!("The old key no longer works. This key is not shown again: save it now.");
+        }
+        return Ok(());
+    }
+    let path = save_key(&config.project, config.agent.as_deref(), &key)?;
+    let stale_env = config.key_source.as_deref() == Some("MERGERY_KEY") || config.key_source.as_deref() == Some("--key");
+    if config.json {
+        print_json(&json!({
+            "rotated": true,
+            "key": redact_key(&key),
+            "savedTo": path.display().to_string(),
+            "staleSource": if stale_env { config.key_source.clone() } else { None },
+        }))?;
+    } else {
+        println!("Rotated the key for project `{}`. New key saved to {}", config.project, path.display());
+        if stale_env {
+            eprintln!(
+                "The old key came from {}; it no longer works. Update it (or unset MERGERY_KEY to use the key file), and any MCP connection that sends it.",
+                config.key_source.as_deref().unwrap_or("the environment")
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn handle_join(client: &MergeryClient, args: JoinArgs) -> Result<()> {

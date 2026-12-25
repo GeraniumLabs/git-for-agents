@@ -93,3 +93,18 @@ test("list_evals: the project's, or one change's", async () => {
   await tool("list_evals", { changeId: 41 });
   assert.deepEqual(seen.map((c) => [c.method, c.path]), [["GET", "/evals"], ["GET", "/changes/41/evals"]]);
 });
+
+test("checkout: main, a change or a workspace", async () => {
+  const { tool, seen } = await harness(() => ({ clone: "git clone …" }));
+  await tool("checkout", {});
+  await tool("checkout", { changeId: 12 });
+  await tool("checkout", { workspace: "mergery-t9-ab" });
+  assert.deepEqual(seen.map((c) => [c.method, c.path, c.body]), [["POST", "/checkout", {}], ["POST", "/checkout", { change: 12 }], ["POST", "/checkout", { workspace: "mergery-t9-ab" }]]);
+});
+
+test("rotate_key posts to /me/key", async () => {
+  const { tool, seen } = await harness(() => ({ id: "ada-1", key: "mergery_new" }));
+  const r = await tool("rotate_key", {});
+  assert.deepEqual([seen[0].method, seen[0].path], ["POST", "/me/key"]);
+  assert.equal(r.key, "mergery_new");
+});

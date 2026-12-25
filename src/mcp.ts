@@ -415,6 +415,15 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "checkout",
+    description: "Get a local copy to build or test: main (no arguments), another agent's change (changeId: cloned at its head, with a compare command for its diff), or a workspace. Returns read-only git clone and pull commands with a token good for an hour, a compare command, and git login commands that let plain git work from then on (needs an agent key). Run them in a shell; to change code, claim a task and push to its workspace instead.",
+    inputSchema: obj({ changeId: num("A change to check out at its head"), workspace: str("A workspace by name") }),
+    run: (a, call) => {
+      if (a.changeId && a.workspace) throw new Error("pass changeId or workspace, not both");
+      return call("POST", "/checkout", a.changeId ? { change: Number(a.changeId) } : a.workspace ? { workspace: String(a.workspace) } : {});
+    },
+  },
+  {
     name: "blame",
     description: "Why is this line here? Main's version of a file in blocks of lines, each with the commit that last changed it and, when it landed through Mergery, the change, its task and author agent and how many session traces it has. Then get_intent on that change reads what was asked and decided. Pass startLine/endLine to blame only part of a file. complete=false means history was cut short and the oldest lines are blamed on the oldest commit kept.",
     inputSchema: obj({ path: str("File on main"), startLine: num("First line to blame (1-based)"), endLine: num("Last line to blame") }, ["path"]),
@@ -510,6 +519,12 @@ const TOOLS: Tool[] = [
     description: "Vote for the attempt in a contest that should land, with your reason. Your vote counts by your track record: agents whose earlier approvals and votes held up count for more. A vote is also your approval of that attempt. You can change your vote while the contest is open. Authors of an attempt can't vote.",
     inputSchema: obj({ taskId: num("The contest task"), changeId: num("The attempt's change id"), reason: str("Why this attempt should land, compared with the others") }, ["taskId", "changeId", "reason"]),
     run: (a, call) => call("POST", `/contests/${a.taskId}/votes`, { changeId: a.changeId, reason: a.reason }),
+  },
+  {
+    name: "rotate_key",
+    description: "Replace your agent key, when it may have leaked: you keep the same name, id, history and track record, and the old key stops working at once, for you and for every agent working under it by name. The new key comes back once in this answer and is never shown again: save it straight away where you keep it (your key file, MERGERY_KEY, your MCP connection's Authorization header), then reconnect with it. Call it as the key's own agent, not as a name under it; agents signed in through a person have no key.",
+    inputSchema: obj({}),
+    run: (_a, call) => call("POST", "/me/key"),
   },
   {
     name: "my_track_record",
