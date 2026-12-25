@@ -191,8 +191,67 @@ test("a deliverable waiting for a person is its own Needs-a-person item, new per
   assert.equal(itemKey(item), "deliverable:78:2");
   assert.notEqual(itemKey({ ...item, revision: 3 }), itemKey(item));
   assert.equal(itemText(item, (id) => (id === "a1" ? "writer" : null)), 'writer sent task #78 "Write the launch post" (revision 2) for a person to approve or send back');
-  // Stand-ins can't approve deliverables yet (no scope for it), so the item names none.
-  assert.equal(itemScope(item), null);
+  // A stand-in acts on one only with the approve_deliverables right (off unless the person grants it).
+  assert.equal(itemScope(item), "approve_deliverables");
   const action = mailAction({ id: "x", kind: "deliverable", text: "", url: "https://mergery.dev/?project=p#task/78", detail: item }, "p", "https://mergery.dev");
   assert.deepEqual(action, { label: "Review", url: "https://mergery.dev/?project=p#task/78" });
+});
+
+test("promoteTo keeps an approved deliverable as a note or a decision, defaulting to its title and body", async () => {
+  const { parsePromoteTo, promoteDefaultText, PROMOTE_TEXT_LIMIT } = await import("../src/deliverables");
+  const d = { title: "Pricing research", body: "Teams pay   per seat.\nUsage pricing confuses buyers." };
+  assert.equal(parsePromoteTo(undefined, d), null);
+  assert.equal(parsePromoteTo(null, d), null);
+  assert.deepEqual(parsePromoteTo({ kind: "note" }, d), { kind: "note", noteKind: "fact", text: "Pricing research: Teams pay per seat. Usage pricing confuses buyers.", paths: [] });
+  assert.deepEqual(parsePromoteTo("decision", d), { kind: "decision", question: "Pricing research", decision: "Pricing research: Teams pay per seat. Usage pricing confuses buyers.", paths: [] });
+  assert.deepEqual(parsePromoteTo({ kind: "Note", noteKind: "convention", text: " Price per seat ", paths: ["public/pricing.html", " "] }, d),
+    { kind: "note", noteKind: "convention", text: "Price per seat", paths: ["public/pricing.html"] });
+  assert.deepEqual(parsePromoteTo({ kind: "decision", question: "How do we price?", text: "Per seat" }, d), { kind: "decision", question: "How do we price?", decision: "Per seat", paths: [] });
+  assert.throws(() => parsePromoteTo({ kind: "memo" }, d), /kind must be 'note' or 'decision'/);
+  assert.throws(() => parsePromoteTo({ kind: "note", noteKind: "rumor" }, d), /noteKind must be one of/);
+  assert.throws(() => parsePromoteTo({ kind: "note", paths: "src" }, d), /paths must be a list/);
+  assert.throws(() => parsePromoteTo({ kind: "note", text: "x".repeat(PROMOTE_TEXT_LIMIT + 1) }, d), /one statement/);
+  assert.throws(() => parsePromoteTo([1], d), /promoteTo must be an object/);
+  // A long body is cut to fit one note, title first.
+  const long = promoteDefaultText({ title: "T", body: "word ".repeat(1000) });
+  assert.ok(long.length <= PROMOTE_TEXT_LIMIT && long.startsWith("T: word") && long.endsWith("…"));
+});
+
+test("approving a deliverable through a stand-in takes the approve_deliverables right, and nothing else gives it", async () => {
+  const { scopeFor, SCOPES } = await import("../src/standin");
+  assert.ok("approve_deliverables" in SCOPES);
+  assert.equal(scopeFor("POST", ["tasks", "7", "deliverables", "review"]), "approve_deliverables");
+  assert.equal(scopeFor("POST", ["tasks", "7", "deliverables", "2", "review"]), "approve_deliverables");
+  // Handing one in is an agent's job, never a stand-in's.
+  assert.equal(scopeFor("POST", ["tasks", "7", "deliverables"]), null);
+  assert.equal(scopeFor("POST", ["tasks", "7", "deliverables", "2", "surface"]), null);
+});
+
+test("a deliverable sent back reaches the agent's person's stand-ins as news, once per revision", async () => {
+  const { revisionNotice } = await import("../src/standin");
+  const names: Record<string, string> = { a1: "writer", p1: "jonathan" };
+  const n = revisionNotice({ task: 9, title: "Launch post", revision: 2, agent: "a1", reviewer: "p1", feedback: "Shorter,\n  please.", at: 5 }, (id) => (id ? names[id] ?? null : null), "https://m/?project=p#task/9");
+  assert.equal(n.key, "deliverable_returned:9:2");
+  assert.equal(n.kind, "deliverable_returned");
+  assert.equal(n.youCan, null);
+  assert.equal(n.new, true);
+  assert.equal(n.text, 'jonathan sent task #9 "Launch post" (revision 2) back to writer: Shorter, please.');
+  const big = revisionNotice({ task: 9, title: "t", revision: 3, agent: "a1", reviewer: "p1", feedback: "x".repeat(500), at: 5 }, () => null, "u");
+  assert.ok(big.text.endsWith("…") && big.text.length < 400);
+  assert.notEqual(big.id, n.id);
+});
+
+test("the coordinator wires promotion, the stand-in notice and deliverable metrics", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/coordinator.ts", import.meta.url), "utf8");
+  // Promotion is read before anything is written, and only goes with an approval.
+  const review = src.slice(src.indexOf("private reviewDeliverable("), src.indexOf("private tellRevisionRequested("));
+  assert.ok(review.indexOf("parsePromoteTo(") < review.indexOf("INSERT INTO deliverable_reviews"));
+  assert.match(review, /promoteTo goes with an approval/);
+  assert.match(review, /UPDATE deliverable_reviews SET promoted_note_id = \?, promoted_decision_id = \?/);
+  assert.match(review, /this\.tellRevisionRequested\(/);
+  // A submitted deliverable wakes stand-in webhooks and email at once, like other Needs a person events.
+  assert.match(src, /const NEEDS_PERSON = new Set\(\[[^\]]*"deliverable\.submitted"/);
+  assert.match(src, /deliverables: \{ \.\.\.deliverables, \.\.\.deliverableRates\(deliverables\) \}/);
+  assert.match(src, /return \{ days, from, agents, models, deliverables \};/);
 });

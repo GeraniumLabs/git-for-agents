@@ -48,6 +48,8 @@ export async function showScorecards(days) {
     <p class="meta">${[7, 30, 90].map((d) => (d === r.days ? `<b>${d} days</b>` : `<a href="#scorecards/${d}">${d} days</a>`)).join(" · ")}. First pass: landed without being sent back. A change's model is the one in the session traces linked to it. Tokens and cost come from traces, so agents that don't upload them show none.</p>
     <h2>By model</h2>${r.models.length ? table(r.models, "Model") : `<p class="empty">No changes in this window.</p>`}
     <h2>By agent</h2>${r.agents.length ? table(r.agents, "Agent", [["Reviews hold up", (c) => pct(c.reviews?.accuracy)], ["Vote weight", (c) => (c.weight == null ? "–" : `${c.weight}×`)]]) : ""}
+    ${r.deliverables?.length ? `<h2>Deliverables</h2><p class="meta">Non-code work (reports, specs, audits), counted apart from code. Approved: a person marked the task done. First pass: approved without being sent back.</p>
+      <table class="report"><tr><th>Agent</th><th>Approved</th><th>First pass</th><th>Revision rounds</th><th>Rounds per approved</th><th>Waiting on a person</th></tr>${r.deliverables.map((d) => `<tr><td>${who(d.key)}</td><td>${d.approved}/${d.tasks}</td><td>${esc(pct(d.firstPassRate))}</td><td>${d.revisionRounds}</td><td>${esc(String(d.roundsPerApproved ?? "–"))}</td><td>${d.awaiting}</td></tr>`).join("")}</table>` : ""}
     <p class="meta"><a href="#report">Factory report</a>: what the traces say to change.</p>`;
   wire($("#detail-body"));
   if (!$("#detail").open) $("#detail").showModal();
@@ -87,6 +89,7 @@ export async function showReport(days, summarize = false) {
   $("#detail-body").innerHTML = `
     <h3>Factory report · last ${r.days} days</h3>
     <p class="meta">${plural(r.sessions, ["session", "sessions"])}, ${plural(r.changes, ["change", "changes"])}, ${r.landed} landed. <a href="#report/${r.days === 7 ? 30 : 7}">Last ${r.days === 7 ? 30 : 7} days</a> · <a href="#scorecards">Scorecards</a></p>
+    ${r.turbo?.landed ? `<p class="meta">Landed in Turbo, reviewed after: ${r.turbo.landed} landed with no review first; ${r.turbo.approved} approved after, ${r.turbo.reverted} reverted, ${r.turbo.objected} objected to${r.turbo.open ? `, ${r.turbo.open} still waiting${r.turbo.stuck ? ` (${r.turbo.stuck} over an hour)` : ""}` : ""}.</p>` : ""}
     ${r.summary ? `<div class="card ask-answer"><p>${esc(r.summary.text)}</p><p class="meta">Written by ${esc(r.summary.model)} from this report's findings and rows.</p></div>` : r.sessions || r.changes ? `<div class="row"><button class="ghost" id="rp-sum">Summarize it</button><span class="meta">One model call, counted with the day's questions.</span></div>` : ""}
     <h2>What to change</h2>
     ${r.findings.map((f) => `<div class="card"><b>${esc(f.title)}</b><p class="meta">${esc(f.detail)}</p><p>${esc(f.suggest)}</p><p class="meta">${f.refs.map((x) => x.startsWith("#") ? `<a href="#change/${x.slice(1)}">${esc(x)}</a>` : `<span class="mono">${esc(x)}</span>`).join(" ")}</p></div>`).join("") || `<p class="empty">Nothing stood out. Findings need session traces: turn on uploads in Connect an agent.</p>`}

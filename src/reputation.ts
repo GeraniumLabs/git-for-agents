@@ -74,6 +74,44 @@ function describe(r: TrackRecord): string {
   return parts.length ? parts.join("; ") : "no track record yet";
 }
 
+/**
+ * Non-code work (deliverables: research, specs, audits, reports) an agent handed in, counted apart
+ * from code changes so a research agent's record isn't read as a coder's, and the other way round.
+ * It doesn't move the weight of approvals and votes, which are about judging code.
+ */
+export interface DeliverableRecord {
+  /** Deliverable tasks it handed in at least one revision for. */
+  tasks: number;
+  /** Of those, how many a person approved (the task is done). */
+  approved: number;
+  /** Of the approved ones, how many were approved without ever being sent back. */
+  firstPass: number;
+  /** Times a person sent one of its deliverables back with revisions requested. */
+  revisionRounds: number;
+  /** Deliverable tasks still waiting on a person. */
+  awaiting: number;
+}
+
+export const EMPTY_DELIVERABLES: DeliverableRecord = { tasks: 0, approved: 0, firstPass: 0, revisionRounds: 0, awaiting: 0 };
+
+/** Rates for a person to read: share approved the first time, and revision rounds per approved deliverable. */
+export function deliverableRates(r: DeliverableRecord): { firstPassRate: number | null; roundsPerApproved: number | null } {
+  return {
+    firstPassRate: r.approved ? Math.round((100 * r.firstPass) / r.approved) : null,
+    roundsPerApproved: r.approved ? round(r.revisionRounds / r.approved) : null,
+  };
+}
+
+/** One line a person can read, or null with no deliverables. */
+export function describeDeliverables(r: DeliverableRecord): string | null {
+  if (!r.tasks) return null;
+  const parts = [`${r.approved} of ${r.tasks} deliverable${r.tasks === 1 ? "" : "s"} approved`];
+  if (r.firstPass) parts.push(`${r.firstPass} first time`);
+  if (r.revisionRounds) parts.push(`${r.revisionRounds} revision round${r.revisionRounds === 1 ? "" : "s"}`);
+  if (r.awaiting) parts.push(`${r.awaiting} waiting on a person`);
+  return parts.join(", ");
+}
+
 /** Weighted tally of votes for each candidate. Returns candidates best first. */
 export function tally<C>(votes: { candidate: C; weight: number }[]): { candidate: C; weight: number; votes: number }[] {
   const by = new Map<C, { candidate: C; weight: number; votes: number }>();
