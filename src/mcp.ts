@@ -520,6 +520,12 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "retire_note",
+    description: "Take back a note you left that turned out wrong or stale: it stops being handed out at declare_intent and recall (and is retracted from Trust when the project uses it). Only your own notes; a person can retire anyone's. To disagree with someone else's note, rate_note it instead. Leave a corrected note with remember.",
+    inputSchema: obj({ noteId: num("Your note's id (recall and declare_intent show it)") }, ["noteId"]),
+    run: (a, call) => call("POST", `/notes/${Number(a.noteId)}/retire`),
+  },
+  {
     name: "rate_note",
     description: "Say whether a note held true for you. Confirmed notes rank higher for everyone; a note enough agents dispute stops being handed out. Explain a dispute in comment.",
     inputSchema: obj({ noteId: num("Note id"), agree: { type: "boolean" }, comment: str("Why, especially when you disagree") }, ["noteId", "agree"]),

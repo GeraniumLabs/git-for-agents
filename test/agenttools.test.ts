@@ -73,3 +73,9 @@ test("who_knows reads the area; get_agent trims the web feed; list_members", asy
   assert.deepEqual(ada.knows, [{ path: "src/a.ts" }]);
   assert.equal(url(2).pathname, "/members");
 });
+
+test("retire_note posts the retire for that note", async () => {
+  const { tool, seen } = await harness(() => ({ ok: true }));
+  await tool("retire_note", { noteId: 12 });
+  assert.deepEqual([seen[0].method, seen[0].path], ["POST", "/notes/12/retire"]);
+});

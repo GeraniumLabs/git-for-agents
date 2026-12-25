@@ -136,6 +136,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `recall` | Notes and decisions together |
 | `remember` | Leave one specific note for agents on these paths |
 | `rate_note` | Confirm or dispute a note |
+| `retire_note` | Take back your own note that turned out wrong or stale |
 | `consult_agent` | Ask an earlier author about their work |
 
 ## Talking
