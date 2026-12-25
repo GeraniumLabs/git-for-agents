@@ -9,7 +9,7 @@
 // describes the code that will land, so it carries over.
 
 import { diff3Merge } from "node-diff3";
-import { unifiedDiff } from "./gitops";
+import { isBinaryText, unifiedDiff } from "./gitops";
 
 /** Both sides of every file a change touches, as analyze() stores them per head. */
 export interface DiffSnapshot {
@@ -19,6 +19,8 @@ export interface DiffSnapshot {
 
 /** The lines a file's diff adds and removes, in order, without context or line numbers. */
 function changedLines(path: string, before: string | null, after: string | null): string[] {
+  // A binary file's diff is one line that names it, whatever changed: compare the contents themselves.
+  if (isBinaryText(before) || isBinaryText(after)) return ["\0binary", before ?? "", after ?? ""];
   return unifiedDiff(path, before, after)
     .split("\n")
     .filter((l) => (l.startsWith("+") || l.startsWith("-")) && !l.startsWith("+++ ") && !l.startsWith("--- "));
@@ -90,6 +92,8 @@ export function onlyMergedMain(a: DiffSnapshot, b: DiffSnapshot): boolean {
     const base = a.before[p] ?? null, ours = a.after[p] ?? null, theirs = b.before[p] ?? null, now = b.after[p] ?? null;
     // Only a file both sides still have can be merged; anything created or deleted differently isn't mechanical.
     if (base === null || ours === null || theirs === null || now === null) return false;
+    // Nor a binary one: a line merge of image bytes means nothing.
+    if ([base, ours, theirs, now].some(isBinaryText)) return false;
     const merged = mechanicalMerge(norm(base), norm(ours), norm(theirs));
     if (merged === null || merged !== norm(now)) return false;
   }

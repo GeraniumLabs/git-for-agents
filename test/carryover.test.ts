@@ -49,3 +49,11 @@ test("an approval carries over a conflict fix that is exactly the mechanical mer
   assert.equal(onlyMergedMain(approved, { before: fixed.before, after: { "m.ts": "import { a, b, c, e } from \"x\";\nconst n = 2;\n" } }), false);
   assert.equal(onlyMergedMain(approved, { before: fixed.before, after: { "m.ts": fixed.after["m.ts"] + "extra();\n" } }), false);
 });
+
+test("a binary file carries over only when its bytes are the same", () => {
+  const img = (n: number) => `\x89PNG\0\0${"\uFFFD".repeat(50)}${n}`;
+  const a = { before: { "shot.png": null }, after: { "shot.png": img(1) } };
+  assert.equal(sameDiff(a, { before: { "shot.png": null }, after: { "shot.png": img(1) } }), true);
+  assert.equal(sameDiff(a, { before: { "shot.png": null }, after: { "shot.png": img(2) } }), false);
+  assert.equal(onlyMergedMain({ before: { "s.png": img(0) }, after: { "s.png": img(1) } }, { before: { "s.png": img(3) }, after: { "s.png": img(1) } }), false);
+});

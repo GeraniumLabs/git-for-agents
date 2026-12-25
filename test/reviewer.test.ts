@@ -217,3 +217,50 @@ test("the prompt explains the brief's signals and shows failing check output", (
   assert.match(p, /not ok 3 - trims titles/);
   assert.doesNotMatch(reviewPrompt(input, 1000), /Checks:/);
 });
+
+test("Mergery's own patches (no diff --git line) split per file, and a removed '-- ' line doesn't start one", async () => {
+  const { unifiedDiff } = await import("../src/gitcore");
+  const patch = unifiedDiff(".gitignore", "node_modules\n", "node_modules\ndist\n")
+    + unifiedDiff("notes.md", "-- a\nb\n", "b\n")
+    + unifiedDiff("src/new.ts", null, "export const x = 1;\n");
+  const files = splitPatchByFile(patch);
+  assert.deepEqual(files.map((f) => f.path), [".gitignore", "notes.md", "src/new.ts"]);
+  assert.equal(files.map((f) => f.text).join(""), patch);
+  assert.match(files[1].text, /^--- a\/notes\.md\n\+\+\+ b\/notes\.md\n@@ .*\n--- a\n/);
+});
+
+test("a binary file is one line in the diff, and the code after it still reaches the reviewer", async () => {
+  const { unifiedDiff, isBinaryText } = await import("../src/gitcore");
+  // A PNG as Mergery reads it: decoded as UTF-8, NULs and replacement characters.
+  const png = new TextDecoder().decode(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, ...Array.from({ length: 300_000 }, (_, i) => (i * 37) % 256)]));
+  assert.equal(isBinaryText(png), true);
+  assert.equal(isBinaryText("plain text with one \uFFFD in it, " + "x".repeat(500)), false);
+  const shot = unifiedDiff("docs/wall.png", null, png);
+  assert.equal(shot, "--- /dev/null\n+++ b/docs/wall.png\nBinary files /dev/null and b/docs/wall.png differ\n");
+  assert.equal(unifiedDiff("docs/wall.png", png, png), "");
+
+  const patch = unifiedDiff(".gitignore", "a\n", "a\nb\n") + shot + unifiedDiff("src/wall.ts", null, "export const wall = 1;\n");
+  const { chunks, truncatedFiles } = packPatchChunks(patch, 200_000);
+  assert.equal(chunks.length, 1);
+  assert.deepEqual(truncatedFiles, []);
+  assert.match(chunks[0], /src\/wall\.ts/);
+});
+
+test("a patch saved with binary bytes in it shows the binary as a stub, not its bytes", async () => {
+  const bytes = new TextDecoder().decode(new Uint8Array(Array.from({ length: 50_000 }, (_, i) => (i * 37) % 256)));
+  const old = `--- /dev/null\n+++ b/shot.png\n@@ -0,0 +1,2 @@\n+${bytes}\n+\0\n--- /dev/null\n+++ b/src/a.ts\n@@ -0,0 +1 @@\n+export {};\n`;
+  const { chunks } = packPatchChunks(old, 10_000);
+  assert.equal(chunks.length, 1);
+  assert.match(chunks[0], /Binary file shot\.png changed \(not shown\)/);
+  assert.match(chunks[0], /src\/a\.ts/);
+});
+
+test("a huge text file goes last, so it can't push the code out of the chunks", () => {
+  const file = (p: string, n: number) => `--- /dev/null\n+++ b/${p}\n@@ -0,0 +1,${n} @@\n${"+line of data here\n".repeat(n)}`;
+  const patch = file("data/big.json", 60_000) + file("src/a.ts", 5) + file("src/b.ts", 5);
+  const { chunks, truncatedFiles } = packPatchChunks(patch, 200_000);
+  assert.equal(chunks.length, 2);
+  assert.match(chunks[0], /src\/a\.ts[\s\S]*src\/b\.ts/);
+  assert.doesNotMatch(chunks[0], /big\.json/);
+  assert.deepEqual(truncatedFiles, ["data/big.json"]);
+});
