@@ -573,9 +573,9 @@ const TOOLS: Tool[] = [
   },
   {
     name: "withdraw_change",
-    description: "Withdraw your change from review or the merge queue (status becomes closed). Use it for a change you no longer want, or one stuck retrying a merge (for example because its workspace is gone). The task goes back to you if your workspace is still active, otherwise back to open. Project owners can withdraw anyone's change. A change that is merging right now can't be withdrawn; wait for merge.retry or change.merged.",
-    inputSchema: obj({ changeId: num("Change id"), reason: str("Why, shown to reviewers and in the timeline") }, ["changeId"]),
-    run: (a, call) => call("POST", `/changes/${a.changeId}/withdraw`, { reason: a.reason }),
+    description: "Withdraw your change from review or the merge queue (status becomes closed). Use it for a change you no longer want, or one stuck retrying a merge (for example because its workspace is gone). The task goes back to you if your workspace is still active, otherwise back to open. Project owners can withdraw anyone's change. A change that is merging right now can't be withdrawn; wait for merge.retry or change.merged. With done: true it instead closes the change AND its task as done, for when main already has the work (it landed inside another change, say): allowed only once your workspace has nothing left against main (sync_workspace first), and it needs no approval. Mergery usually does this by itself (change.carried) when a landing carries your commits or a push leaves an empty diff.",
+    inputSchema: obj({ changeId: num("Change id"), reason: str("Why, shown to reviewers and in the timeline"), done: { type: "boolean", description: "true: main already has this work; close the change and its task as done instead of handing the task back" } }, ["changeId"]),
+    run: (a, call) => call("POST", `/changes/${a.changeId}/withdraw`, { reason: a.reason, ...(a.done === true ? { done: true } : {}) }),
   },
   {
     name: "sync_workspace",
