@@ -147,3 +147,16 @@ export function threads(co: Coord, q: URLSearchParams) {
   const rows = co.sql.exec(`SELECT id FROM threads ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY updated_at DESC LIMIT 100`, ...args).toArray();
   return rows.map((r) => thread(co, r.id as number));
 }
+
+/** Answer several agents' copies of the same question at once: one decision, every asker unblocked. */
+/** One answer for a group of similar questions; or, with goAhead, let each asker go ahead with its own default now. */
+export function answerGroup(co: Coord, actor: Agent, threads: number[], text: string, goAhead = false) {
+  if (!text && !goAhead) throw new HttpError(400, "body is required");
+  let open = threads.map((id) => thread(co, id)).filter((t) => t.kind === "question" && t.status === "open");
+  if (goAhead) open = open.filter((t) => t.default_answer);
+  open.forEach((t, i) => {
+    co.citing = !goAhead && i > 0;
+    try { post(co, actor, t.id, goAhead ? `Go ahead with your default: ${t.default_answer}` : text); } finally { co.citing = false; }
+  });
+  return { answered: open.map((t) => t.id) };
+}

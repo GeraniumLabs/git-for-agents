@@ -53,7 +53,7 @@ import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, 
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
 import { addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertLeads, assignTeamTask, closeTeam, createTeam, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
-import { answer, openThread, post, reopenThread, resolveThread, thread, threads } from "./coordinator/threads";
+import { answer, answerGroup, openThread, post, reopenThread, resolveThread, thread, threads } from "./coordinator/threads";
 import { assertCanReadTraces, attach, canReadTraces, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
@@ -1924,7 +1924,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "threads" && b && c === "reopen") return json(reopenThread(this, actor, Number(b), body.body));
     if (a === "consults" && !b && m === "POST") return json(this.consult(actor, body));
-    if (a === "questions" && b === "answer" && m === "POST") return json(this.answerGroup(actor, body.threads ?? [], body.body, !!body.goAhead));
+    if (a === "questions" && b === "answer" && m === "POST") return json(answerGroup(this, actor, body.threads ?? [], body.body, !!body.goAhead));
     if (a === "disputes" && !b && m === "POST") return json(this.openDispute(actor, body));
     if (a === "disputes" && b && c === "position") return json(this.statePosition(actor, Number(b), body.position));
     if (a === "contests" && b && c === "votes" && m === "POST") return json(await this.vote(actor, Number(b), body));
@@ -5704,19 +5704,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
       trust: a.role === "human" ? null : this.trustOf(a.id),
       knows: this.knows(a.id),
     };
-  }
-
-  /** Answer several agents' copies of the same question at once: one decision, every asker unblocked. */
-  /** One answer for a group of similar questions; or, with goAhead, let each asker go ahead with its own default now. */
-  private answerGroup(actor: Agent, threads: number[], text: string, goAhead = false) {
-    if (!text && !goAhead) throw new HttpError(400, "body is required");
-    let open = threads.map((id) => thread(this, id)).filter((t) => t.kind === "question" && t.status === "open");
-    if (goAhead) open = open.filter((t) => t.default_answer);
-    open.forEach((t, i) => {
-      this.citing = !goAhead && i > 0;
-      try { post(this, actor, t.id, goAhead ? `Go ahead with your default: ${t.default_answer}` : text); } finally { this.citing = false; }
-    });
-    return { answered: open.map((t) => t.id) };
   }
 
   // ── memory: what the humans decided, and what earlier agents tried ──────
