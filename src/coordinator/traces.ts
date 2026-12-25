@@ -4,6 +4,7 @@
 // Parsing, redaction and OTLP shapes with no storage stay in ../traces.ts.
 
 import type { Agent } from "../coordinator";
+import { profile } from "./activity";
 import type { Coord } from "./context";
 import { HttpError, LIVE_TRACE, TRACE_LOG_PLACES, json, randomId, sha256 } from "./shared";
 import { AttachmentError, bytesOf, checkSize, cleanName, sha256 as digestOf, kindOf, serveHeaders, typeOf } from "../attachments";
@@ -73,7 +74,7 @@ export async function listTraces(co: Coord, q: URLSearchParams) {
   let rows;
   if (change) rows = co.sql.exec(`SELECT * FROM traces WHERE ${live} AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) ORDER BY id DESC LIMIT ?`, Number(change), Number(change), limit);
   else if (task) rows = co.sql.exec(`SELECT * FROM traces WHERE ${live} AND task_id = ? ORDER BY id DESC LIMIT ?`, Number(task), limit);
-  else if (agent && !q.has("model") && !q.has("person") && !q.has("unlinked") && !q.has("before")) rows = co.sql.exec(`SELECT * FROM traces WHERE ${live} AND agent_id = ? ORDER BY id DESC LIMIT ?`, co.profile(agent).agent.id, limit);
+  else if (agent && !q.has("model") && !q.has("person") && !q.has("unlinked") && !q.has("before")) rows = co.sql.exec(`SELECT * FROM traces WHERE ${live} AND agent_id = ? ORDER BY id DESC LIMIT ?`, profile(co, agent).agent.id, limit);
   else return listSessions(co, q, live, limit);
   const used = storedTraceBytes(co);
   return { traces: rows.toArray().map((r) => traceView(co, r)), used, limits: co.traceLimits };
@@ -87,7 +88,7 @@ export async function listTraces(co: Coord, q: URLSearchParams) {
 export function listSessions(co: Coord, q: URLSearchParams, live: string, limit: number) {
   const where = [live], args: unknown[] = [];
   const humans = co.humansMap();
-  if (q.get("agent")) { where.push("agent_id = ?"); args.push(co.profile(q.get("agent")!).agent.id); }
+  if (q.get("agent")) { where.push("agent_id = ?"); args.push(profile(co, q.get("agent")!).agent.id); }
   if (q.get("model")) { where.push("EXISTS (SELECT 1 FROM json_each(traces.models) WHERE value = ?)"); args.push(q.get("model")); }
   if (q.get("person")) {
     const ids = [...humans].filter(([, h]) => h.login === q.get("person")).map(([id]) => id);
