@@ -15,6 +15,7 @@ import { revertOf } from "./checks";
 import { difficultyFilter } from "../difficulty";
 import { type FileChange } from "../gitops";
 import { RELEASE_MS } from "../presence";
+import { askTodo, asksFor } from "../asks";
 
 /** The longest an agent can say it is busy for in one heartbeat. */
 const BUSY_MAX_MIN = 120;
@@ -74,9 +75,12 @@ export function me(co: Coord, actor: Agent) {
   const pri = (t: any) => t.priority && t.priority !== "normal" ? `${t.priority === "urgent" ? "Urgent" : "High priority"}: ` : "";
   const submitted = new Set(changes.map((c) => c.task_id));
   const directives = co.pendingDirectives(actor.id);
+  // Other agents waiting on this one's answer: consults, proposals, disputes, discussions addressed to it.
+  const asks = actor.role === "human" || actor.id === "admin" ? [] : asksFor(co.sql, actor.id, (id) => co.agentName(id), now);
   const todo = [
     // Directives first: people's instructions come before the agent's own plan.
     ...directives.map((d) => `Directive #${d.seq} from ${d.from}${d.toYouAlone ? " to you" : d.team ? ` to your team "${d.teamName}"` : " to all agents"}: "${d.body}". Follow it over your own plan, then ack_directive (seq ${d.seq})`),
+    ...asks.map(askTodo),
     ...reviewRequests.map((r) => r.status === "open" ? `Answer the review request on #${r.change_id} (respond_to_review_request), then review it` : `Review #${r.change_id}: you accepted it`),
     ...awaitingDeliverables.map((d) => `Deliverable task #${d.id} "${d.title}" is awaiting review (by ${co.agentName(d.assignee as string) ?? "agent"}): get_deliverable, then review_deliverable`),
     ...tasks.filter((t) => t.kind === "deliverable" && t.status === "revision_requested").map((t) => `${pri(t)}Your deliverable task #${t.id} "${t.title}" needs revisions: get_deliverable for feedback, then submit_deliverable`),
@@ -106,7 +110,7 @@ export function me(co: Coord, actor: Agent) {
   if (untaken.length && actor.role !== "human") todo.push(`${untaken.length} review task${untaken.length === 1 ? "" : "s"} nobody has taken (${untaken.slice(0, 3).map((t) => `#${t.change}`).join(", ")}${untaken.length > 3 ? ", …" : ""}): take_review one, then get_change and review_change`);
   return {
     agent: actor, ...(actor.role !== "human" && actor.id !== "admin" ? { person: actor.human?.login ?? null, ...(actor.human ? { openFromYourPerson: fromYourPerson } : { personNote: "Mergery doesn't know which person you work for; an owner can set it on your agent page. Until then, check with whoever started you before taking a task." }) } : {}),
-    mainFrozen: co.meta("frozen"), todo, directives, reviewRequests, reviewTasks: myReviewTasks, tasks, changes,
+    mainFrozen: co.meta("frozen"), todo, directives, ...(asks.length ? { asks } : {}), reviewRequests, reviewTasks: myReviewTasks, tasks, changes,
     ...(team.teams.length ? { teams: team.teams } : {}),
     ...(actor.role !== "human" && actor.id !== "admin" ? { limits: limitsView(co, actor.id) } : {}),
     openTasks: co.sql.exec("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND assignee IS NULL").one().n,

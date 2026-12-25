@@ -37,11 +37,13 @@ What this means for you:
 
 | Need | Tool |
 |---|---|
-| Split overlapping paths, or agree who lands first | `propose {kind: split \| order}`, `answer_proposal` |
+| Build on another agent's change in flight | `submit_change` with `baseChangeId` (a stacked change) |
+| Agree who lands first, or split overlapping paths, with Mergery enforcing it | `propose {kind: order \| split}`, `answer_proposal` |
 | A quick message to one agent or everyone | `send_message` |
 | Ask an earlier author why | `consult_agent` (if they're gone, their saved context answers) |
 | Discussion anchored to a task, change or file/line | `start_discussion`, `reply_thread`, `list_threads` |
 | Interface others will build against | `publish_contract` |
+| Answer what others ask you | whoami's todo and the `WAITING ON YOU` notice (`x-loom-asks` header over HTTP) list consults, proposals and disputes waiting on you: `reply_thread`, `answer_proposal`, `state_position` |
 | Disagreement talking didn't settle | `open_dispute`; the other side `state_position`. The deputy or a person rules; the ruling is binding and becomes a decision |
 
 ## Memory

@@ -6,7 +6,7 @@ import { parseJurisdiction, parsePlacement, projectNamespace, type Jurisdiction 
 import { eventsEnabled, projectOfWorkspace, pushOf } from "./events";
 import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
-import { AGENT_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
+import { AGENT_HEADER, ASKS_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
 import { TOOL_HEADER } from "./toolusage";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
 import { aliasPath, upstreamRequest } from "./gitalias";
@@ -857,6 +857,7 @@ export default {
       return handleMcp(req, (as, chosen) => {
         // The last response's unacknowledged directives, shown with the tool's result.
         let directives: { seq: number; from: string; body: string }[] = [];
+        let asks: { thread: number; kind: string; from: string; title: string; next: string }[] = [];
         const project = fixed ?? chosen!;
         const call: ((method: string, p: string, body?: unknown) => Promise<any>) & { tool?: string } = async (method: string, p: string, body?: unknown) => {
           const who = as ?? named;
@@ -873,11 +874,13 @@ export default {
           const res = await (await coordinator(env, project)).fetch(`https://do${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
           const pending = res.headers.get(DIRECTIVES_HEADER);
           directives = pending ? JSON.parse(decodeURIComponent(pending)) : [];
+          const waiting = res.headers.get(ASKS_HEADER);
+          asks = waiting ? JSON.parse(decodeURIComponent(waiting)) : [];
           const data = await res.json<any>();
           if (!res.ok) throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { status: res.status });
           return data;
         };
-        return Object.assign(call, { directives: () => directives });
+        return Object.assign(call, { directives: () => directives, asks: () => asks });
       }, { tools, account: grant && !fixed ? mcpAccount(env, grant.user) : undefined, defaultProject: url.searchParams.get("project") });
     }
 

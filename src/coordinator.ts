@@ -42,6 +42,7 @@ import { type Difficulty, difficultyFilter } from "./difficulty";
 import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parsePromoteTo, parseTaskKind, utf8Bytes, validateDeliverableInput, type PromoteTo } from "./deliverables";
 import { validateBaseChange } from "./stacking";
+import { ASKS_HEADER, anyOpenAsks, askHeader, asksFor } from "./asks";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
 import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readModeSetting, type ModeSetting } from "./reviewmode";
@@ -110,6 +111,7 @@ const WEEK_MS = 7 * 86_400_000;
 const MAX_APPROACH = 280;
 /** Sent on every response to an agent that has directives it hasn't acknowledged (URI-encoded JSON). */
 export const DIRECTIVES_HEADER = "x-loom-directives";
+export { ASKS_HEADER } from "./asks";
 /**
  * The audit log: what people, the deputy and stand-ins did to steer or govern the project
  * (settings, people, keys, freezes, protected paths, visibility). Everything stays in events;
@@ -4255,14 +4257,20 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   /** Busy agents only poll for what they expect, so every response carries their unacknowledged directives until they ack. */
   private actors = new WeakMap<Request, string>();
+  // Asks from other agents (consults, proposals, disputes) ride along the same way, so an agent that isn't long-polling still hears them.
   private async withDirectives(req: Request, res: Response): Promise<Response> {
-    if (!this.sql.exec("SELECT 1 FROM events WHERE type = 'directive' AND ts > ? LIMIT 1", Date.now() - DIRECTIVE_TTL).toArray().length) return res;
+    const now = Date.now();
+    const anyDirective = this.sql.exec("SELECT 1 FROM events WHERE type = 'directive' AND ts > ? LIMIT 1", now - DIRECTIVE_TTL).toArray().length > 0;
+    const anyAsk = anyOpenAsks(this.sql, now);
+    if (!anyDirective && !anyAsk) return res;
     const id = this.actors.get(req) ?? await this.peekAgent(req);
     if (!id) return res;
-    const pending = this.pendingDirectives(id);
-    if (!pending.length) return res;
+    const pending = anyDirective ? this.pendingDirectives(id) : [];
+    const asks = anyAsk ? asksFor(this.sql, id, (a) => this.agentName(a), now) : [];
+    if (!pending.length && !asks.length) return res;
     const out = new Response(res.body, res);
-    out.headers.set(DIRECTIVES_HEADER, encodeURIComponent(JSON.stringify(pending.slice(-5).map((p) => ({ seq: p.seq, from: p.from, body: p.body.slice(0, 400) })))));
+    if (pending.length) out.headers.set(DIRECTIVES_HEADER, encodeURIComponent(JSON.stringify(pending.slice(-5).map((p) => ({ seq: p.seq, from: p.from, body: p.body.slice(0, 400) })))));
+    if (asks.length) out.headers.set(ASKS_HEADER, askHeader(asks));
     return out;
   }
 

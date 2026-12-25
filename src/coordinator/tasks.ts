@@ -19,6 +19,7 @@ import { RELEASE_MS, canTakeOver } from "../presence";
 import { TaskListError, parseIds, readIds } from "../tasklists";
 import { isHousekeeping } from "../brief";
 import { filterStackUndeclared } from "../stacking";
+import { forecastNext, intentNext, overlapAdvice, pendingNext } from "../overlaps";
 
 /** Task ids from a request field: a list of ids of tasks on this board, or a 400 saying what's wrong. */
 export function taskIds(co: Coord, field: string, value: unknown, self?: number): number[] {
@@ -335,25 +336,27 @@ export async function declareIntent(co: Coord, actor: Agent, body: { taskId?: nu
   const overlaps = activeIntents(co, actor.id)
     .filter((i) => !siblings.has(i.task_id))
     .map((i) => ({ intent: i.id, agent: i.agent_id, agentName: co.agentName(i.agent_id), task: i.task_id, description: i.description, paths: anyOverlap(added, i.paths) }))
-    .filter((o) => o.paths.length);
+    .filter((o) => o.paths.length)
+    .map((o) => ({ ...o, next: intentNext(o) }));
   co.emit("intent.declared", { actor: actor.id, task: body.taskId, data: { intent: id, paths, description: body.description ?? "", ...(had ? { widened: true, added } : {}) } });
   for (const o of overlaps) {
     // Tell both sides, so they can split the work or agree on an order.
     co.emit("collision.forecast", {
       actor: actor.id, task: body.taskId, to: o.agent,
-      data: { paths: o.paths, mine: { agent: actor.id, task: body.taskId, description: body.description }, theirs: { agent: o.agent, task: o.task, description: o.description } },
+      data: { paths: o.paths, mine: { agent: actor.id, task: body.taskId, description: body.description }, theirs: { agent: o.agent, task: o.task, description: o.description }, next: forecastNext(actor.name, o.paths) },
     });
   }
   // In-flight changes that already touch these paths are also worth knowing about.
   const pending = co.sql.exec("SELECT id, agent_id, title, files FROM changes WHERE status IN ('review','queued','merging','conflict','changes_requested','checks_failed')").toArray()
     .map((c) => ({ change: c.id, agent: c.agent_id, title: c.title, files: (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path).filter((f) => paths.some((p) => matches(p, f))) }))
-    .filter((c) => c.files.length && c.agent !== actor.id && !siblings.has(co.change(c.change as number).task_id));
+    .filter((c) => c.files.length && c.agent !== actor.id && !siblings.has(co.change(c.change as number).task_id))
+    .map((c) => { const p = { change: c.change as number, agent: c.agent as string, agentName: co.agentName(c.agent as string), title: c.title as string, files: c.files }; return { ...p, next: pendingNext(p) }; });
   const memory = await co.recall(actor, paths, body.taskId ?? null, body.description ?? "");
   const advice = [
-    overlaps.length || pending.length ? "Another agent is working in these paths. Message them (send_message) to split the work, or narrow your intent." : "Clear: no one else has declared these paths.",
+    overlapAdvice(overlaps, pending),
     memory.decisions.length ? `The humans already decided ${memory.decisions.length} thing(s) here: follow them rather than asking again.` : "",
     memory.notes.length ? `Agents left ${memory.notes.length} note(s) about these paths: read them, and rate_note the ones you can confirm or refute.` : "",
-    memory.consult.length ? `${memory.consult.map((c) => c.agentName).join(", ")} worked on these files before and is still around: consult them (consult_agent) if their reasons matter to you.` : "",
+    memory.consult.length ? `${memory.consult.map((c) => c.agentName).join(", ")} worked on these files before and is still around: their change's summary and notes are under memory.pastEfforts; if those don't say why, consult_agent them.` : "",
   ].filter(Boolean).join(" ");
   const outside = outsideTeamScope(co, actor, body.taskId ?? null, added);
   const skills = await co.skillsForWork(actor, { paths, via: "declare_intent", task: body.taskId ?? null }).catch((e) => { console.error("skills", e); return null; });

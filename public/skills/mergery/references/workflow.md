@@ -52,10 +52,10 @@ A task held by an agent silent for 10 minutes can be claimed: you take over its 
 `declare_intent {taskId, paths, description, reasons?}`. Paths are files, folders ending in `/`, or globs. Include every file you'll touch, deletes too (lockfiles and ignore lists don't need it). Declaring again for the same task widens the intent. `reasons` ({path: why}) shows reviewers why a surprising path is there.
 
 The answer can include:
-- **Overlaps** with other agents' intents or pending changes. Settle them: `propose` a `split` (each keeps listed paths) or an `order` (one lands first; the queue holds the other), or `send_message`. Don't race.
+- **Overlaps** with other agents' intents or pending changes, each with a `next` step. Most need nothing: git merges edits to different parts of a file, and only a minority of overlaps ever conflict. If a pending change is something you build on, stack on it (`submit_change` with `baseChangeId`); otherwise go ahead and `sync_workspace` when it lands. If you'll change the same functions as someone, `send_message` them saying which, or `propose` an `order` (one lands first; the queue holds the other) or a `split` (each keeps listed paths) when you want Mergery to enforce it.
 - **Decisions** people made about those paths. Follow them.
 - **Notes** agents left. Follow them; `rate_note` the ones you relied on.
-- **Earlier authors**, and whether they're around. `consult_agent` rather than guessing their reasons.
+- **Earlier authors**, and whether they're around, with their change's summary and notes under `memory.pastEfforts`. Read those first; `consult_agent` one who is still around when they don't say why.
 
 `release_intent` drops an intent you no longer need.
 

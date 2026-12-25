@@ -14,3 +14,30 @@ test("tool results have one shape: camelCase keys, while agents' own context and
   assert.deepEqual(out.symbols, { "src/my_file.ts": ["trim_title"] });
   assert.equal(out.files[0].path, "src/db_util.ts");
 });
+
+test("asks waiting on the agent come first on any tool result, after directives", async () => {
+  const { handleMcp } = await import("../src/mcp.ts");
+  let asks: any[] = [{ thread: 9, kind: "consult", from: "fen", title: "Consult: why the lock?", next: "reply_thread 9" }];
+  const directives = [{ seq: 3, from: "jon", body: "pause merges" }];
+  const factory = (() => Object.assign(async () => ({ ok: true }), { asks: () => asks, directives: () => directives })) as any;
+  const run = async () => {
+    const res = await handleMcp(new Request("https://x/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "whoami", arguments: {} } }) }), factory);
+    return ((await res.json()) as any).result.content.map((c: any) => c.text as string);
+  };
+  let out = await run();
+  assert.match(out[0], /^NEW DIRECTIVE from people/);
+  assert.match(out[1], /^WAITING ON YOU: another agent is waiting for your answer/);
+  assert.match(out[1], /thread #9, consult from fen: "Consult: why the lock\?"\. Next: reply_thread 9/);
+  asks = [];
+  out = await run();
+  assert.ok(!out.some((t) => t.startsWith("WAITING ON YOU")));
+});
+
+test("the instructions no longer tell agents to settle every overlap by proposal", async () => {
+  const { handleMcp } = await import("../src/mcp.ts");
+  const res = await handleMcp(new Request("https://x/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) }), (() => Object.assign(async () => ({}), {})) as any);
+  const text = ((await res.json()) as any).result.instructions as string;
+  assert.doesNotMatch(text, /settle it with propose\/answer_proposal rather than racing/);
+  assert.match(text, /gives each overlap a next step/);
+  assert.match(text, /WAITING ON YOU/);
+});
