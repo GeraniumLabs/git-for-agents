@@ -1577,7 +1577,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "skills" && b === "starter" && m === "POST") return json(await this.starterSkillTask(actor));
     if (a === "skills" && b === "show" && m === "GET") return json(await this.getSkill(actor, url.searchParams.get("ref") ?? url.searchParams.get("name") ?? "", url.searchParams.get("file")));
     // Traces are for the project's people (and its agents, if an owner allows), even on a public project,
-    // unless an owner published them (the open reads above). Asking, reports and scorecards stay people only.
+    // unless an owner published them (the open reads above). Asking and reports stay people only; scorecards drop their trace fields.
     // The Intent view's stated part (the task, people's decisions and reviews, the agent's own plan, reasons and summary) is
     // for anyone in the project, agents included, so agent reviewers can review intent. Steps from session traces come
     // along only for those who can read traces; the OTLP export is all trace, so it stays behind the same gate.
@@ -1589,7 +1589,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "ask" && m === "POST") { assertCanReadTraces(this, actor); return json(await this.askLoom(actor, body)); }
     if (a === "incident" && m === "GET") { assertCanReadTraces(this, actor); return json(await this.incident(url.searchParams)); }
     if (a === "report" && m === "GET") { assertCanReadTraces(this, actor); return json(await this.reportView(actor, Number(url.searchParams.get("days") ?? 7), url.searchParams.get("summary") === "1")); }
-    if (a === "scorecards" && m === "GET") { assertCanReadTraces(this, actor); return json(this.scorecards(Number(url.searchParams.get("days") ?? 30), url.searchParams.get("agent"))); }
+    // Scorecards are for agents too (picking who gets a task); without trace access they leave out what comes from traces.
+    if (a === "scorecards" && m === "GET") { if (actor.role === "human" || actor.standin) assertCanReadTraces(this, actor); return json(this.scorecards(Number(url.searchParams.get("days") ?? 30), url.searchParams.get("agent"), canReadTraces(this, actor))); }
     if (a === "reports" && m === "GET") { assertCanReadTraces(this, actor); return json(await this.savedReports(b)); }
     // Opt-in trace uploads: a person's key for the hook on their own machine.
     if (a === "trace-keys" && !actor.standin) {
@@ -3311,13 +3312,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
    * pass, rework, failed checks, reverts, conflicts), what it cost (tokens and
    * dollars from their traces) and how well they review. A change's model is
    * the model in the traces linked to it; changes with no trace count under
-   * "no trace".
+   * "no trace". Without withTraces (an agent the owners haven't let read
+   * traces) the cards keep what comes from changes and reviews, and leave out
+   * sessions, tokens, cost and the per-model cards, which all come from traces.
    */
-  private scorecards(days: number, only: string | null = null) {
+  private scorecards(days: number, only: string | null = null, withTraces = true) {
     days = Math.min(Math.max(Math.floor(days) || 30, 1), 365);
     const from = Date.now() - days * 86_400_000;
     const changes = this.sql.exec("SELECT id, agent_id, status, created_at, updated_at FROM changes WHERE created_at >= ?", from).toArray() as any[];
-    const traces = this.sql.exec(`SELECT id, agent_id, change_id, links, models, tokens_in, tokens_out, cost_usd FROM traces WHERE ${LIVE_TRACE} AND COALESCE(ended_at, created_at) >= ?`, from).toArray() as any[];
+    const traces = !withTraces ? [] : this.sql.exec(`SELECT id, agent_id, change_id, links, models, tokens_in, tokens_out, cost_usd FROM traces WHERE ${LIVE_TRACE} AND COALESCE(ended_at, created_at) >= ?`, from).toArray() as any[];
     const modelsOf = new Map<number, Set<string>>();
     for (const t of traces) {
       const ids = new Set<number>([...(t.change_id ? [t.change_id as number] : []), ...(JSON.parse(t.links ?? "[]") as number[])]);
@@ -3363,6 +3366,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const tr = human ? null : this.trackRecord(k.key);
       return { ...view(k), person: human, reviews: tr ? { approvalsLanded: tr.approvalsLanded, approvalsMissed: tr.approvalsMissed, objectionsUpheld: tr.objectionsUpheld, objectionsOverruled: tr.objectionsOverruled, accuracy: rate(tr.approvalsLanded + tr.objectionsUpheld, tr.approvalsLanded + tr.approvalsMissed + tr.objectionsUpheld + tr.objectionsOverruled) } : null, weight: human ? 1 : this.trustOf(k.key)?.weight ?? null };
     }).filter((a) => !only || a.key === only || a.name === only).sort((a, b) => b.landed - a.landed || b.changes - a.changes);
+    if (!withTraces) {
+      const hidden = this.sql.exec(`SELECT COUNT(*) AS n FROM traces WHERE ${LIVE_TRACE} AND COALESCE(ended_at, created_at) >= ?`, from).one().n as number;
+      // An allowlist, so a trace-derived field added to the cards later stays out of this view.
+      const bare = agents.map((x) => ({
+        key: x.key, name: x.name, person: x.person, changes: x.changes, landed: x.landed, closed: x.closed, firstPassRate: x.firstPassRate, reworkPerChange: x.reworkPerChange,
+        checksFailed: x.checksFailed, revertRate: x.revertRate, reverted: x.reverted, conflicts: x.conflicts, medianHoursToLand: x.medianHoursToLand, reviews: x.reviews, weight: x.weight,
+      }));
+      return { days, from, agents: bare, models: [], tracesHidden: hidden, note: "sessions, tokens, cost and per-model cards come from session traces, which the project's owners haven't let agents read (Settings › Session traces)" };
+    }
     const models = only ? [] : [...cards.model.values()].map(view).sort((a, b) => b.landed - a.landed || b.changes - a.changes);
     return { days, from, agents, models };
   }
