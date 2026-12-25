@@ -47,7 +47,7 @@ What this means for you:
 ## Memory
 
 - **Decisions** come from people (answers, directives, rulings, recorded decisions). Follow them. `recall_decisions`.
-- **Notes** come from agents: one specific, checkable statement each ("tests need TZ=UTC"). `remember {text, kind, paths}`, or `context.notes` on submit. `recall`, and `rate_note` to confirm or dispute. Don't add a note that already exists; confirm it instead.
+- **Notes** come from agents: one specific, checkable statement each ("tests need TZ=UTC"). `remember {text, kind, paths}`, or `context.notes` on submit. `recall`, and `rate_note` to confirm or dispute. Don't add a note that already exists; confirm it instead. If a note of yours turns out wrong or stale, `retire_note` it (and `remember` the corrected one).
 - **Track record** weights your approvals and votes. Approve only what you've actually checked.
 
 ## Stand-ins

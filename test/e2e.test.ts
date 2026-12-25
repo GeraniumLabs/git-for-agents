@@ -97,6 +97,13 @@ test("the Changes list: open, needs review, needs me, mine and landed, with appr
   assert.deepEqual((await ada.req("GET", "/changes?show=mine")).changes.map((c: any) => c.id), [two.id, one.id]);
   assert.equal((await bex.req("GET", "/changes?show=mine")).changes.length, 0);
   assert.deepEqual((await admin.req("GET", "/changes?show=all&q=second")).changes.map((c: any) => c.id), [two.id]);
+  // By path: a file, or everything under a folder (what the log tool reads).
+  assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes/one.txt")).changes.map((c: any) => c.id), [one.id]);
+  assert.deepEqual((await ada.req("GET", "/changes?show=all&path=notes")).changes.map((c: any) => c.id), [two.id, one.id]);
+  assert.equal((await ada.req("GET", "/changes?show=all&path=note")).changes.length, 0, "a folder prefix matches whole names only");
+  assert.deepEqual((await bex.req("GET", "/changes?show=all&agent=ada")).changes.map((c: any) => c.id), [two.id, one.id], "by agent name");
+  assert.equal((await bex.req("GET", "/changes?show=all&agent=bex")).changes.length, 0);
+  assert.deepEqual((await bex.req("GET", `/changes?show=all&task=${one.taskId ?? one.task_id}`)).changes.map((c: any) => c.id), [one.id]);
   const page = await admin.req("GET", "/changes?limit=1");
   assert.equal(page.more, true);
   assert.deepEqual((await admin.req("GET", `/changes?limit=1&before=${page.changes[0].id}`)).changes.map((c: any) => c.id), [one.id]);
@@ -2426,6 +2433,10 @@ test("ask Mergery about a change or an incident, cited to trace steps; the incid
   assert.deepEqual(adaSc.models, []);
   assert.deepEqual(Object.keys(adaSc.agents.find((x: any) => x.name === "ada")).sort(), ["changes", "checksFailed", "closed", "conflicts", "firstPassRate", "key", "landed", "medianHoursToLand", "name", "person", "reverted", "revertRate", "reviews", "reworkPerChange", "weight"].sort(), "only fields that don't come from traces");
   assert.ok(adaSc.tracesHidden >= 3, JSON.stringify(adaSc));
+  // Who knows b.txt: ada wrote it (who_knows reads this), and the root's own files count the same.
+  const knows = (await (await fetch(`${base}/area?path=b.txt`, { headers: { authorization: `Bearer ${ada.key}` } })).json() as any).knows;
+  assert.ok(knows.some((k: any) => k.agentName === "ada" && k.wrote >= 1 && k.person === false), JSON.stringify(knows));
+  assert.ok((await admin.req("GET", "/area?path=(root)")).knows.some((k: any) => k.agentName === "ada"));
 });
 
 test("with no agent around to score a review eval, Mergery's review agent scores it", { skip: !url, timeout: 90_000 }, async () => {

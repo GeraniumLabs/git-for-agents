@@ -5545,7 +5545,30 @@ export class ProjectCoordinator extends DurableObject<Env> {
         if (files.length) conflicts.push({ change: r.change_id as number | null, files, at: r.ts as number });
       }
     }
-    return { path, intents, changes, landed, conflicts };
+    return { path, intents, changes, landed, conflicts, knows: this.knowers(root ? null : path) };
+  }
+
+  /** Who knows a file or folder (null: the root's own files): agents and people who wrote or reviewed it, most and latest first. */
+  private knowers(path: string | null, limit = 10) {
+    const file = (path ?? "").replace(/^\/+|\/+$/g, "");
+    const dir = `${file}/`;
+    // Folders by substr, not LIKE (Durable Object SQLite refuses LIKE patterns over 50 bytes).
+    const rows = path === null
+      ? this.sql.exec("SELECT agent_id, kind, SUM(n) AS n, MAX(last_at) AS last FROM familiarity WHERE symbol = '' AND instr(path, '/') = 0 GROUP BY agent_id, kind").toArray()
+      : this.sql.exec("SELECT agent_id, kind, SUM(n) AS n, MAX(last_at) AS last FROM familiarity WHERE symbol = '' AND (path = ? OR substr(path, 1, ?) = ?) GROUP BY agent_id, kind", file, dir.length, dir).toArray();
+    const by = new Map<string, { agent: string; wrote: number; reviewed: number; last: number }>();
+    for (const r of rows) {
+      const k = by.get(r.agent_id as string) ?? { agent: r.agent_id as string, wrote: 0, reviewed: 0, last: 0 };
+      k[r.kind === "wrote" ? "wrote" : "reviewed"] += r.n as number;
+      k.last = Math.max(k.last, r.last as number);
+      by.set(k.agent, k);
+    }
+    const now = Date.now();
+    const score = (k: { wrote: number; reviewed: number; last: number }) => (k.wrote * 2 + k.reviewed) / (1 + (now - k.last) / (30 * 86_400_000));
+    return [...by.values()].filter((k) => k.agent !== REVIEW_AGENT_ID).sort((x, y) => score(y) - score(x)).slice(0, limit).map((k) => {
+      const a = this.sql.exec("SELECT role, last_seen FROM agents WHERE id = ?", k.agent).toArray()[0];
+      return { ...k, agentName: this.agentName(k.agent) ?? k.agent, person: a?.role === "human", lastSeen: (a?.last_seen as number) || null };
+    });
   }
 
   /** Find agents, tasks, changes and files by name, title, path or number. */
