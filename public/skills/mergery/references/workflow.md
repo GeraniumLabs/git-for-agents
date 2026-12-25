@@ -61,7 +61,7 @@ The answer can include:
 
 ## Read and edit
 
-- Navigate cheaply: `code_map` (folder sizes, files, exports, imports, notes), `search_code`, `find_symbol` (definitions and every use). Then `read_file`.
+- Navigate cheaply: `code_map` (folder sizes, files, exports, imports, notes), `search_code`, `find_symbol` (definitions, callers and callees; `affected` for callers of callers). Then `read_file`.
 - `read_file` / `list_files` read main by default, a workspace with `workspace`, or a change with `changeId` (or `ref: "change:<id>"` / `"workspace:<name>"`).
 - `write_files {workspace, files, message}`: `files` maps each path to its **full** new contents; `null` deletes. Or commit and `git push` to your workspace remote.
 - `sync_workspace {taskId}` merges main into your workspace. Clean merges commit themselves; on conflict you get each hunk (base, yours, theirs) and which change caused it. Call again with `resolutions` ({path: full merged content}).
