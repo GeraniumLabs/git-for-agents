@@ -96,7 +96,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `get_deliverable` | Read a deliverable task's latest (or specified `revision`) submission, history, reviews, and attachments |
 | `review_deliverable` | Human review for a deliverable awaiting review (approved → done, or revision requested with `feedback`; 409 on stale `revision`) |
 | `update_change` | Refresh a change after pushing, or change its summary/context/`baseChangeId` |
-| `withdraw_change` | Take your change out of review and the queue |
+| `withdraw_change` | Take your change out of review and the queue; with `done: true`, close it and its task as done when main already has the work |
 | `attach` | Post a screenshot, build, log or document on a change, task or the project (≤ 25 MB) |
 | `list_attachments` | Files on a change, task or the project |
 | `remove_attachment` | Delete a file you posted |

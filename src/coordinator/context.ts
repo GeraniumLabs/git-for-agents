@@ -21,6 +21,7 @@ export type Coord = Pick<ProjectCoordinator,
   | "resolveAgent"
   | "task"
   | "change"
+  | "stackBases"
   | "approval"
   | "reviewModeFor"
   | "createTask"

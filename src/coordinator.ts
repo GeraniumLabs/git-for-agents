@@ -41,7 +41,7 @@ import { keepIds, readIds } from "./tasklists";
 import { type Difficulty, difficultyFilter } from "./difficulty";
 import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parsePromoteTo, parseTaskKind, utf8Bytes, validateDeliverableInput, type PromoteTo } from "./deliverables";
-import { validateBaseChange } from "./stacking";
+import { BASE_LANDED_SQL, stackSentence, unlandedBases, validateBaseChange, type StackBase } from "./stacking";
 import { ASKS_HEADER, anyOpenAsks, askHeader, asksFor } from "./asks";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
@@ -70,6 +70,7 @@ import { OverviewCoalescer } from "./overview";
 import type { EffectBody, EffectReport, TrustJob } from "./effects";
 import { EFFECTS_SCHEMA, effectsStatus, onReport, queued, sendEffect, sweepEffects, trustEntry } from "./coordinator/effects";
 import { ArchiveError, archivedEventFile, archivedEvents, archiveOldEvents } from "./eventarchive";
+import { carriable, carriedOf, closeCarried, findCarrier } from "./coordinator/carried";
 import { DigestPusher, digestMayLeave, INBOX_TABLES, inboxView, type InboxDigest, type InboxItem } from "./inboxes";
 
 /** Sent with an agent key to act as one of several agents sharing it, e.g. the sub-agents of one session. */
@@ -130,13 +131,15 @@ export const AUDIT_BY_PEOPLE = ["review.submitted", "question.answered", "delive
 const AUDIT_VALUES = new Set(["requiredApprovals", "reviewMode", "approvalMode", "autoBisect", "resolveThreads", "checks"]);
 /** Events a person might care about, shown on the overview instead of the full stream. */
 const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_intent", "dispute.opened", "dispute.ruled", "delegate.escalated", "delegate.decided", "directive", "main.frozen", "main.unfrozen",
-  "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
+  "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "change.carried", "change.empty", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published", "standin.acted", "review.agent_failed"];
 /** Events that can put something in front of a person; stand-in webhooks are checked after them. */
 const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "merge.stalled", "checks.misconfigured", "proposal.made", "task.assigned", "deliverable.submitted"]);
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER_LIMIT = 20;
 const MERGE_BATCH = 4;
+/** What an author hears when a workspace has nothing against main. */
+const EMPTY_WORKSPACE = "the workspace has no changes against main. If main already has this task's work (it landed with another change), withdraw_change with done: true closes the change and its task as done; otherwise commit and push your work first";
 /** How long a workspace outlives the change that landed (or closed) it, before its Artifacts repo is deleted. */
 const WORKSPACE_GRACE_MS = 10 * 60_000;
 
@@ -1700,7 +1703,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "changes" && b && c === "reviewers" && m === "POST") return json(await requestReviewers(this, actor, Number(b), body));
     if (a === "changes" && b && c === "reviews") return json(await review(this, actor, Number(b), body));
     if (a === "changes" && b && c === "update") return json(await this.updateChange(actor, Number(b), body));
-    if (a === "changes" && b && c === "withdraw" && m === "POST") return json(this.withdrawChange(actor, Number(b), body.reason));
+    if (a === "changes" && b && c === "withdraw" && m === "POST") return json(body.done === true ? await this.closeAsDone(actor, Number(b), body.reason) : this.withdrawChange(actor, Number(b), body.reason));
     if (a === "changes" && b && c === "reconcile" && m === "POST") {
       ownerOnly("check main and finish a merge");
       const [r] = await reconcileMerging(this, [Number(b)], actor);
@@ -1969,8 +1972,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // Fail now rather than queue something the merge can never fetch.
     if (!wsRow || wsRow.status === "deleted")
       throw new HttpError(409, `task ${body.taskId}'s workspace ${task.workspace ?? "(none)"} was deleted after its last change landed; create_task for the follow-up work and submit it from the new task's workspace`);
-    const analysis = await this.analyze(task.workspace);
-    if (!analysis.files.length) throw new HttpError(400, "the workspace has no changes against main");
+    // Submitting again with nothing left against main: the open change decides (closed as carried when its work is on main).
+    const openRow = this.sql.exec("SELECT id, status, head, base_version FROM changes WHERE task_id = ? AND status NOT IN ('merged','abandoned')", body.taskId).toArray()[0];
+    const prev = openRow && carriable(openRow.status as string) ? openRow : null;
+    const analysis = await this.analyze(task.workspace, (prev?.head as string | null) ?? null, (prev?.base_version as number | undefined) ?? 0);
+    if (!analysis.files.length && prev) return this.updateChange(actor, prev.id as number, body, null, analysis);
+    if (!analysis.files.length) throw new HttpError(400, EMPTY_WORKSPACE);
     assertInScope(this, actor, analysis.files.map((f) => f.path), "change");
 
     adoptIntents(this, body.taskId, actor.id, analysis.files);
@@ -2020,14 +2027,27 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ...this.change(id), suggestedReviewers: status === "review" ? await rankedCandidates(this, id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
-  async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | null = null) {
+  async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | "sync" | null = null, analyzed?: Awaited<ReturnType<ProjectCoordinator["analyze"]>>) {
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     const ch = this.change(id);
     if (ch.agent_id !== actor.id) throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id as string)}'s, not yours (${actor.name})`);
     if (ch.status === "merged" || ch.status === "merging") throw new HttpError(409, `change ${id} is ${ch.status}`);
-    const analysis = await this.analyze(ch.workspace);
+    const analysis = analyzed ?? (await this.analyze(ch.workspace, ch.head as string | null, ch.base_version as number));
     // The merge queue may have taken the change while we were analyzing.
     if (["merged", "merging"].includes(this.change(id).status)) throw new HttpError(409, `change ${id} was merged meanwhile`);
+    if (!analysis.files.length) {
+      // Nothing left against main. When the commits it was reviewed at are on main, its work landed
+      // elsewhere (a change stacked on it, say): done, with no approval for an empty diff (task 156).
+      if (analysis.carrier && carriable(this.change(id).status)) {
+        const done = closeCarried(this, id, { ...analysis.carrier, how: "empty" }, via ? null : actor);
+        if (done) return { ...this.change(id), carried: done.carried, note: done.note };
+      }
+      // Otherwise it's not for anyone to review: back to its author, who pushes the work or closes it.
+      if (!via) throw new HttpError(400, EMPTY_WORKSPACE);
+      this.sql.exec("UPDATE changes SET status = 'changes_requested', head = ?, files = '[]', updated_at = ? WHERE id = ?", analysis.head, Date.now(), id);
+      this.emit("change.empty", { change: id, task: ch.task_id, to: ch.agent_id, data: { head: analysis.head, advice: EMPTY_WORKSPACE } });
+      return { ...this.change(id), empty: true, advice: EMPTY_WORKSPACE };
+    }
     const outside = outOfScope(this, actor, analysis.files.map((f) => f.path));
     if (outside.length && via !== "push") assertInScope(this, actor, outside, "change");
     if (outside.length) {
@@ -2117,6 +2137,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.meta("rules_protected") !== "off";
   }
 
+  /** The bases under a stacked change that haven't landed yet, nearest first; empty when it isn't stacked or they have. */
+  stackBases(id: number): StackBase[] {
+    const row = this.sql.exec("SELECT base_change_id FROM changes WHERE id = ?", id).toArray()[0];
+    return unlandedBases((row?.base_change_id as number | null) ?? null, (b) => {
+      const r = this.sql.exec("SELECT id, title, status, base_change_id FROM changes WHERE id = ?", b).toArray()[0];
+      return r ? { id: r.id as number, title: (r.title as string) ?? "", status: r.status as string, baseChangeId: (r.base_change_id as number | null) ?? null } : null;
+    });
+  }
+
   private checkBaseChange(changeId: number | null, baseChangeId: number | null | undefined) {
     return validateBaseChange(changeId, baseChangeId, (id) => {
       const row = this.sql.exec("SELECT id, base_change_id FROM changes WHERE id = ?", id).toArray()[0];
@@ -2138,8 +2167,13 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (guarded.length) this.emit("approval.needs_human", { change: id, task: ch.task_id, data: { paths: guarded, reason: cautious ? "the review mode is Cautious; a person approves every change" : onlyRules ? "changes the repo's rules for agents (guides or skills); a person approves those" : "touches protected paths; a human must approve" } });
   }
 
-  /** Head, merge base, changed files and patch of a workspace against main. */
-  private async analyze(wsName: string) {
+  /**
+   * Head, merge base, changed files and patch of a workspace against main.
+   * With `prevHead` (the head a change was last reviewed at) and no files
+   * left, also whether main has those commits, and the landing that brought
+   * them (`carrier`, for ./coordinator/carried.ts).
+   */
+  async analyze(wsName: string, prevHead?: string | null, sinceVersion = 0) {
     const w = await openMain(this, "read", undefined, MERGE_HISTORY);
     const main = (await w.head())!;
     const head = await w.fetchFrom("ws", remote(this, wsName, await token(this, wsName, "read")), "main", WS_DEPTH);
@@ -2170,7 +2204,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
     }
     const skillLint = await this.lintSkills(w, H, files, head);
-    return { head, base, files, patch, symbols, snapshot, skillLint };
+    let carrier: { change: number | null; commit: string } | null = null;
+    if (!files.length && prevHead && (await w.isAncestor(prevHead, main).catch(() => false))) {
+      const by = await findCarrier(this, w, prevHead, Math.max(0, sinceVersion - 1));
+      carrier = { change: by?.change ?? null, commit: by?.commit ?? main };
+    }
+    return { head, base, main, files, patch, symbols, snapshot, skillLint, carrier };
   }
 
   /**
@@ -2219,7 +2258,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const text = patch ? await patch.text() : "";
     return {
       ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
-      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, afterReview: afterReviewRow(this, id), evals: this.changeEvals(id), preview: await previewView(this, id),
+      stack: (() => { const bases = this.stackBases(id); return bases.length ? { on: bases[0].id, bases, text: stackSentence(bases) } : null; })(),
+      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, afterReview: afterReviewRow(this, id), carried: ch.status === "merged" ? carriedOf(this, id) : null, evals: this.changeEvals(id), preview: await previewView(this, id),
       patch: text, context: ctx ? await ctx.json() : null,
       threads: reviewThreads(this, id), brief: briefFor(this, ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
       traceCount: traceCount(this, id),
@@ -2255,7 +2295,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const plus = also?.length ? ` ${asked(also)}` : "";
       if (it.kind === "approval") {
         const guarded = this.guardedFiles((it.files as string[]).map((path) => ({ path } as FileChange))).length > 0;
-        out.push({ kind: "approval", why: (guarded ? "It touches protected paths, so a person has to approve it before it lands." : "This task was set to need a person's approval before it lands.") + plus,
+        const stacked = stackSentence(this.stackBases(id));
+        out.push({ kind: "approval", why: (guarded ? "It touches protected paths, so a person has to approve it before it lands." : "This task was set to need a person's approval before it lands.") + (stacked ? ` ${stacked}` : "") + plus,
           todo: "Read the diff, then Approve it or Request changes with what to fix. Agents' approvals don't count here." });
       } else if (it.kind === "brief") {
         out.push({ kind: "brief", why: `The brief flagged it: ${(it.reasons as string[]).join("; ") || "several small risks add up"}.${plus}`,
@@ -2626,9 +2667,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
         // Another batch could run past the alarm's limit: leave it to the next alarm, which the
         // retry below arms right away, so each batch with checks gets a whole pass to itself.
         if (this.checks && Date.now() - passStarted > 60_000) break;
-        // A change whose task agreed to land after another task waits its turn.
+        // A change whose task agreed to land after another task waits its turn, and so does a stacked change
+        // whose base hasn't landed: its workspace holds the base's commits, so landing it would land them unapproved.
         const ids = this.sql.exec(`SELECT c.id FROM changes c JOIN tasks t ON t.id = c.task_id
           WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))
+            AND ${BASE_LANDED_SQL}
           ORDER BY c.updated_at, c.id LIMIT ?`, Date.now(), MERGE_BATCH).toArray().map((r) => r.id as number);
         if (!ids.length) break;
         // A change whose last merge failed or was cut off goes on its own. A batch of several changes to a big
@@ -2665,7 +2708,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // While a Workflow merge runs, queued changes wait for its end, which arms the alarm: counting them here
     // would bring the alarm back every second for nothing.
     const retry = this.meta("merge_flow") ? null : this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
-      WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))`).one().t as number | null;
+      WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done'))) AND ${BASE_LANDED_SQL}`).one().t as number | null;
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
@@ -3236,6 +3279,28 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     this.emit("change.withdrawn", { actor: actor?.id ?? null, change: id, task: ch.task_id, to: ch.agent_id, data: { reason, by: actor?.name ?? "Mergery", taskStatus: status } });
     return { id, status: "closed", reason, task: { id: ch.task_id, status } };
+  }
+
+  /**
+   * The author (or an owner) says main already has this change's work:
+   * close it and its task as done. Only once the diff against main is
+   * empty; otherwise it would end a task whose work never landed.
+   */
+  private async closeAsDone(actor: Agent, id: number, reason?: string) {
+    const ch = this.change(id);
+    if (ch.agent_id !== actor.id && !actor.owner && actor.id !== "admin") throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id)}'s; only its author or an owner can close it`);
+    if (ch.status === "merged") return { id, status: "merged", unchanged: true, carried: carriedOf(this, id) };
+    if (!carriable(ch.status)) throw new HttpError(409, ch.status === "merging" ? `change ${id} is landing right now; wait for change.merged` : `change ${id} is ${ch.status}; only an open change can be closed as done`);
+    if (this.openContest(ch.task_id)) throw new HttpError(409, `change ${id} is an attempt in a contest; the vote decides which attempt lands`);
+    const analysis = await this.analyze(ch.workspace, ch.head as string | null, ch.base_version as number);
+    if (analysis.files.length) {
+      const list = analysis.files.slice(0, 5).map((f) => f.path).join(", ");
+      throw new HttpError(409, `main doesn't have all of change ${id}'s work yet: ${analysis.files.length} file${analysis.files.length === 1 ? "" : "s"} still differ (${list}${analysis.files.length > 5 ? ", …" : ""}). Sync your workspace with main (sync_workspace) and try again, or withdraw_change without done to give the task back`);
+    }
+    const carrier = analysis.carrier ?? { change: null, commit: analysis.main };
+    const done = closeCarried(this, id, { ...carrier, how: "author" }, actor, reason?.trim() || null);
+    if (!done) throw new HttpError(409, `change ${id} can't be closed as done right now`);
+    return done;
   }
 
   private withdrawChange(actor: Agent, id: number, reason?: string) {
@@ -5216,7 +5281,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const files = (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path);
       if (!this.guardedFiles(files.map((path) => ({ path } as FileChange)), c.team as number | null).length && !personApproves(this, c.id as number)) continue;
       const why = this.sql.exec("SELECT data FROM events WHERE type = 'delegate.escalated' AND change_id = ? ORDER BY seq DESC LIMIT 1", c.id).toArray()[0];
-      items.push({ kind: "approval", change: c.id, title: c.title, agent: c.agent_id, files, escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at });
+      const bases = this.stackBases(c.id as number);
+      items.push({ kind: "approval", change: c.id, title: c.title, agent: c.agent_id, files, escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at,
+        stack: bases.length ? { on: bases[0].id, bases, text: stackSentence(bases) } : null });
     }
     // Changes whose review brief says a person should look (protected paths are listed above).
     const listed = new Set(items.filter((i) => i.kind === "approval").map((i) => i.change));
