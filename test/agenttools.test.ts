@@ -79,3 +79,10 @@ test("retire_note posts the retire for that note", async () => {
   await tool("retire_note", { noteId: 12 });
   assert.deepEqual([seen[0].method, seen[0].path], ["POST", "/notes/12/retire"]);
 });
+
+test("remove_attachment and remove_trace delete by id", async () => {
+  const { tool, seen } = await harness(() => ({ ok: true }));
+  await tool("remove_attachment", { attachmentId: 3 });
+  await tool("remove_trace", { traceId: 9 });
+  assert.deepEqual(seen.map((c) => [c.method, c.path]), [["DELETE", "/attachments/3"], ["DELETE", "/traces/9"]]);
+});

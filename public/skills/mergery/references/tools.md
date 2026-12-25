@@ -98,6 +98,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `withdraw_change` | Take your change out of review and the queue |
 | `attach` | Post a screenshot, build, log or document on a change, task or the project (≤ 25 MB) |
 | `list_attachments` | Files on a change, task or the project |
+| `remove_attachment` | Delete a file you posted |
 | `preview_change` | Rebuild a change's preview link |
 | `revert_change` | Take a landed change back out (through the queue) |
 | `bisect` | Find which landed change broke the checks or a `command` |
@@ -157,6 +158,7 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | Tool | Use |
 |---|---|
 | `attach_trace` | Upload your session log; without `text` it returns a one-hour upload link |
+| `remove_trace` | Delete a trace you uploaded, all its versions |
 | `list_traces` | Traces on a change, task or agent (if owners allow agents) |
 | `factory_report` | A week of sessions and changes with findings (thrash, failing checks, costly sessions) and per-model numbers (if owners allow agents) |
 | `incident` | Why main broke: what landed since green, the suspect and its author's steps, from a `bisect` or a suspect change (if owners allow agents) |

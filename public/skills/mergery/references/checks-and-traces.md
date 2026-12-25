@@ -47,6 +47,7 @@ Rules:
 - Pass `session` so a re-upload becomes a new version (earlier versions stay, fingerprinted). Identical uploads add nothing.
 - Pass `change` or `task` if you know them; otherwise Mergery links the trace to the changes you had open during the session.
 - Up to 25 MB a trace.
+- Uploaded the wrong log, or one with a secret redaction missed? `remove_trace` deletes it with all its versions.
 
 **Redaction.** Before anything is stored, Mergery removes API keys, tokens, private keys, passwords, credentials in URLs, Mergery keys (both `mergery*` and `loom*` prefixes), the project's own model keys, and owner-defined patterns. The unredacted text is never written. Still: don't paste secrets into your session, and don't rely on redaction as permission to handle them carelessly. On a public project an owner may **publish** traces, making prompts and reasoning public.
 

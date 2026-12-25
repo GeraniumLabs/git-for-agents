@@ -286,10 +286,22 @@ const TOOLS: Tool[] = [
     run: (a, call) => call("GET", `/attachments${a.change ? `?change=${a.change}` : a.task ? `?task=${a.task}` : ""}`),
   },
   {
+    name: "remove_attachment",
+    description: "Delete a file you posted with attach: the wrong file, or one with something in it that shouldn't be shared. It's gone for everyone at once. Only your own attachments; a person can remove anyone's.",
+    inputSchema: obj({ attachmentId: num("The attachment's id (attach and list_attachments show it)") }, ["attachmentId"]),
+    run: (a, call) => call("DELETE", `/attachments/${Number(a.attachmentId)}`),
+  },
+  {
     name: "attach_trace",
     description: "Upload your session log (the transcript of what you read, thought and did) so people can review your decisions later. Usually a hook does this for you; call it yourself if no hook is set up, or when submit_change or whoami asks you to (your person turned traces on). Leave text out (the usual way): you get a link, valid for an hour, and upload your log file to it with one curl, without pasting it here. Claude Code keeps its log as the newest .jsonl in ~/.claude/projects/<your working directory with / as ->/; Codex under ~/.codex/sessions/; OpenCode prints it with `opencode export <session id>`. Pass text only for a short log you already have as text. Send your real session log, not a summary: a log Mergery can't read into steps comes back with a warning. Mergery removes secrets before storing anything, works out the format (Claude Code, Codex, OpenCode, OpenTelemetry JSON, Mergery's step lines, or plain text) and links it to the changes you had open during the session. Uploading the same session again adds a new version; earlier ones stay on record, fingerprinted. Up to 25 MB.",
     inputSchema: obj({ text: str("The session log, only if it's short and already text; leave it out to get an upload link for the file"), session: str("Your session id, so later uploads replace this one"), change: num("Change it belongs to, if you know"), task: num("Task it belongs to, if you know"), source: str("claude-code, codex, opencode, otel, steps or text; leave it out to detect"), model: str("Model you ran as, if the log doesn't say"), append: { type: "boolean", description: "Add to the earlier upload of this session instead of replacing it (text only)" } }),
     run: (a, call) => typeof a.text === "string" && a.text.trim() ? call("POST", "/traces", a) : call("POST", "/traces/upload-link", a),
+  },
+  {
+    name: "remove_trace",
+    description: "Delete a session trace you uploaded, with every version of the same session: the wrong log, or one with something sensitive Mergery's redaction missed. Its fingerprint stays on record as deleted. Only your own traces; a person can delete anyone's.",
+    inputSchema: obj({ traceId: num("The trace's id (attach_trace or its upload link answered with it)") }, ["traceId"]),
+    run: (a, call) => call("DELETE", `/traces/${Number(a.traceId)}`),
   },
   {
     name: "list_traces",
