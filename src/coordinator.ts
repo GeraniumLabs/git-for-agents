@@ -17,7 +17,7 @@ import { PRESENT_MS, sameQuestion, similarity, type Decision } from "./memory";
 import { GONE_MS, RELEASE_MS, byName, nextRelease, releaseNow, type Holding } from "./presence";
 import { symbolsTouched } from "./familiarity";
 import { type CheckSize } from "./checks";
-import { EMPTY_RECORD, tally, trust, type TrackRecord } from "./reputation";
+import { EMPTY_DELIVERABLES, EMPTY_RECORD, deliverableRates, describeDeliverables, tally, trust, type DeliverableRecord, type TrackRecord } from "./reputation";
 import { skill } from "./skill";
 import { countTests, isHousekeeping, isTest, suggestCheck } from "./brief";
 import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
@@ -34,13 +34,13 @@ import { ask, factoryReport, reportSources, stepSources, SUMMARY_QUESTION, type 
 import { ORG_TABLES, OrgError, orgRegistry, type OrgRole } from "./orgs";
 import { PERSONAL_TABLES, PersonalError, personalRegistry } from "./personal";
 import { METER_CAP, PLANS, STANDARD_CHECK_WEIGHT, metered, monthOf, projectLimits, type Meter, type PlanRow, type ProjectPlan } from "./billing";
-import { SCOPES, isScope, itemKey, itemScope, itemText, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
+import { SCOPES, isScope, itemKey, itemScope, itemText, revisionNotice, scopeFor, shortKey, signBody, standinSkill, validWebhook, type Scope } from "./standin";
 import { contextOf, summaryOf, summaryHint } from "./changecontext";
 import { TrustLink, checkSpace, currentFirst, markFor, parseSpaceUrl, sourcesFor, titleFor, type TrustEntryStatus, type TrustMark } from "./trust";
 import { keepIds, readIds } from "./tasklists";
 import { type Difficulty, difficultyFilter } from "./difficulty";
 import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
-import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskKind, utf8Bytes, validateDeliverableInput } from "./deliverables";
+import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parsePromoteTo, parseTaskKind, utf8Bytes, validateDeliverableInput, type PromoteTo } from "./deliverables";
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
@@ -48,6 +48,7 @@ import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readMod
 import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents, type Landed, type Staged } from "./coordinator/merge";
 import { endFlow, flowAfter, flowChecks, flowFold, flowIds, flowLand, flowsOn, startFlow, watchFlow } from "./coordinator/mergeflow";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
+import { afterReviewCounts, afterReviewRow, afterReviewStuckRows } from "./coordinator/afterreview";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
@@ -129,7 +130,7 @@ const NOTABLE = ["checks.budget", "plan.usage", "change.conflict", "change.off_i
   "agent.paused", "agent.resumed", "decision.recorded", "question.asked", "question.answered", "consult.requested", "merge.retry", "merge.failed", "merge.stalled", "merge.reconciled", "change.withdrawn", "checks.misconfigured", "review.requeued", "paths.no_review", "task.reassigned", "task.released", "task.assigned", "task.deleted", "task.prioritized",
   "paths.protected", "proposal.made", "proposal.accepted", "proposal.rejected", "collision.forecast", "memory.recalled", "contract.published", "standin.acted", "review.agent_failed"];
 /** Events that can put something in front of a person; stand-in webhooks are checked after them. */
-const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "merge.stalled", "checks.misconfigured", "proposal.made", "task.assigned"]);
+const NEEDS_PERSON = new Set(["question.asked", "dispute.opened", "dispute.ready", "delegate.escalated", "approval.needs_human", "review.requested", "change.submitted", "change.updated", "change.conflict", "merge.retry", "merge.failed", "merge.stalled", "checks.misconfigured", "proposal.made", "task.assigned", "deliverable.submitted"]);
 /** Most queued changes merged together in one pass of the queue. */
 const CHATTER_LIMIT = 20;
 const MERGE_BATCH = 4;
@@ -431,6 +432,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         agent_id TEXT, path TEXT, symbol TEXT, kind TEXT, n INTEGER, last_at INTEGER,
         PRIMARY KEY (agent_id, path, symbol, kind));
       CREATE INDEX IF NOT EXISTS familiarity_path ON familiarity (path);
+      CREATE TABLE IF NOT EXISTS after_reviews (
+        change_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'open', opened_at INTEGER NOT NULL,
+        reviewer TEXT, verdict TEXT, body TEXT, closed_at INTEGER, revert_change INTEGER, error TEXT);
       CREATE TABLE IF NOT EXISTS review_requests (
         change_id INTEGER, reviewer TEXT, requested_by TEXT, reason TEXT, status TEXT, created_at INTEGER, done_at INTEGER,
         PRIMARY KEY (change_id, reviewer));
@@ -2453,7 +2457,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const text = patch ? await patch.text() : "";
     return {
       ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
-      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, evals: this.changeEvals(id), preview: await previewView(this, id),
+      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, afterReview: afterReviewRow(this, id), evals: this.changeEvals(id), preview: await previewView(this, id),
       patch: text, context: ctx ? await ctx.json() : null,
       threads: reviewThreads(this, id), brief: briefFor(this, ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
       traceCount: traceCount(this, id),
@@ -2562,6 +2566,30 @@ export class ProjectCoordinator extends DurableObject<Env> {
     };
   }
 
+  /**
+   * Non-code work it handed in, counted apart from its code (src/reputation.ts DeliverableRecord). Counted by task:
+   * the agent that handed in a task's latest revision owns it, so a deliverable taken over counts for whoever finished it.
+   */
+  private deliverableRecords(agent: string | null = null, from = 0): Map<string, DeliverableRecord> {
+    const rows = this.sql.exec(`SELECT d.task_id, d.agent_id, t.status,
+        (SELECT COUNT(*) FROM deliverable_reviews r WHERE r.task_id = d.task_id AND r.verdict = 'revision_requested') AS rounds
+      FROM deliverables d JOIN tasks t ON t.id = d.task_id
+      WHERE t.kind = 'deliverable' AND d.revision = (SELECT MAX(revision) FROM deliverables x WHERE x.task_id = d.task_id)
+        AND d.created_at >= ? ${agent ? "AND d.agent_id = ?" : ""}`, ...(agent ? [from, agent] : [from])).toArray();
+    const out = new Map<string, DeliverableRecord>();
+    for (const r of rows) {
+      const k = r.agent_id as string;
+      const rec = out.get(k) ?? { ...EMPTY_DELIVERABLES };
+      const rounds = Number(r.rounds) || 0;
+      rec.tasks++;
+      rec.revisionRounds += rounds;
+      if (r.status === "done") { rec.approved++; if (!rounds) rec.firstPass++; }
+      else if (r.status === "awaiting_review") rec.awaiting++;
+      out.set(k, rec);
+    }
+    return out;
+  }
+
   /** What an approval or vote by this agent counts for. People always count for 1. */
   weightOf(agent: string): number {
     if (this.approvalMode === "count" || agent === "admin" || agent === DELEGATE_ID) return 1;
@@ -2599,7 +2627,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
   /** A person-readable track record and the weight it earns. */
   trustOf(agent: string) {
     const record = this.trackRecord(agent);
-    return { ...trust(record), record };
+    const deliverables = this.deliverableRecords(agent).get(agent) ?? { ...EMPTY_DELIVERABLES };
+    const t = trust(record);
+    const line = describeDeliverables(deliverables);
+    // Deliverables don't move the weight (approvals and votes judge code); they're shown beside it.
+    return { ...t, summary: line ? (t.summary === "no track record yet" ? line : `${t.summary}; ${line}`) : t.summary, record, deliverables: { ...deliverables, ...deliverableRates(deliverables) } };
   }
 
   // ── contests: several agents attempt one task, the best attempt lands ────
@@ -3365,23 +3397,59 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (verdict === "revision_requested" && !feedback) {
       throw new HttpError(400, "feedback is required when requesting revisions");
     }
+    // What the approval settles can be kept for the agents who come after, as a note or a decision (read before any write).
+    let promote: PromoteTo | null = null;
+    try {
+      promote = parsePromoteTo(body?.promoteTo, { title: latest.title as string, body: latest.body as string });
+    } catch (e) {
+      if (e instanceof DeliverableValidationError) throw new HttpError(400, e.message);
+      throw e;
+    }
+    if (promote && verdict !== "approved") throw new HttpError(400, "promoteTo goes with an approval; a deliverable sent back has nothing settled to keep yet");
     const now = Date.now();
     const reviewRow = this.sql.exec(
       "INSERT INTO deliverable_reviews (deliverable_id, task_id, reviewer, verdict, feedback, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
       latest.id, taskId, actor.id, verdict, feedback, now,
     ).one();
+    let promotedNoteId: number | null = null, promotedDecisionId: number | null = null;
     if (verdict === "approved") {
       this.sql.exec("UPDATE deliverables SET status = 'approved', updated_at = ? WHERE id = ?", now, latest.id);
       this.sql.exec("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ?", now, taskId);
-      this.emit("deliverable.approved", { actor: actor.id, task: taskId, to: latest.agent_id as string, data: { deliverableId: latest.id, revision: latest.revision, title: latest.title, feedback } });
+      if (promote?.kind === "note") {
+        // The same thing said before confirms the earlier note: that one is the promoted note.
+        const n = this.remember(actor, { text: promote.text, kind: promote.noteKind, paths: promote.paths, taskId });
+        promotedNoteId = (n as any).duplicateOf ?? n.id;
+      } else if (promote?.kind === "decision") {
+        promotedDecisionId = this.recordDecision("note", actor, { question: promote.question, decision: promote.decision, paths: promote.paths, task: taskId }).id;
+      }
+      if (promotedNoteId !== null || promotedDecisionId !== null) {
+        this.sql.exec("UPDATE deliverable_reviews SET promoted_note_id = ?, promoted_decision_id = ? WHERE id = ?", promotedNoteId, promotedDecisionId, reviewRow.id);
+      }
+      this.emit("deliverable.approved", { actor: actor.id, task: taskId, to: latest.agent_id as string, data: { deliverableId: latest.id, revision: latest.revision, title: latest.title, feedback, ...(promotedNoteId !== null ? { promotedNoteId } : {}), ...(promotedDecisionId !== null ? { promotedDecisionId } : {}) } });
       unblockDependents(this, taskId);
     } else {
       this.sql.exec("UPDATE deliverables SET status = 'revision_requested', updated_at = ? WHERE id = ?", now, latest.id);
       this.sql.exec("UPDATE tasks SET status = 'revision_requested', updated_at = ? WHERE id = ?", now, taskId);
       this.emit("deliverable.revision_requested", { actor: actor.id, task: taskId, to: latest.agent_id as string, data: { deliverableId: latest.id, revision: latest.revision, title: latest.title, feedback } });
+      this.tellRevisionRequested({ task: taskId, title: task.title as string, revision: latest.revision as number, agent: latest.agent_id as string, reviewer: actor.id, feedback, at: now });
     }
     const updated = this.sql.exec("SELECT * FROM deliverables WHERE id = ?", latest.id).one();
-    return json({ task: this.task(taskId), deliverable: this.deliverableView(updated), review: this.deliverableReviewView(reviewRow) });
+    const review = this.sql.exec("SELECT * FROM deliverable_reviews WHERE id = ?", reviewRow.id).one();
+    return json({ task: this.task(taskId), deliverable: this.deliverableView(updated), review: this.deliverableReviewView(review) });
+  }
+
+  /**
+   * A deliverable sent back is news for the person whose agent did the work (not something they have to do):
+   * their stand-ins with a webhook hear it once. The agent itself sees deliverable.revision_requested on its next poll.
+   */
+  private tellRevisionRequested(n: { task: number; title: string; revision: number; agent: string; reviewer: string; feedback: string; at: number }) {
+    const person = this.humanOf(n.agent);
+    if (!person || person === n.reviewer) return;
+    const hooks = this.sql.exec("SELECT * FROM standins WHERE person = ? AND webhook IS NOT NULL AND revoked_at IS NULL", person).toArray();
+    if (!hooks.length) return;
+    const origin = this.meta("origin") ?? "";
+    const item = revisionNotice(n, (id) => this.agentName(id), `${origin}/?project=${this.project}#task/${n.task}`);
+    for (const h of hooks) queueStandin(this, h, [item], origin);
   }
 
   /**
@@ -3625,7 +3693,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       return { days, from, agents: bare, models: [], tracesHidden: hidden, note: "sessions, tokens, cost and per-model cards come from session traces, which the project's owners haven't let agents read (Settings › Session traces)" };
     }
     const models = only ? [] : [...cards.model.values()].map(view).sort((a, b) => b.landed - a.landed || b.changes - a.changes);
-    return { days, from, agents, models };
+    // Non-code work, apart from the code numbers above: an agent that only writes reports isn't scored on changes.
+    const deliverables = [...this.deliverableRecords(null, from)].map(([key, r]) => ({ key, name: this.agentName(key) ?? key, ...r, ...deliverableRates(r) }))
+      .filter((d) => !only || d.key === only || d.name === only).sort((a, b) => b.approved - a.approved || b.tasks - a.tasks);
+    return { days, from, agents, models, deliverables };
   }
 
   // ── the factory report: a week of traces and changes, and what to change ──
@@ -3644,7 +3715,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       models: [...new Set(this.linkedTraces(c.id).flatMap((t) => JSON.parse(t.models ?? "[]") as string[]))],
     }));
     const failures = this.sql.exec("SELECT change_id, data FROM events WHERE type = 'checks.failed' AND ts >= ?", from).toArray().map((e) => ({ change: e.change_id as number, output: String(JSON.parse(e.data as string)?.output ?? "") }));
-    return { days, ...factoryReport(from, to, traces, changes, failures) };
+    // Turbo landings and how their reviews after landing went.
+    return { days, ...factoryReport(from, to, traces, changes, failures), turbo: afterReviewCounts(this, from) };
   }
 
   /** A few sentences at the top of a report, from its own findings and rows. One model call; null when no model or nothing to say. */
@@ -5441,6 +5513,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
       } else if (t.status !== "open" && age > 10 * 60_000 && !t.reviewers.some((r) => r.status === "reviewing")) {
         items.push({ ...base, reason: `review requested from ${t.reviewers.map((r) => r.name).join(", ")}, no answer`, next: "It waits on the reviewers who were asked." });
       }
+    }
+    // Turbo landings nobody has reviewed after landing, an hour on. A person is asked only when no agent could take it.
+    const reviewerAround = this.reviewAgent.enabled || this.sql.exec("SELECT 1 FROM agents WHERE role != 'human' AND id NOT IN (?, ?) AND last_seen > ? LIMIT 1", DELEGATE_ID, REVIEW_AGENT_ID, now - PRESENT_MS).toArray().length > 0;
+    for (const r of afterReviewStuckRows(this, now)) {
+      if (listedChanges.has(r.change)) continue;
+      const base = { kind: "stuck", reason: "landed in Turbo, not reviewed after", detail: `#${r.change} ${r.title}`, agent: r.agent, change: r.change, since: r.since };
+      items.push(reviewerAround ? { ...base, next: "Agents and the review agent were asked to review it after landing. You can review it yourself: approve to clear it, or ask for changes to open a revert." }
+        : { ...base, action: "review", forYou: true, todo: "No agent is around to review it: review it yourself. Approve to clear it, or ask for changes to open a revert." });
     }
     // Directives agents haven't acknowledged: shown with who hasn't, once those agents have had time to see them.
     const byId = new Map(agents.map((a) => [a.id, a]));

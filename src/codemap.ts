@@ -318,7 +318,7 @@ function enclosing(f: MapFile, line: number): MapSymbol | undefined {
 
 const RESOLVED = (h: EdgeHow) => h === "import" || h === "same-file";
 const at = (d: Def) => `${d.path}:${d.line}`;
-export const CALLER_SITES = 60, CALLER_FILES = 25, SITES_PER_FILE = 10, CALLEES = 40, AFFECTED = 30;
+export const CALLER_SITES = 50, CALLER_FILES = 20, SITES_PER_FILE = 10, CALLEES = 40, AFFECTED = 30, USED_IN = 12;
 
 /** Calls of a name, each with the declaration it reaches and the declaration it's made from. */
 function callsOf(ix: Index, name: string) {
@@ -332,7 +332,7 @@ function callsOf(ix: Index, name: string) {
 
 /**
  * Where a symbol is declared; who calls it (by file, with the calling declaration and line, each edge
- * tagged with how it was resolved); what it calls; the files that mention it without calling it; and,
+ * tagged with how it was resolved); what it calls; every other file that mentions it; and,
  * with affected, the callers of its callers. Capped, with counts, to stay small for hub symbols.
  */
 export function findSymbol(map: CodeMap, name: string, opts: { affected?: boolean } = {}) {
@@ -382,9 +382,8 @@ export function findSymbol(map: CodeMap, name: string, opts: { affected?: boolea
   }
   callees.sort((a, b) => Number(RESOLVED(b.how)) - Number(RESOLVED(a.how)));
 
-  // Files that mention it without calling it: types, references, re-exports.
-  const callerPaths = new Set(calls.map((c) => c.file.path));
-  const usedIn = map.files.filter((f) => !defPaths.has(f.path) && !callerPaths.has(f.path) && f.words.includes(name)).map((f) => ({ path: f.path, imports: f.imports.filter((i) => defPaths.has(i)) }));
+  // Every other file that mentions it (callers included), the ones importing its definition first.
+  const usedIn = map.files.filter((f) => !defPaths.has(f.path) && f.words.includes(name)).map((f) => ({ path: f.path, imports: f.imports.filter((i) => defPaths.has(i)) }));
   usedIn.sort((a, b) => b.imports.length - a.imports.length || a.path.localeCompare(b.path));
 
   // Affected: callers of the calling declarations, one level up, skipping ambiguous edges.
@@ -408,7 +407,7 @@ export function findSymbol(map: CodeMap, name: string, opts: { affected?: boolea
     name, defs,
     callers, callSites: calls.length, callerFiles: groups.size, ...(calls.length > listed ? { moreCallSites: calls.length - listed } : {}),
     callees: callees.slice(0, CALLEES), ...(callees.length > CALLEES ? { moreCallees: callees.length - CALLEES } : {}), ...(external ? { externalCalls: external } : {}),
-    usedIn: usedIn.slice(0, 20), moreUses: Math.max(0, usedIn.length - 20),
+    usedIn: usedIn.slice(0, USED_IN), moreUses: Math.max(0, usedIn.length - USED_IN),
     ...(affected ? { affected, ...(moreAffected ? { moreAffected } : {}) } : {}),
   };
 }

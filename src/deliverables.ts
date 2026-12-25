@@ -236,3 +236,59 @@ export function withInlineCsp(html: string): string {
   }
   return `${meta}${html}`;
 }
+
+// ── memory promotion: what a person's approval can leave for the agents who come after ──
+
+export const NOTE_KINDS = ["fact", "gotcha", "convention", "howto"] as const;
+export type NoteKind = (typeof NOTE_KINDS)[number];
+
+/** A note holds one statement (see remember); a decision text is kept to the same size. */
+export const PROMOTE_TEXT_LIMIT = 2000;
+
+export type PromoteTo =
+  | { kind: "note"; noteKind: NoteKind; text: string; paths: string[] }
+  | { kind: "decision"; question: string; decision: string; paths: string[] };
+
+/** The text a promotion falls back to: the deliverable's title, then the start of its body. */
+export function promoteDefaultText(d: { title: string; body: string }): string {
+  const title = d.title.trim();
+  const body = d.body.replace(/\s+/g, " ").trim();
+  const room = PROMOTE_TEXT_LIMIT - title.length - 2;
+  if (!body || room < 40) return title.slice(0, PROMOTE_TEXT_LIMIT);
+  return `${title}: ${body.length > room ? `${body.slice(0, room - 1).trimEnd()}…` : body}`;
+}
+
+/**
+ * Read review_deliverable's optional promoteTo. On approval a person can keep what the deliverable
+ * settled as a note (kind "note", with noteKind fact/gotcha/convention/howto) or a decision agents
+ * follow (kind "decision"). Text defaults to the deliverable's title and the start of its body.
+ * Returns null when nothing is to be promoted.
+ */
+export function parsePromoteTo(raw: unknown, d: { title: string; body: string }): PromoteTo | null {
+  if (raw === undefined || raw === null || raw === false || raw === "") return null;
+  const input: Record<string, unknown> = typeof raw === "string" ? { kind: raw } : raw as Record<string, unknown>;
+  if (typeof input !== "object" || Array.isArray(input)) {
+    throw new DeliverableValidationError("promoteTo must be an object like {\"kind\": \"note\"} or {\"kind\": \"decision\"}");
+  }
+  const kind = String(input.kind ?? "").trim().toLowerCase();
+  if (kind !== "note" && kind !== "decision") throw new DeliverableValidationError("promoteTo.kind must be 'note' or 'decision'");
+  const paths: string[] = [];
+  if (input.paths !== undefined && input.paths !== null) {
+    if (!Array.isArray(input.paths) || input.paths.some((p) => typeof p !== "string")) {
+      throw new DeliverableValidationError("promoteTo.paths must be a list of path patterns");
+    }
+    if (input.paths.length > 50) throw new DeliverableValidationError("promoteTo.paths takes at most 50 patterns");
+    for (const p of input.paths as string[]) if (p.trim()) paths.push(p.trim());
+  }
+  const given = typeof input.text === "string" ? input.text.trim() : "";
+  const text = given || promoteDefaultText(d);
+  if (text.length > PROMOTE_TEXT_LIMIT) throw new DeliverableValidationError(`promoteTo.text exceeds ${PROMOTE_TEXT_LIMIT} characters; keep it to one statement`);
+  if (kind === "note") {
+    const nk = input.noteKind === undefined || input.noteKind === null || input.noteKind === "" ? "fact" : String(input.noteKind).trim().toLowerCase();
+    if (!(NOTE_KINDS as readonly string[]).includes(nk)) throw new DeliverableValidationError(`promoteTo.noteKind must be one of ${NOTE_KINDS.join(", ")}`);
+    return { kind: "note", noteKind: nk as NoteKind, text, paths };
+  }
+  const q = typeof input.question === "string" ? input.question.trim() : "";
+  if (q.length > PROMOTE_TEXT_LIMIT) throw new DeliverableValidationError(`promoteTo.question exceeds ${PROMOTE_TEXT_LIMIT} characters`);
+  return { kind: "decision", question: q || d.title.trim(), decision: text, paths };
+}

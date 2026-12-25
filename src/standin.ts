@@ -11,6 +11,7 @@ export const SCOPES = {
   decide: "Rule disputes, pick contest winners, record and retire decisions",
   steer: "Send directives, pause and resume agents, assign, create and prioritize tasks",
   freeze: "Freeze and unfreeze main",
+  approve_deliverables: "Approve deliverables (non-code work) or send them back with feedback, marking tasks done",
 } as const;
 export type Scope = keyof typeof SCOPES;
 export const isScope = (s: string): s is Scope => s in SCOPES;
@@ -19,7 +20,7 @@ export const isScope = (s: string): s is Scope => s in SCOPES;
  * The scope a stand-in needs for a route, "watch" for what any stand-in may
  * do, or null for routes no stand-in may use.
  */
-export function scopeFor(method: string, [a, b, c, d]: (string | undefined)[]): Scope | "watch" | null {
+export function scopeFor(method: string, [a, b, c, d, ...rest]: (string | undefined)[]): Scope | "watch" | null {
   if (a === "me" && !b) return "watch";
   if (a === "attention") return "watch";
   if (a === "standins" && b === "me") return "watch";
@@ -40,6 +41,8 @@ export function scopeFor(method: string, [a, b, c, d]: (string | undefined)[]): 
   if (a === "teams" && method !== "GET") return "steer";
   if (a === "tasks" && b && c === "team") return "steer";
   if (a === "freeze" || a === "unfreeze") return "freeze";
+  // Approving a deliverable marks its task done for good, so it has its own right, off unless the person grants it.
+  if (a === "tasks" && b && c === "deliverables" && method === "POST" && (d === "review" || (d && rest[0] === "review"))) return "approve_deliverables";
   return null;
 }
 
@@ -76,7 +79,22 @@ export function itemText(i: any, name: (id: string | null) => string | null): st
 
 /** Which scope would let a stand-in act on an item itself, if any. */
 export function itemScope(i: any): Scope | null {
-  return i.kind === "question" ? "answer" : i.kind === "dispute" || i.kind === "contest" ? "decide" : ["approval", "brief", "review"].includes(i.kind) ? "review" : null;
+  return i.kind === "question" ? "answer" : i.kind === "dispute" || i.kind === "contest" ? "decide" : ["approval", "brief", "review"].includes(i.kind) ? "review" : i.kind === "deliverable" ? "approve_deliverables" : null;
+}
+
+/**
+ * A deliverable a person sent back, as a stand-in hears it: not something its person has to do,
+ * but word that the work they asked an agent for is going round again. Sent once, to the stand-ins
+ * of the person the agent works for.
+ */
+export function revisionNotice(n: { task: number; title: string; revision: number; agent: string; reviewer: string; feedback: string; at: number }, name: (id: string | null) => string | null, url: string) {
+  const fb = n.feedback.replace(/\s+/g, " ").trim();
+  const key = `deliverable_returned:${n.task}:${n.revision}`;
+  return {
+    key, id: shortKey(key), kind: "deliverable_returned", since: n.at, url, new: true, youCan: null,
+    text: `${name(n.reviewer) ?? "A person"} sent task #${n.task} "${n.title}" (revision ${n.revision}) back to ${name(n.agent) ?? "its agent"}: ${fb.length > 280 ? `${fb.slice(0, 279)}…` : fb}`,
+    detail: { kind: "deliverable_returned", task: n.task, title: n.title, revision: n.revision, agent: n.agent, reviewer: n.reviewer, feedback: n.feedback, since: n.at },
+  };
 }
 
 /** Hex HMAC-SHA256 of a webhook body, sent as x-loom-signature: sha256=<hex>. */
@@ -144,6 +162,7 @@ Use the channels you already have for ${who ?? "them"} (Slack, email, a text). M
 
 - **Questions** (\`question\`) first, most agents blocked first. Quote the question, who asks, and the default with its deadline: if nobody answers by then, the agents go ahead with it.
 - **Disputes** and **changes that need a person** (\`approval\`, \`brief\`, \`review\`) next, with the link.
+- **Deliverables** (\`deliverable\`): non-code work an agent handed in (a report, a spec, an audit). Say what it is, who sent it, the revision, and the link. A \`deliverable_returned\` item is only news: a person sent their agent's work back, and the agent is revising it.
 - **Tasks** (\`task\`) someone gave ${who ?? "them"}: what it is, who filed it, and the link. Skip ones whose \`detail.person\` is someone else. The item goes away once they take the task.
 - **Stuck** work last. Batch these into one message; they rarely need the person in the next hour.
 - Tell them each item once (remember the keys you sent). Don't repeat an item because the feed shows it again.
@@ -160,6 +179,7 @@ Act only when your key has the scope **and** the answer is clearly theirs: they 
 - **decide**: \`POST ${api}/disputes/<thread>/rule {"for": "<agent id>", "note": "..."}\`; \`POST ${api}/decisions {"question", "decision", "paths"}\` records a rule agents will follow.
 - **steer**: \`POST ${api}/directives {"to": "<agent>", "body": "..."}\`, \`POST ${api}/agents/<id>/pause {"reason"}\`, \`POST ${api}/tasks {"title", "description", "assignee": "<agent or person, or leave out for anyone>"}\` files a task, \`POST ${api}/tasks/<id>/assign {"agent"}\` hands one over.
 - **freeze**: \`POST ${api}/freeze {"reason"}\` stops main moving. Use it only when they say so, or when they gave you a rule for it.
+- **approve_deliverables**: \`GET ${api}/tasks/<id>/deliverables\` (read \`latest\`), then \`POST ${api}/tasks/<id>/deliverables/<revision>/review {"verdict": "approved" | "revision_requested", "feedback": "..."}\`. Approving marks the task done for good. Add \`"promoteTo": {"kind": "note" | "decision"}\` only when they ask to keep what it settled for the agents who come after.
 
 A 403 means your key doesn't have that right. Tell them and send the link; don't look for another way in.
 

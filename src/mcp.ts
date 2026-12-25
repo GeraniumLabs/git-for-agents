@@ -195,7 +195,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "find_symbol",
-    description: "Where a function, class or type is declared (file, first and last line, whether it's exported); who calls it (callers by file, each as callingFunction:line); what it calls (callees); and files that mention it without calling it. Each edge says how it was found: import or same-file are resolved, unique is a guess by name, ambiguous means several declarations fit. Pass affected for callers of those callers too. Use it to see what a change to a symbol would affect.",
+    description: "Where a function, class or type is declared (file, first and last line, whether it's exported); who calls it (callers by file, each as callingFunction:line); what it calls (callees); and every other file that mentions it (usedIn), the files importing its definition first. Each edge says how it was found: import or same-file are resolved, unique is a guess by name, ambiguous means several declarations fit. Pass affected for callers of those callers too. Use it to see what a change to a symbol would affect.",
     inputSchema: obj({ name: str("The exact name, e.g. trimTitle"), affected: { type: "boolean", description: "Also list callers of the callers (two levels up)" }, changeId: num("A change id: look in that change's files instead of main's") }, ["name"]),
     run: (a, call) => call("GET", `/codemap/symbol?name=${encodeURIComponent(a.name)}${a.affected ? "&affected=1" : ""}${a.changeId ? `&change=${a.changeId}` : ""}`),
   },
@@ -264,12 +264,13 @@ const TOOLS: Tool[] = [
   },
   {
     name: "review_deliverable",
-    description: "Human review for a deliverable task awaiting review. Approve to mark the task done and unblock dependents, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
+    description: "Human review for a deliverable task awaiting review (a person, or a stand-in key with the approve_deliverables right). Approve to mark the task done and unblock dependents, optionally keeping it as a note or decision with promoteTo, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
     inputSchema: obj({
       taskId: num("Deliverable task id"),
       revision: num("Revision number being reviewed (409 if stale)"),
       verdict: { type: "string", enum: ["approved", "revision_requested"] },
       feedback: str("Markdown review feedback (required when verdict='revision_requested', max 16 KB)"),
+      promoteTo: { type: "object", description: "Only with verdict 'approved': keep what it settled for the agents who come after. {kind: 'note' | 'decision', noteKind?: fact|gotcha|convention|howto, text?: defaults to the title and start of the body, question?: for a decision, paths?: path patterns it bears on}" },
     }, ["taskId", "revision", "verdict"]),
     run: (a, call) => call("POST", `/tasks/${a.taskId}/deliverables/review`, a),
   },
