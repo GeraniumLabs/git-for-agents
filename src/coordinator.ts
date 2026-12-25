@@ -48,6 +48,7 @@ import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readMod
 import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents, type Landed, type Staged } from "./coordinator/merge";
 import { endFlow, flowAfter, flowChecks, flowFold, flowIds, flowLand, flowsOn, startFlow, watchFlow } from "./coordinator/mergeflow";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
+import { afterReviewCounts, afterReviewRow, afterReviewStuckRows } from "./coordinator/afterreview";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
@@ -431,6 +432,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
         agent_id TEXT, path TEXT, symbol TEXT, kind TEXT, n INTEGER, last_at INTEGER,
         PRIMARY KEY (agent_id, path, symbol, kind));
       CREATE INDEX IF NOT EXISTS familiarity_path ON familiarity (path);
+      CREATE TABLE IF NOT EXISTS after_reviews (
+        change_id INTEGER PRIMARY KEY, status TEXT NOT NULL DEFAULT 'open', opened_at INTEGER NOT NULL,
+        reviewer TEXT, verdict TEXT, body TEXT, closed_at INTEGER, revert_change INTEGER, error TEXT);
       CREATE TABLE IF NOT EXISTS review_requests (
         change_id INTEGER, reviewer TEXT, requested_by TEXT, reason TEXT, status TEXT, created_at INTEGER, done_at INTEGER,
         PRIMARY KEY (change_id, reviewer));
@@ -2453,7 +2457,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const text = patch ? await patch.text() : "";
     return {
       ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
-      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, evals: this.changeEvals(id), preview: await previewView(this, id),
+      reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, afterReview: afterReviewRow(this, id), evals: this.changeEvals(id), preview: await previewView(this, id),
       patch: text, context: ctx ? await ctx.json() : null,
       threads: reviewThreads(this, id), brief: briefFor(this, ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
       traceCount: traceCount(this, id),
@@ -3644,7 +3648,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       models: [...new Set(this.linkedTraces(c.id).flatMap((t) => JSON.parse(t.models ?? "[]") as string[]))],
     }));
     const failures = this.sql.exec("SELECT change_id, data FROM events WHERE type = 'checks.failed' AND ts >= ?", from).toArray().map((e) => ({ change: e.change_id as number, output: String(JSON.parse(e.data as string)?.output ?? "") }));
-    return { days, ...factoryReport(from, to, traces, changes, failures) };
+    // Turbo landings and how their reviews after landing went.
+    return { days, ...factoryReport(from, to, traces, changes, failures), turbo: afterReviewCounts(this, from) };
   }
 
   /** A few sentences at the top of a report, from its own findings and rows. One model call; null when no model or nothing to say. */
@@ -5441,6 +5446,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
       } else if (t.status !== "open" && age > 10 * 60_000 && !t.reviewers.some((r) => r.status === "reviewing")) {
         items.push({ ...base, reason: `review requested from ${t.reviewers.map((r) => r.name).join(", ")}, no answer`, next: "It waits on the reviewers who were asked." });
       }
+    }
+    // Turbo landings nobody has reviewed after landing, an hour on. A person is asked only when no agent could take it.
+    const reviewerAround = this.reviewAgent.enabled || this.sql.exec("SELECT 1 FROM agents WHERE role != 'human' AND id NOT IN (?, ?) AND last_seen > ? LIMIT 1", DELEGATE_ID, REVIEW_AGENT_ID, now - PRESENT_MS).toArray().length > 0;
+    for (const r of afterReviewStuckRows(this, now)) {
+      if (listedChanges.has(r.change)) continue;
+      const base = { kind: "stuck", reason: "landed in Turbo, not reviewed after", detail: `#${r.change} ${r.title}`, agent: r.agent, change: r.change, since: r.since };
+      items.push(reviewerAround ? { ...base, next: "Agents and the review agent were asked to review it after landing. You can review it yourself: approve to clear it, or ask for changes to open a revert." }
+        : { ...base, action: "review", forYou: true, todo: "No agent is around to review it: review it yourself. Approve to clear it, or ask for changes to open a revert." });
     }
     // Directives agents haven't acknowledged: shown with who hasn't, once those agents have had time to see them.
     const byId = new Map(agents.map((a) => [a.id, a]));

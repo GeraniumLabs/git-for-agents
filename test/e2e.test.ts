@@ -3805,3 +3805,56 @@ test("review modes: Cautious needs a person on every change, Turbo lands on gree
   const audit = (await admin.events(0, 0)).events.filter((e: any) => e.type === "settings.changed" && e.data.changes?.some((x: any) => x.setting === "reviewMode"));
   assert.ok(audit.length >= 4);
 });
+
+test("Turbo review after landing: a Turbo landing opens a review, an approval clears it, an objection opens a held revert", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const name = project("e2e-turbo-after");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "turbo after", requiredApprovals: 1, files: { "src/a.js": "a\n", "src/b.js": "b\n" } });
+  await admin.req("POST", "/settings", { checks: { command: "true" }, reviewMode: { mode: "turbo", minutes: 60 } });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const bo = admin.as((await admin.addAgent("bo", "builder")).key);
+  const until = async (id: number, ok: (c: any) => boolean) => {
+    for (let i = 0; i < 60; i++) { const c = await admin.change(id); if (ok(c)) return c; await new Promise((r) => setTimeout(r, 500)); }
+    return admin.change(id);
+  };
+  const land = async (title: string, files: Record<string, string>) => {
+    const t = await ada.createTask(title, "");
+    const ws = (await ada.claim(t.id)).workspace.name;
+    await ada.intent(t.id, Object.keys(files), title);
+    await ada.write(ws, files, title);
+    const c = await ada.submit(t.id, title, "", { plan: [title] });
+    return until(c.id, (x) => x.status === "merged" && !!x.afterReview);
+  };
+
+  const good = await land("Good", { "src/a.js": "a2\n" });
+  assert.equal(good.status, "merged", "Turbo lands on green checks");
+  assert.equal(good.afterReview?.status, "open", "and opens a review after landing");
+  const asked = (await admin.events(0, 0)).events.find((e: any) => e.type === "review.requested" && e.change_id === good.id && e.data.afterLanding);
+  assert.ok(asked, "review.requested goes out with afterLanding");
+  await assert.rejects(ada.review(good.id, "approve", "mine"), /own change/);
+  const ok = await bo.review(good.id, "approve", "read it, fine");
+  assert.equal(ok.afterReview.status, "approved");
+  assert.equal((await admin.change(good.id)).afterReview.status, "approved", "an approval clears it");
+  await assert.rejects(bo.review(good.id, "approve", "again"), /409/);
+
+  const bad = await land("Bad", { "src/b.js": "oops\n" });
+  const no = await bo.review(bad.id, "request_changes", "this breaks b");
+  assert.equal(no.afterReview.status, "reverting");
+  assert.ok(no.afterReview.revert, "an objection opens a revert");
+  const revert = await admin.change(no.afterReview.revert);
+  assert.equal(revert.reverts, bad.id);
+  assert.equal(revert.status, "review", "Turbo or not, Mergery's own revert waits for a person");
+  assert.equal(revert.approval.humanNeeded, true);
+  const needs = (await admin.events(0, 0)).events.find((e: any) => e.type === "approval.needs_human" && e.change_id === revert.id);
+  assert.match(needs.data.reason, /after it landed in Turbo/);
+
+  // Out of Turbo, nothing opens a review after landing.
+  await admin.req("POST", "/settings", { reviewMode: "auto", requiredApprovals: 0 });
+  const t = await ada.createTask("Calm", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.intent(t.id, ["src/a.js"], "calm");
+  await ada.write(ws, { "src/a.js": "a3\n" }, "calm");
+  const calm = await until((await ada.submit(t.id, "Calm", "", { plan: ["calm"] })).id, (x) => x.status === "merged");
+  assert.equal(calm.afterReview, null);
+});
