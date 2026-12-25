@@ -12,7 +12,7 @@ import { makeStore, type RepoStore } from "./store";
 import { contextBucket, isJurisdiction, PLACEMENTS, type Jurisdiction, type Placement } from "./residency";
 import { unsubscribe } from "./events";
 import type { Env } from "./env";
-import { DEFAULT_DELEGATE, decideApproval, decideDispute, decideFlagged, decideQuestion, normalizeOptions, type DelegateConfig, type Judge, type ProjectContext } from "./delegate";
+import { DEFAULT_DELEGATE, decideApproval, decideDispute, decideFlagged, decideQuestion, type DelegateConfig, type Judge, type ProjectContext } from "./delegate";
 import { PRESENT_MS, sameQuestion, similarity, type Decision } from "./memory";
 import { GONE_MS, RELEASE_MS, byName, nextRelease, releaseNow, type Holding } from "./presence";
 import { symbolsTouched } from "./familiarity";
@@ -24,9 +24,8 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { checkSize } from "./attachments";
-import { gunzip, gzip, redact, traceKeys, traceLimits } from "./traces";
+import { redact, traceKeys, traceLimits } from "./traces";
 import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
-import { searchWords } from "./search";
 import { needsPerson } from "./notify";
 import { foldReviewAsks, type ReviewAskRow } from "./reviewasks";
 import { MAX_FILE_BYTES, findSymbol, mapView, searchMap, type CodeMap } from "./codemap";
@@ -45,14 +44,16 @@ import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parseTaskK
 import { filterStackUndeclared, validateBaseChange } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
-import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readModeSetting, type ModeSetting, type ReviewMode } from "./reviewmode";
+import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readModeSetting, type ModeSetting } from "./reviewmode";
 import { enqueue, mergeBatch, reconcileMerging, sync, unblockDependents, type Landed, type Staged } from "./coordinator/merge";
 import { endFlow, flowAfter, flowChecks, flowFold, flowIds, flowLand, flowsOn, startFlow, watchFlow } from "./coordinator/mergeflow";
 import { createTag, deleteTag, exportMain, listTags, mirrorCatchUp, removeMirror, setMirror, tagDraft } from "./coordinator/mirror";
 import { bisectView, checkCommit, checkSecretsView, checkWorkspace, lastBisect, personApproves, removeCheckSecret, revertChange, revertOf, saveCheckSecret, startBisect } from "./coordinator/checks";
 import { previewView, queuePreview, requestPreview, servePreview, setPreview } from "./coordinator/previews";
 import { aliveAt, CHATTER, DELEGATE_ID, DIRECTIVE_TTL, explanationsOf, HttpError, json, LIVE_TRACE, MERGE_IDENTITY, MERGE_STALL_MS, parseLimits, randomId, REVIEW_AGENT_ID, sha256, since, TRACE_LOG_PLACES, type Priority } from "./coordinator/shared";
-import { actingLeadOf, addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertLeads, assignTeamTask, closeTeam, createTeam, escalatable, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, questionTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { addTeamHandoff, addTeamMember, approveTeamBundle, assertActive, assertLeads, assignTeamTask, closeTeam, createTeam, getTeamBudget, getTeamStaffing, joinTeam, leaveTeam, listTeamHandoffs, listTeams, onTeam, resumeTeam, setMemberTags, setTaskTeam, setTeamBudget, setTeamLead, setTeamStaffing, sweepTeamHealth, sweepTeamStaffing, teamBundle, teamMates, teamParam, teamRow, teamView, tellTeam, voterTeams } from "./coordinator/teams";
+import { activity, profile, search } from "./coordinator/activity";
+import { answer, answerGroup, openThread, post, reopenThread, resolveThread, thread, threads } from "./coordinator/threads";
 import { assertCanReadTraces, attach, canReadTraces, attachmentRow, attachmentView, attachmentsWhere, changeIntent, changeIntentOtlp, flushOtlpFor, linkStreamedTraces, listAttachments, listTraces, otelEnv, receiveOtlp, removeAttachment, removeTrace, serveAttachment, serveTrace, setTraceSettings, streamsTraces, traceCount, traceDetail, traceOtlp, traceRow, traceSteps, traceUploadLink, traceVersions, unexplainedHint, uploadByLink, uploadTrace, verifyTrace } from "./coordinator/traces";
 import { addMember, addPerson, assertAgentRoom, createJoinCode, join, joinByInvite, joinCodes, liveJoinCode, members, removeMember, revokeJoinCode, rotateKey } from "./coordinator/people";
 import { checkDifficulty, checkPriority, claim, declareIntent, releaseIntent, releaseTask, setDependencies, setDifficulty, setPriority, taskIds } from "./coordinator/tasks";
@@ -1488,10 +1489,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "teams" && b && c === "review-mode") return json(this.reviewModeView(Number(b)));
       if (a === "teams" && b && !c) return json(teamView(this, Number(b)));
       if (a === "teams" && b && c === "bundle" && !d) return json(teamBundle(this, Number(b)));
-      if (a === "search") return json(this.search(url.searchParams));
+      if (a === "search") return json(search(this, url.searchParams));
       if (a === "area") return json(this.area(url.searchParams.get("path") ?? ""));
-      if (a === "agents" && b && c === "trust") return json(this.trustOf(this.profile(b).agent.id));
-      if (a === "agents" && b && c !== "limits") return json(this.profile(b));
+      if (a === "agents" && b && c === "trust") return json(this.trustOf(profile(this, b).agent.id));
+      if (a === "agents" && b && c !== "limits") return json(profile(this, b));
       if (a === "events" && !b) return json(await events(this, Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("wait") ?? 0), url.searchParams.get("agent"), url.searchParams.get("mine") === "1"));
       if (a === "tasks" && !b) return json(listTasks(this, url.searchParams));
       if (a === "changes" && !b) return json(listChanges(this, url.searchParams, await this.viewer(req)));
@@ -1506,7 +1507,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "changes" && b && c !== "intent") return json(await this.changeDetail(Number(b)));
       if (a === "review-tasks") return json(reviewTasks(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : undefined));
       if (a === "reviews") return json(await reviewQueue(this, url.searchParams.get("for") ? this.resolveAgent(url.searchParams.get("for")!) : null));
-      if (a === "activity") return json(this.activity(url.searchParams.get("agent"), url.searchParams.get("range")));
+      if (a === "activity") return json(activity(this, url.searchParams.get("agent"), url.searchParams.get("range")));
       if (a === "usage" && b === "tools") return json(this.toolUsage.summary(Number(url.searchParams.get("days") ?? 30) || 30));
       if (a === "files") return this.metered(req, a, b, url.searchParams, await readFiles(this, url.searchParams));
       if (a === "codemap") {
@@ -1532,8 +1533,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (a === "delegate" && b === "context") return json(this.projectContext());
       if (a === "delegate") return json(this.delegateConfig);
       if (a === "members") return json(members(this));
-      if (a === "threads" && b) return json(this.thread(Number(b)));
-      if (a === "threads") return json(this.threads(url.searchParams));
+      if (a === "threads" && b) return json(thread(this, Number(b)));
+      if (a === "threads") return json(threads(this, url.searchParams));
       if (a === "decisions") { await this.trustFresh(); return json(this.withTrust("decision", this.listDecisions(url.searchParams))); }
       if (a === "tags" && b === "draft") return json(tagDraft(this, url.searchParams.get("version")));
       if (a === "tags" && !b) return json(listTags(this));
@@ -1654,7 +1655,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (m === "POST") return json(setEmail(this, actor, body.email));
     }
     if (a === "agents" && b && c === "limits") {
-      const target = this.profile(b).agent;
+      const target = profile(this, b).agent;
       if (m === "GET") { if (!actor.owner && actor.id !== target.id) throw new HttpError(403, "only owners and the agent itself see its limits"); return json(limitsView(this, target.id)); }
       ownerOnly("set an agent's limits");
       return json(setAgentLimits(this, actor, target.id, body));
@@ -1675,11 +1676,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     if (a === "agents" && b && c === "human" && m === "POST") {
       ownerOnly("say whose agent this is");
-      return json(this.setAgentHuman(actor, this.profile(b).agent.id, body.login ?? body.human ?? null));
+      return json(this.setAgentHuman(actor, profile(this, b).agent.id, body.login ?? body.human ?? null));
     }
     if (a === "agents" && b && c === "key" && m === "POST") {
       ownerOnly("replace another agent's key");
-      return json(await rotateKey(this, actor, this.profile(b).agent.id));
+      return json(await rotateKey(this, actor, profile(this, b).agent.id));
     }
     if (a === "agents" && !b && m === "POST") {
       ownerOnly("add agents");
@@ -1907,7 +1908,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "tasks" && b && c === "sync") return json(await sync(this, actor, { taskId: Number(b) }, body.resolutions));
     if (a === "messages" && m === "POST") return json(message(this, actor, body));
     if (a === "threads" && !b && m === "POST") {
-      const t = this.openThread(actor, body);
+      const t = openThread(this, actor, body);
       // Before anyone answers: what the humans already decided that may cover it.
       if (t.kind === "question" && t.to_agent === "humans") return json({ ...t, precedents: this.relevantDecisions(this.threadPaths(t), body.body, 5) });
       return json(t);
@@ -1915,16 +1916,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (a === "proposals" && !b && m === "POST") return json(this.propose(actor, body));
     if (a === "proposals" && b && c === "accept") return json(this.settle(actor, Number(b), true, body.body));
     if (a === "proposals" && b && c === "reject") return json(this.settle(actor, Number(b), false, body.body));
-    if (a === "threads" && b && c === "posts") return json(this.post(actor, Number(b), body.body));
+    if (a === "threads" && b && c === "posts") return json(post(this, actor, Number(b), body.body));
     if (a === "threads" && b && c === "resolve") {
-      const t = this.resolveThread(actor, Number(b), body.body);
+      const t = resolveThread(this, actor, Number(b), body.body);
       // The last open thread on an approved change lets it into the queue.
       if (t.kind === "review" && t.change_id) await this.maybeEnqueue(t.change_id as number);
-      return json(this.thread(Number(b)));
+      return json(thread(this, Number(b)));
     }
-    if (a === "threads" && b && c === "reopen") return json(this.reopenThread(actor, Number(b), body.body));
+    if (a === "threads" && b && c === "reopen") return json(reopenThread(this, actor, Number(b), body.body));
     if (a === "consults" && !b && m === "POST") return json(this.consult(actor, body));
-    if (a === "questions" && b === "answer" && m === "POST") return json(this.answerGroup(actor, body.threads ?? [], body.body, !!body.goAhead));
+    if (a === "questions" && b === "answer" && m === "POST") return json(answerGroup(this, actor, body.threads ?? [], body.body, !!body.goAhead));
     if (a === "disputes" && !b && m === "POST") return json(this.openDispute(actor, body));
     if (a === "disputes" && b && c === "position") return json(this.statePosition(actor, Number(b), body.position));
     if (a === "contests" && b && c === "votes" && m === "POST") return json(await this.vote(actor, Number(b), body));
@@ -2596,7 +2597,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** A person-readable track record and the weight it earns. */
-  private trustOf(agent: string) {
+  trustOf(agent: string) {
     const record = this.trackRecord(agent);
     return { ...trust(record), record };
   }
@@ -4622,7 +4623,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("UPDATE agents SET last_seen = ? WHERE id = ?", Date.now(), DELEGATE_ID);
 
     if (e.type === "question.asked" && e.data.audience === "humans") {
-      const t = this.thread(e.data.thread);
+      const t = thread(this, e.data.thread);
       if (t.status !== "open") return;
       const task = t.task_id ? this.task(t.task_id) : null;
       const v = await decideQuestion(cfg, {
@@ -4632,11 +4633,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
         precedents: this.relevantDecisions(this.threadPaths(t), e.data.body),
         project: this.projectContext(),
       }, await this.judge());
-      if (this.thread(t.id).status !== "open") return; // a human got there first
+      if (thread(this, t.id).status !== "open") return; // a human got there first
       if (v.act) {
         // House rules and precedents are already on record; a fresh pick by the model becomes a decision.
         this.citing = true;
-        try { this.post(deputy, t.id, v.answer); } finally { this.citing = false; }
+        try { post(this, deputy, t.id, v.answer); } finally { this.citing = false; }
         if (v.via === "model" && v.option) {
           const meaning = t.options?.[v.option];
           this.recordDecision("answer", deputy, { question: e.data.body, decision: meaning && meaning !== v.option ? `${v.option}: ${meaning}` : v.option, paths: this.threadPaths(t), task: t.task_id, change: t.change_id, thread: t.id });
@@ -4647,7 +4648,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
 
     if (e.type === "dispute.ready") {
-      const t = this.thread(e.data.thread);
+      const t = thread(this, e.data.thread);
       if (t.status !== "open") return;
       const terms = JSON.parse(t.terms);
       const names: Record<string, string> = Object.fromEntries(terms.parties.map((p: string) => [this.agentName(p) ?? p, p]));
@@ -4659,7 +4660,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         precedents: this.relevantDecisions(this.threadPaths(t), terms.question),
         project: this.projectContext(),
       }, await this.judge());
-      if (this.thread(t.id).status !== "open") return;
+      if (thread(this, t.id).status !== "open") return;
       if (v.act && v.option && names[v.option]) {
         this.ruleDispute(deputy, t.id, names[v.option], v.answer);
         this.emit("delegate.decided", { actor: DELEGATE_ID, task: t.task_id, change: terms.changeId, data: { thread: t.id, kind: "dispute", via: v.via, model: v.act ? v.model ?? null : null, decision: `Ruled for ${v.option}. ${v.answer}`, scores: v.scores ?? null } });
@@ -4815,7 +4816,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (this.escalated.has(key)) return;
     this.escalated.add(key);
     if (threadId) this.sql.exec("UPDATE threads SET escalated = ? WHERE id = ?", reason, threadId);
-    this.emit("delegate.escalated", { actor: DELEGATE_ID, task: taskId, change: changeId, data: { thread: threadId, kind: threadId ? this.thread(threadId).kind : kind, reason, scores: scores ?? null } });
+    this.emit("delegate.escalated", { actor: DELEGATE_ID, task: taskId, change: changeId, data: { thread: threadId, kind: threadId ? thread(this, threadId).kind : kind, reason, scores: scores ?? null } });
   }
 
   // ── stand-ins: a person's own agent, acting for them within limits ──────
@@ -5189,19 +5190,19 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const summary = body.kind === "split"
       ? `Split: task #${mine.id} keeps ${terms.mine.join(", ")}; task #${theirs.id} keeps ${terms.theirs.join(", ")}`
       : `Order: task #${terms.first === "me" ? mine.id : theirs.id} lands first, then #${terms.first === "me" ? theirs.id : mine.id}`;
-    const t = this.openThread(actor, { silent: true, kind: "discussion", taskId: body.taskId, title: summary, body: body.body ? `${summary}\n\n${body.body}` : summary, to: theirs.assignee ?? undefined });
+    const t = openThread(this, actor, { silent: true, kind: "discussion", taskId: body.taskId, title: summary, body: body.body ? `${summary}\n\n${body.body}` : summary, to: theirs.assignee ?? undefined });
     this.sql.exec("UPDATE threads SET kind = 'proposal', terms = ? WHERE id = ?", JSON.stringify(terms), t.id);
     this.emit("proposal.made", { actor: actor.id, to: theirs.assignee, task: body.taskId, data: { thread: t.id, summary, terms } });
-    return this.thread(t.id);
+    return thread(this, t.id);
   }
 
   private settle(actor: Agent, threadId: number, accept: boolean, text?: string) {
-    const t = this.thread(threadId);
+    const t = thread(this, threadId);
     if (t.kind !== "proposal" || t.status !== "open") throw new HttpError(409, "not an open proposal");
     const terms = JSON.parse(t.terms);
     const other = this.task(terms.theirTaskId);
     if (other.assignee !== actor.id && actor.role !== "human") throw new HttpError(403, "only the other task's agent (or a human) can answer this proposal");
-    if (text) this.post(actor, threadId, text);
+    if (text) post(this, actor, threadId, text);
     this.sql.exec("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?", accept ? "accepted" : "rejected", Date.now(), threadId);
     if (accept) {
       const now = Date.now();
@@ -5218,7 +5219,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       }
     }
     this.emit(accept ? "proposal.accepted" : "proposal.rejected", { actor: actor.id, to: t.created_by, task: terms.taskId, data: { thread: threadId, summary: t.title, reason: text ?? "" } });
-    return this.thread(threadId);
+    return thread(this, threadId);
   }
 
   // ── overview: what a person looks at, whether there are 5 agents or 1000 ──
@@ -5320,7 +5321,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         traces: this.sql.exec(`SELECT COUNT(*) AS n FROM traces WHERE ${LIVE_TRACE}`).one().n as number,
         traceKeys: this.sql.exec("SELECT COUNT(*) AS n FROM trace_keys WHERE revoked_at IS NULL").one().n as number,
       },
-      discussions: this.sql.exec("SELECT id FROM threads WHERE kind IN ('discussion','contract') AND status = 'open' ORDER BY updated_at DESC LIMIT 6").toArray().map((r) => this.thread(r.id as number)),
+      discussions: this.sql.exec("SELECT id FROM threads WHERE kind IN ('discussion','contract') AND status = 'open' ORDER BY updated_at DESC LIMIT 6").toArray().map((r) => thread(this, r.id as number)),
       notable: this.notable(agents.length),
       names: Object.fromEntries(this.sql.exec("SELECT id, name FROM agents WHERE id IN (SELECT DISTINCT actor FROM events WHERE seq > (SELECT COALESCE(MAX(seq), 0) - 400 FROM events) UNION SELECT DISTINCT to_agent FROM events WHERE seq > (SELECT COALESCE(MAX(seq), 0) - 400 FROM events)) OR role = 'human'").toArray().map((r) => [r.id, r.name])),
       lastSeq: (this.sql.exec("SELECT MAX(seq) AS s FROM events").one().s as number) ?? 0,
@@ -5346,7 +5347,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   attention(agents: ReturnType<ProjectCoordinator["agentStates"]>) {
     const now = Date.now();
     const items: any[] = [];
-    const open = this.sql.exec("SELECT id FROM threads WHERE status = 'open' AND kind IN ('question','dispute','proposal') ORDER BY created_at").toArray().map((r) => this.thread(r.id as number));
+    const open = this.sql.exec("SELECT id FROM threads WHERE status = 'open' AND kind IN ('question','dispute','proposal') ORDER BY created_at").toArray().map((r) => thread(this, r.id as number));
     // Similar questions are one card: agents ask the same thing in different words.
     const groups: any[] = [];
     for (const t of open.filter((t) => t.kind === "question" && t.to_agent === "humans")) {
@@ -5571,40 +5572,6 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Find agents, tasks, changes and files by name, title, path or number. */
-  private search(q: URLSearchParams) {
-    const text = (q.get("q") ?? "").trim();
-    const state = q.get("state");
-    const limit = Math.min(Number(q.get("limit") ?? 20), 200);
-    // instr, not LIKE: Durable Object SQLite refuses a LIKE pattern over 50 bytes, and a pasted path is longer.
-    const like = text.toLowerCase();
-    const num = Number(text.replace(/^#/, ""));
-    let agents = this.agentStates(
-      text ? "WHERE instr(lower(a.name), ?) > 0 OR instr(lower(a.id), ?) > 0 OR a.id IN (SELECT assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ?) OR a.id IN (SELECT agent_id FROM intents WHERE released_at IS NULL AND instr(lower(paths), ?) > 0) OR a.id IN (SELECT agent_id FROM changes WHERE id = ?)" : "",
-      ...(text ? [like, like, like, num || -1, like, num || -1] : []),
-    ).filter((a) => a.state !== "human" || !state);
-    // "present": every agent that isn't away, the ones a person might steer right now.
-    // A state's list matches the dashboard's count: one row per name, in its busiest state.
-    if (state) {
-      const records = new Map<string, number>();
-      for (const a of agents) if (a.state !== "human") records.set(a.name.trim().toLowerCase(), (records.get(a.name.trim().toLowerCase()) ?? 0) + 1);
-      agents = byName(agents).map((a) => ({ ...a, records: records.get(a.name.trim().toLowerCase()) ?? 1 }));
-    }
-    if (state === "present") agents = agents.filter((a) => a.state !== "human" && a.state !== "away" && a.state !== "gone");
-    else if (state) agents = agents.filter((a) => a.state === state);
-    agents.sort((a, b) => b.lastSeen - a.lastSeen);
-    const total = agents.length;
-    const tasks = text ? this.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE instr(lower(title), ?) > 0 OR id = ? ORDER BY updated_at DESC LIMIT 8", like, num || -1).toArray().map((t) => ({ ...t, assigneeName: this.agentName(t.assignee as string) })) : [];
-    const changes = text ? this.sql.exec("SELECT id, title, status, agent_id FROM changes WHERE instr(lower(title), ?) > 0 OR id = ? OR instr(lower(files), ?) > 0 ORDER BY updated_at DESC LIMIT 8", like, num || -1, like).toArray().map((c) => ({ ...c, agentName: this.agentName(c.agent_id as string) })) : [];
-    // Decisions and agent notes still in force, matched by every word that carries the query.
-    const words = text ? searchWords(text) : [];
-    const all = (expr: string) => words.map(() => `instr(lower(${expr}), ?) > 0`).join(" AND ");
-    const decisions = words.length ? this.decisionRows(`retired_at IS NULL AND ${all("coalesce(question, '') || ' ' || decision || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
-      .map((d: any) => ({ id: d.id, kind: d.kind, question: d.question, decision: d.decision, paths: d.paths, by: d.by, byName: d.byName, task: d.task_id, change: d.change_id, createdAt: d.created_at })) : [];
-    const notes = words.length ? this.noteRows(`retired_at IS NULL AND ${all("text || ' ' || paths")} ORDER BY id DESC LIMIT 5`, ...words)
-      .map((n) => ({ id: n.id, kind: n.kind, text: n.text, paths: n.paths, by: n.by, byName: n.byName, task: n.task, change: n.change, createdAt: n.createdAt })) : [];
-    return { agents: agents.slice(0, limit), total, tasks, changes, decisions, notes };
-  }
-
   /** One agent, when someone needs to track it down. */
   /** Wake for whichever comes first: a queued merge retry or a review request deadline. */
   async armAlarm(at: number) {
@@ -5661,102 +5628,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.env.LOOM_AI_GATEWAY || "default";
   }
 
-  // ── contribution activity, for the grids ───────────────────────────────
-
-  /** Commits, changes and reviews per time bucket: a year of days, or finer for a young project. */
-  private activity(agent: string | null, range: string | null) {
-    const now = Date.now();
-    const types = { "workspace.committed": "commits", "change.submitted": "changes", "review.submitted": "reviews" } as const;
-    const id = agent ? this.sql.exec("SELECT id FROM agents WHERE id = ? OR name = ?", agent, agent).toArray()[0]?.id as string : null;
-    if (agent && !id) throw new HttpError(404, `no agent ${agent}`);
-    const first = (this.sql.exec(`SELECT MIN(ts) AS t FROM events WHERE type IN ('workspace.committed','change.submitted','review.submitted')${id ? " AND actor = ?" : ""}`, ...(id ? [id] : [])).one().t as number) ?? now;
-    const year = range === "year" || (range !== "recent" && now - first > 7 * 86400_000);
-    let start: number, bucketMs: number, n: number;
-    if (year) {
-      // GitHub's layout: 53 week columns ending this week, Sunday at the top.
-      bucketMs = 86400_000;
-      const today = new Date(now); today.setHours(0, 0, 0, 0);
-      start = today.getTime() - (52 * 7 + today.getDay()) * bucketMs;
-      n = 53 * 7;
-    } else {
-      // Pick the smallest tidy square size that fits the project's life in 26 columns.
-      n = 26 * 7;
-      const span = Math.max(now - first, 5 * 60_000);
-      const NICE = [2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].map((s) => s * 1000);
-      bucketMs = NICE.find((b) => b * n >= span * 1.1) ?? 86400_000;
-      start = Math.floor((now - bucketMs * (n - 1)) / bucketMs) * bucketMs;
-    }
-    const cells = Array.from({ length: n }, () => ({ commits: 0, changes: 0, reviews: 0 }));
-    const rows = this.sql.exec(`SELECT CAST((ts - ?) / ? AS INTEGER) AS b, type, COUNT(*) AS n FROM events
-                                WHERE ts >= ? AND type IN ('workspace.committed','change.submitted','review.submitted')${id ? " AND actor = ?" : ""} GROUP BY b, type`,
-      start, bucketMs, start, ...(id ? [id] : [])).toArray();
-    for (const r of rows) {
-      const c = cells[r.b as number];
-      if (c) c[types[r.type as keyof typeof types]] += r.n as number;
-    }
-    return { range: year ? "year" : "recent", start, bucketMs, now, agent: id, cells };
-  }
-
-  /** What an agent has reviewed, and how fast it answers review requests. */
-  private reviewStats(id: string) {
-    const v = this.sql.exec("SELECT verdict, COUNT(*) AS n FROM reviews WHERE reviewer = ? GROUP BY verdict", id).toArray();
-    const waits = this.sql.exec("SELECT done_at - created_at AS w FROM review_requests WHERE reviewer = ? AND status = 'done' AND done_at IS NOT NULL ORDER BY w", id).toArray().map((r) => r.w as number);
-    const by = Object.fromEntries(v.map((r) => [r.verdict, r.n]));
-    return { approved: by.approve ?? 0, changesRequested: by.request_changes ?? 0, comments: by.comment ?? 0, answered: waits.length, medianResponseMs: waits.length ? waits[Math.floor(waits.length / 2)] : null };
-  }
-
-  /** The code an agent knows best: files it wrote or reviewed, with the symbols it touched. */
-  private knows(id: string) {
-    const rows = this.sql.exec("SELECT path, symbol, kind, n, last_at FROM familiarity WHERE agent_id = ? ORDER BY last_at DESC LIMIT 400", id).toArray();
-    const byPath = new Map<string, { path: string; wrote: number; reviewed: number; symbols: string[]; last: number }>();
-    for (const r of rows) {
-      const k = byPath.get(r.path as string) ?? { path: r.path as string, wrote: 0, reviewed: 0, symbols: [], last: 0 };
-      if (!r.symbol) k[r.kind === "wrote" ? "wrote" : "reviewed"] += r.n as number;
-      else if (!k.symbols.includes(r.symbol as string)) k.symbols.push(r.symbol as string);
-      k.last = Math.max(k.last, r.last_at as number);
-      byPath.set(k.path, k);
-    }
-    return [...byPath.values()].sort((x, y) => y.wrote * 2 + y.reviewed - (x.wrote * 2 + x.reviewed) || y.last - x.last).slice(0, 12);
-  }
-
-  profile(id: string) {
-    const a = this.agentStates("WHERE a.id = ? OR a.name = ?", id, id)[0];
-    if (!a) throw new HttpError(404, `no agent ${id}`);
-    return {
-      agent: a,
-      // Agents working under this agent's key by their own names.
-      underKey: this.agentStates("WHERE a.via = ? ORDER BY a.created_at", a.id),
-      tasks: this.sql.exec("SELECT id, title, status, updated_at FROM tasks WHERE assignee = ? OR id IN (SELECT task_id FROM changes WHERE agent_id = ?) ORDER BY updated_at DESC LIMIT 20", a.id, a.id).toArray(),
-      intents: this.activeIntents().filter((i) => i.agent_id === a.id),
-      changes: this.sql.exec("SELECT id, title, status, files, updated_at FROM changes WHERE agent_id = ? ORDER BY id DESC LIMIT 20", a.id).toArray().map((c) => ({ ...c, files: (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path) })),
-      threads: this.sql.exec("SELECT id FROM threads WHERE created_by = ? OR to_agent = ? ORDER BY updated_at DESC LIMIT 10", a.id, a.id).toArray().map((r) => this.thread(r.id as number)),
-      events: this.rowsToEvents(this.sql.exec("SELECT * FROM events WHERE actor = ? OR to_agent = ? ORDER BY seq DESC LIMIT 60", a.id, a.id).toArray()),
-      reviewQueue: this.sql.exec("SELECT r.change_id, r.reason, r.created_at, r.requested_by, c.title, c.status FROM review_requests r JOIN changes c ON c.id = r.change_id WHERE r.reviewer = ? AND r.status IN ('open','accepted') ORDER BY r.created_at LIMIT 20", a.id).toArray()
-        .map((r) => ({ ...r, requestedByName: this.agentName(r.requested_by as string) })),
-      reviewTasks: reviewTasks(this, a.id).filter((t) => t.reviewers.some((r) => r.agent === a.id)),
-      reviewStats: this.reviewStats(a.id),
-      trust: a.role === "human" ? null : this.trustOf(a.id),
-      knows: this.knows(a.id),
-    };
-  }
-
-  /** Answer several agents' copies of the same question at once: one decision, every asker unblocked. */
-  /** One answer for a group of similar questions; or, with goAhead, let each asker go ahead with its own default now. */
-  private answerGroup(actor: Agent, threads: number[], text: string, goAhead = false) {
-    if (!text && !goAhead) throw new HttpError(400, "body is required");
-    let open = threads.map((id) => this.thread(id)).filter((t) => t.kind === "question" && t.status === "open");
-    if (goAhead) open = open.filter((t) => t.default_answer);
-    open.forEach((t, i) => {
-      this.citing = !goAhead && i > 0;
-      try { this.post(actor, t.id, goAhead ? `Go ahead with your default: ${t.default_answer}` : text); } finally { this.citing = false; }
-    });
-    return { answered: open.map((t) => t.id) };
-  }
+  // ── search, contribution activity and agent profiles: in src/coordinator/activity.ts ──
 
   // ── memory: what the humans decided, and what earlier agents tried ──────
 
   /** Set while the deputy cites an earlier decision, so the citation isn't recorded as a new one. */
-  private citing = false;
+  citing = false;
 
   decisionRows(where: string, ...args: SqlStorageValue[]): Decision[] {
     return this.sql.exec(`SELECT * FROM decisions WHERE ${where}`, ...args).toArray()
@@ -5805,7 +5682,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Paths a thread is about: its anchor, or else what its task declared. */
-  private threadPaths(t: any): string[] {
+  threadPaths(t: any): string[] {
     if (t.path) return [t.path];
     if (t.change_id) return (this.change(t.change_id).files as FileChange[]).map((f) => f.path);
     if (t.task_id) return this.sql.exec("SELECT paths FROM intents WHERE task_id = ?", t.task_id).toArray().flatMap((r) => JSON.parse(r.paths as string) as string[]);
@@ -5945,7 +5822,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   /** Notes with their standing: confirmations and disputes, each weighed by the rater's track record. */
-  private noteRows(where: string, ...args: SqlStorageValue[]) {
+  noteRows(where: string, ...args: SqlStorageValue[]) {
     const rows = this.sql.exec(`SELECT * FROM notes WHERE ${where}`, ...args).toArray();
     return rows.map((r) => {
       const votes = this.sql.exec("SELECT agent, agree, comment FROM note_votes WHERE note_id = ?", r.id).toArray();
@@ -6010,7 +5887,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     if (!body.agent || !body.question) throw new HttpError(400, "agent and question are required");
     const other = this.sql.exec("SELECT id, name FROM agents WHERE id = ? OR name = ?", body.agent, body.agent).toArray()[0];
     if (!other) throw new HttpError(404, `no agent ${body.agent}`);
-    const t = this.openThread(actor, {
+    const t = openThread(this, actor, {
       silent: true, kind: "discussion", taskId: body.taskId, changeId: body.changeId, path: body.path,
       title: `Consult: ${body.question.split("\n")[0].slice(0, 70)}`, body: body.question, to: other.id as string,
     });
@@ -6036,7 +5913,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const taskId = body.taskId ?? (body.changeId ? this.change(body.changeId).task_id : null);
     const positions: Record<string, string> = { [actor.id]: body.position };
     if (body.theirPosition) positions[other.id as string] = body.theirPosition;
-    const t = this.openThread(actor, {
+    const t = openThread(this, actor, {
       silent: true, kind: "discussion", taskId: taskId ?? undefined, changeId: body.changeId,
       title: `Dispute: ${body.question.split("\n")[0].slice(0, 70)}`,
       body: `${body.question}\n\n${actor.name}: ${body.position}${body.theirPosition ? `\n${other.name} (as ${actor.name} understands it): ${body.theirPosition}` : ""}`,
@@ -6046,11 +5923,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("UPDATE threads SET kind = 'dispute', terms = ? WHERE id = ?", JSON.stringify(terms), t.id);
     this.emit("dispute.opened", { actor: actor.id, to: other.id as string, task: taskId, change: body.changeId ?? null, data: { thread: t.id, question: body.question, position: body.position, with: other.id } });
     this.disputeReady(t.id);
-    return this.thread(t.id);
+    return thread(this, t.id);
   }
 
   private statePosition(actor: Agent, threadId: number, position: string) {
-    const t = this.thread(threadId);
+    const t = thread(this, threadId);
     if (t.kind !== "dispute" || t.status !== "open") throw new HttpError(409, "not an open dispute");
     const terms = JSON.parse(t.terms);
     if (!terms.parties.includes(actor.id)) throw new HttpError(403, "only the two parties state positions");
@@ -6060,11 +5937,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     this.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", threadId, actor.id, `My position: ${position}`, Date.now());
     this.emit("dispute.position", { actor: actor.id, task: terms.taskId, change: terms.changeId, data: { thread: threadId, position } });
     this.disputeReady(threadId);
-    return this.thread(threadId);
+    return thread(this, threadId);
   }
 
   private disputeReady(threadId: number) {
-    const t = this.thread(threadId);
+    const t = thread(this, threadId);
     const terms = JSON.parse(t.terms);
     if (terms.parties.every((p: string) => terms.positions[p])) {
       this.emit("dispute.ready", { task: terms.taskId, change: terms.changeId, data: { thread: threadId } });
@@ -6072,7 +5949,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
   }
 
   private ruleDispute(actor: Agent, threadId: number, winner: string, note?: string) {
-    const t = this.thread(threadId);
+    const t = thread(this, threadId);
     if (t.kind !== "dispute" || t.status !== "open") throw new HttpError(409, "not an open dispute");
     const terms = JSON.parse(t.terms);
     const win = terms.parties.find((p: string) => p === winner || this.agentName(p) === winner);
@@ -6102,148 +5979,10 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const data = { thread: threadId, winner: win, loser: lose, ruling: text, note: note ?? "", enforced, decision: decision.id };
     this.emit("dispute.ruled", { actor: actor.id, task: terms.taskId, change: terms.changeId, data });
     for (const p of terms.parties) this.emit("dispute.ruled.notify", { actor: actor.id, to: p, task: terms.taskId, change: terms.changeId, data });
-    return this.thread(threadId);
+    return thread(this, threadId);
   }
 
-  // ── threads: discussions and questions, for agents and humans alike ────
-
-  /**
-   * Open a thread anchored to a task, a change, or a file and line. kind
-   * "question" with to = "humans" (or an agent id) asks for an answer; a
-   * blocking question parks the task until someone answers.
-   */
-  openThread(actor: Agent, body: { silent?: boolean; kind?: "discussion" | "question" | "contract" | "review"; taskId?: number; changeId?: number; path?: string; line?: number; title?: string; body: string; to?: string; blocking?: boolean; options?: unknown; default?: string; escalates?: unknown }) {
-    if (!body.body) throw new HttpError(400, "body is required");
-    const kind = body.kind ?? "discussion";
-    let toHumans = kind === "question" && body.to === "humans";
-    const rules = this.questionRules;
-    const taskId = body.taskId ?? (body.changeId ? this.change(body.changeId).task_id : null);
-    const asAgent = actor.role !== "human" && actor.id !== "admin";
-    // Teams speak to people with one voice: a member's question goes to its lead first.
-    const team = toHumans && asAgent ? questionTeam(this, actor, taskId) : null;
-    const escalates = body.escalates != null && body.escalates !== "" ? escalatable(this, actor, Number(body.escalates)) : null;
-    let routed: { lead: string; team: number; name: string } | null = null;
-    if (team && !escalates) {
-      const lead = actingLeadOf(this, team.id);
-      if (lead && lead !== actor.id) { routed = { lead, team: team.id, name: team.name }; toHumans = false; body = { ...body, to: lead }; }
-    }
-    if (toHumans && asAgent && rules.maxOpen > 0) {
-      if (team) {
-        // A team shares one allowance of open questions for people: its members' attention costs the same person.
-        const mates = [...teamMates(this, team.id)];
-        const open = this.sql.exec(`SELECT COUNT(*) AS n FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND created_by IN (${mates.map(() => "?").join(",")})`, ...mates).one().n as number;
-        if (open >= rules.maxOpen) throw new HttpError(429, `Team "${team.name}" already has ${open} open question${open === 1 ? "" : "s"} for people, and this project allows ${rules.maxOpen} per team. Fold this one into an open question, wait for answers, check recall_decisions, or decide and note why.`);
-      } else {
-        const open = this.sql.exec("SELECT COUNT(*) AS n FROM threads WHERE kind = 'question' AND to_agent = 'humans' AND status = 'open' AND created_by = ?", actor.id).one().n as number;
-        if (open >= rules.maxOpen) {
-          throw new HttpError(429, `You already have ${open} open question${open === 1 ? "" : "s"} for people, and this project allows ${rules.maxOpen}. Wait for those answers, check recall_decisions, or decide yourself and note why in your change context.`);
-        }
-      }
-    }
-    const fallback = (toHumans || routed) && typeof body.default === "string" && body.default.trim() ? body.default.trim().slice(0, 2000) : null;
-    const deadline = fallback ? Date.now() + rules.deadlineMinutes * 60_000 : null;
-    const now = Date.now();
-    const blocking = kind === "question" && !!body.blocking && !!taskId;
-    const prev = blocking ? this.task(taskId!).status : null;
-    const options = kind === "question" ? normalizeOptions(body.options) : null;
-    const row = this.sql
-      .exec(`INSERT INTO threads (kind, task_id, change_id, path, line, title, created_by, to_agent, blocking, prev_task_status, options, default_answer, deadline, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-        kind, taskId, body.changeId ?? null, body.path ?? null, body.line ?? null, body.title ?? body.body.split("\n")[0].slice(0, 80),
-        actor.id, body.to ?? null, blocking ? 1 : 0, prev, options ? JSON.stringify(options) : null, fallback, deadline, now, now)
-      .one();
-    const id = row.id as number;
-    this.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", id, actor.id, body.body, now);
-    if (team || escalates) this.sql.exec("UPDATE threads SET team = ?, escalates = ? WHERE id = ?", team?.id ?? escalates?.team ?? null, escalates?.thread ?? null, id);
-    if (escalates) {
-      // The member's question now waits on people's answer, which comes back to it; its own default no longer runs.
-      this.sql.exec("UPDATE threads SET deadline = NULL, updated_at = ? WHERE id = ?", now, escalates.thread);
-      this.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", escalates.thread, actor.id, `Asked people (question thread #${id}); their answer comes back here.`, now);
-      this.emit("thread.reply.notify", { actor: actor.id, to: escalates.asker, task: taskId, data: { thread: escalates.thread, body: `${actor.name} asked people for you (thread #${id}).` } });
-    }
-    if (blocking) this.sql.exec("UPDATE tasks SET status = 'blocked', updated_at = ? WHERE id = ?", now, taskId);
-    const to = body.to && body.to !== "humans" ? body.to : null;
-    if (!body.silent) this.emit(kind === "question" ? "question.asked" : kind === "contract" ? "contract.published" : "thread.opened", {
-      actor: actor.id, task: taskId, change: body.changeId ?? null, to,
-      data: { thread: id, title: body.title ?? null, body: body.body, path: body.path ?? null, line: body.line ?? null, audience: body.to ?? "everyone", blocking, options, default: fallback, deadline, ...(team ? { team: team.id, teamName: team.name } : {}), ...(routed ? { toLead: true } : {}), ...(escalates ? { escalates: escalates.thread } : {}) },
-    });
-    if (deadline) void this.armAlarm(deadline);
-    if (routed) return { ...this.thread(id), routedTo: { lead: routed.lead, leadName: this.agentName(routed.lead), team: routed.team, note: `You're on team "${routed.name}", so this went to your lead ${this.agentName(routed.lead)} first. The lead answers, or asks people with your question (ask_human with escalates ${id}) and their answer comes back here.${fallback ? ` If nobody answers in ${rules.deadlineMinutes} minutes, go ahead with your default.` : ""}` } };
-    return this.thread(id);
-  }
-
-  private post(actor: Agent, threadId: number, text: string) {
-    if (!text) throw new HttpError(400, "body is required");
-    const t = this.thread(threadId);
-    this.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", threadId, actor.id, text, Date.now());
-    this.sql.exec("UPDATE threads SET updated_at = ? WHERE id = ?", Date.now(), threadId);
-    // Everyone already in the thread hears about the reply.
-    const participants = new Set<string>([t.created_by, ...t.posts.map((p: any) => p.author)]);
-    if (t.kind === "review" && t.to_agent && t.to_agent !== "humans") participants.add(t.to_agent);
-    participants.delete(actor.id);
-    this.emit("thread.reply", { actor: actor.id, task: t.task_id, change: t.change_id, data: { thread: threadId, body: text, participants: [...participants] } });
-    for (const p of participants) this.emit("thread.reply.notify", { actor: actor.id, to: p, task: t.task_id, change: t.change_id, data: { thread: threadId, body: text, ...(t.kind === "review" ? { path: t.path, line: t.line } : {}) } });
-    // An answer from someone other than the asker settles a question.
-    if (t.kind === "question" && t.status === "open" && actor.id !== t.created_by) this.answer(t, actor, text);
-    return this.thread(threadId);
-  }
-
-  answer(t: any, actor: Agent, text: string, defaulted = false) {
-    this.sql.exec("UPDATE threads SET status = 'answered', updated_at = ? WHERE id = ?", Date.now(), t.id);
-    if (t.to_agent === "humans" && (actor.role === "human" || actor.id === "admin") && !this.citing) {
-      this.recordDecision("answer", actor, { question: t.posts[0]?.body ?? t.title, decision: text, paths: this.threadPaths(t), task: t.task_id, change: t.change_id, thread: t.id });
-    }
-    if (t.blocking && t.task_id) {
-      this.sql.exec("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'blocked'", t.prev_task_status ?? "claimed", Date.now(), t.task_id);
-    }
-    this.emit("question.answered", { actor: actor.id, to: t.created_by, task: t.task_id, data: { thread: t.id, question: t.title, answer: text, unblocked: !!t.blocking, defaulted } });
-    // A lead's question that carried a member's: the answer goes back to the member.
-    if (t.escalates) {
-      const m = this.sql.exec("SELECT id FROM threads WHERE id = ? AND status = 'open'", t.escalates).toArray()[0];
-      if (m) {
-        const reply = `${defaulted ? `People didn't answer in time; the lead went ahead with: ${text}` : `${actor.name} answered: ${text}`}`;
-        this.sql.exec("INSERT INTO posts (thread_id, author, body, created_at) VALUES (?, ?, ?, ?)", m.id, actor.id, reply, Date.now());
-        this.answer(this.thread(m.id as number), actor, text, defaulted);
-      }
-    }
-  }
-
-  private resolveThread(actor: Agent, threadId: number, text?: string) {
-    const t = this.thread(threadId);
-    if (text) this.post(actor, threadId, text);
-    if (t.kind === "question" && t.status === "open" && !text) this.answer(t, actor, "(closed without an answer)");
-    this.sql.exec("UPDATE threads SET status = 'resolved', resolved_by = ?, updated_at = ? WHERE id = ?", actor.id, Date.now(), threadId);
-    this.emit("thread.resolved", { actor: actor.id, task: t.task_id, change: t.change_id, to: t.kind === "review" && t.created_by !== actor.id ? t.created_by : null, data: { thread: threadId, path: t.path, line: t.line } });
-    return this.thread(threadId);
-  }
-
-  /** Reopen a resolved review thread, when the fix didn't settle it. */
-  private reopenThread(actor: Agent, threadId: number, text?: string) {
-    const t = this.thread(threadId);
-    if (t.kind !== "review") throw new HttpError(400, "only review threads can be reopened");
-    if (text) this.post(actor, threadId, text);
-    this.sql.exec("UPDATE threads SET status = 'open', resolved_by = NULL, updated_at = ? WHERE id = ?", Date.now(), threadId);
-    this.emit("thread.reopened", { actor: actor.id, task: t.task_id, change: t.change_id, to: t.to_agent, data: { thread: threadId, body: text ?? "", path: t.path, line: t.line } });
-    return this.thread(threadId);
-  }
-
-  thread(id: number) {
-    const t = this.sql.exec("SELECT * FROM threads WHERE id = ?", id).toArray()[0];
-    if (!t) throw new HttpError(404, `thread ${id} not found`);
-    const posts = this.sql.exec("SELECT * FROM posts WHERE thread_id = ? ORDER BY id", id).toArray().map((p) => ({ ...p, authorName: this.agentName(p.author as string) }));
-    return { ...t, blocking: !!t.blocking, options: t.options ? JSON.parse(t.options as string) : null, createdByName: this.agentName(t.created_by as string), posts } as any;
-  }
-
-  private threads(q: URLSearchParams) {
-    const where: string[] = [];
-    const args: SqlStorageValue[] = [];
-    for (const [param, col] of [["task", "task_id"], ["change", "change_id"], ["path", "path"], ["status", "status"], ["kind", "kind"]] as const) {
-      const v = q.get(param);
-      if (v !== null) { where.push(`${col} = ?`); args.push(param === "task" || param === "change" ? Number(v) : v); }
-    }
-    const rows = this.sql.exec(`SELECT id FROM threads ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY updated_at DESC LIMIT 100`, ...args).toArray();
-    return rows.map((r) => this.thread(r.id as number));
-  }
+  // ── threads: discussions, contracts and questions: in src/coordinator/threads.ts; the question rules stay here ──
 
   // ── messages, events and the views agents list: in src/coordinator/events.ts; state() and the WebSocket stay here ──
 
@@ -6283,7 +6022,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
       project: { name: this.project, displayName: this.displayName, archived: this.archived, description: this.meta("description"), frozen: this.meta("frozen"), protectedPaths: this.protectedPaths, rulesProtected: this.rulesProtected, rulePatterns: RULE_PATTERNS, mainHead: this.meta("main_head"), mainVersion: this.mainVersion, requiredApprovals: this.requiredApprovals, checks: this.checks, visibility: this.isPrivate ? "private" : "public", jurisdiction: this.jurisdiction, placement: this.placement, remote: remoteUrl(this, this.mainRepo), importedFrom: JSON.parse(this.meta("imported_from") ?? "null"), mirror: this.mirrorSummary, trust: this.trustStatus },
       agents, agentStates: this.agentStates(), tasks, reviewTasks: reviewTasks(this), intents: this.activeIntents(), changes, reviews, events,
       decisions: this.decisionRows("retired_at IS NULL ORDER BY id DESC LIMIT 40"),
-      threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => this.thread(r.id as number)),
+      threads: this.sql.exec("SELECT id FROM threads WHERE status = 'open' OR updated_at > ? ORDER BY updated_at DESC LIMIT 50", Date.now() - 3600_000).toArray().map((r) => thread(this, r.id as number)),
     };
   }
 
