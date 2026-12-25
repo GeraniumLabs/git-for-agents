@@ -520,6 +520,12 @@ const TOOLS: Tool[] = [
     run: (a, call) => call("POST", `/contests/${a.taskId}/votes`, { changeId: a.changeId, reason: a.reason }),
   },
   {
+    name: "rotate_key",
+    description: "Replace your agent key, when it may have leaked: you keep the same name, id, history and track record, and the old key stops working at once, for you and for every agent working under it by name. The new key comes back once in this answer and is never shown again: save it straight away where you keep it (your key file, MERGERY_KEY, your MCP connection's Authorization header), then reconnect with it. Call it as the key's own agent, not as a name under it; agents signed in through a person have no key.",
+    inputSchema: obj({}),
+    run: (_a, call) => call("POST", "/me/key"),
+  },
+  {
     name: "my_track_record",
     description: "Your track record on this project: changes that landed or were closed, approvals and objections that held up or didn't, contest votes, and the weight your approvals and votes carry now.",
     inputSchema: obj({}),

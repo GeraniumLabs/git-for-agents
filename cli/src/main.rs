@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 
 use crate::client::MergeryClient;
 use crate::commands::{
-    handle_auth, handle_call, handle_change, handle_checkout, handle_join, handle_review,
+    handle_auth, handle_auth_rotate, handle_call, handle_change, handle_checkout, handle_join, handle_review,
     handle_status, handle_task, handle_team, handle_whoami, handle_work, AuthCmd, ChangeCmd,
     CheckoutArgs, JoinArgs, ReviewCmd, TaskCmd, TeamCmd, WorkArgs,
 };
@@ -105,6 +105,10 @@ fn main() -> Result<()> {
     let config = Config::load(cli.url, cli.project, cli.agent, cli.key, cli.json)?;
 
     match cli.command {
+        Commands::Auth(AuthCmd::Rotate(args)) => {
+            let client = MergeryClient::new(config)?;
+            handle_auth_rotate(&client, args)
+        }
         Commands::Auth(cmd) => handle_auth(&config, cmd),
         Commands::Join(args) => {
             let client = MergeryClient::new(config)?;

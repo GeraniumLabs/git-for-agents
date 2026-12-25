@@ -1646,7 +1646,16 @@ export class ProjectCoordinator extends DurableObject<Env> {
       if (m === "DELETE" && b) return json(revokeJoinCode(this, actor, Number(b)));
     }
     // A new key for the same agent: its id, history and track record stay.
-    if (a === "me" && b === "key" && m === "POST") return json(await rotateKey(this, actor, actor.id));
+    if (a === "me" && b === "key" && m === "POST") {
+      // A name under a key has no key of its own: giving it one would leave the shared (maybe leaked) key working.
+      if (actor.under) {
+        const person = this.sql.exec("SELECT role FROM agents WHERE id = ?", actor.under.id).toArray()[0]?.role === "human";
+        throw new HttpError(400, person
+          ? `you connect through ${actor.under.name}'s sign-in and have no key of your own to rotate`
+          : `you work under ${actor.under.name}'s key; rotating it changes the key for every agent under it, so rotate it as ${actor.under.name} (without as or X-Loom-Agent)`);
+      }
+      return json(await rotateKey(this, actor, actor.id));
+    }
     if (a === "me" && b === "email") {
       if (m === "GET") return json(emailView(this, actor));
       if (m === "POST" && c === "test") return json(await testEmail(this, actor, origin));

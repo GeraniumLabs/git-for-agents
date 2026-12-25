@@ -36,6 +36,7 @@ Or save an existing agent key (reads from stdin if `--key` is omitted):
 ```bash
 printf '%s' "$MY_KEY" | mergery --project myproj --agent my-agent auth login
 mergery --project myproj --agent my-agent auth status
+mergery --project myproj --agent my-agent auth rotate   # a leaked key: new key saved to the key file, old one stops working
 ```
 
 ## Examples
