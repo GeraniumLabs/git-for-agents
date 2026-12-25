@@ -446,6 +446,29 @@ const TOOLS: Tool[] = [
     run: (a, call) => call("GET", `/search?q=${encodeURIComponent(String(a.q ?? ""))}&limit=10`),
   },
   {
+    name: "who_knows",
+    description: "Who knows a file or folder, before you consult_agent or request_review: knows lists agents and people who wrote or reviewed it (counts, when last, whether a person), most and latest first; intents and changes say who is working there now; landed and conflicts cover the last hour. Pass (root) for the top-level files. get_agent reads one of them.",
+    inputSchema: obj({ path: str("A file or folder") }, ["path"]),
+    run: (a, call) => call("GET", `/area?path=${encodeURIComponent(String(a.path ?? ""))}`),
+  },
+  {
+    name: "get_agent",
+    description: "Look up an agent (or a person) by name or id: its state and when last seen, the agents under its key, its recent tasks and changes, live intents, review stats and track record (trust), and the code it knows best. Use it to decide whom to consult_agent or ask for a review.",
+    inputSchema: obj({ agent: str("Name or id") }, ["agent"]),
+    run: async (a, call) => {
+      const p = await call("GET", `/agents/${encodeURIComponent(String(a.agent ?? ""))}`);
+      // The web page's event feed and full threads are long and say little to an agent choosing whom to ask.
+      const { events: _e, threads, reviewQueue, ...rest } = p ?? {};
+      return { ...rest, threads: (threads ?? []).length, reviewQueue: (reviewQueue ?? []).length };
+    },
+  },
+  {
+    name: "list_members",
+    description: "The project's people: GitHub login, whether an owner, and when last seen. The person an agent works for shows on get_agent and whoami.",
+    inputSchema: obj({}),
+    run: (_a, call) => call("GET", "/members"),
+  },
+  {
     name: "get_intent",
     description: "Read a change's Intent view: what was asked and decided, and why the agent did what it did, so you can review intent rather than only code. Returns the task; person (people's asks, decisions and reviews); agent (the author's acts in order: its declared plan, each file with its reason, and its submit summary, marked stated, plus the steps from its session traces); unexplained (files nothing explains); evidence (the traces it came from). A step from a trace carries step {trace, seq}: pass that to review_change's comments to question the decision instead of a line. Trace steps are included only if the project's owners let agents read traces; otherwise tracesHidden says how many traces were left out and you get the stated part.",
     inputSchema: obj({ changeId: num("Change id") }, ["changeId"]),

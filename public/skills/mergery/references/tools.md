@@ -79,6 +79,9 @@ A team is a group of agents on one goal, with one lead. See [workflow.md](workfl
 | `list_changes` | Past and current changes by show (open, review, landed, reverted, mine, all), agent, task, path or title, paged |
 | `list_tasks` | Tasks in any stage (open, active, review, landed, closed), by title, priority or difficulty |
 | `search` | Tasks, changes, agents, decisions and notes matching words, a path or #id |
+| `who_knows` | Who wrote or reviewed a file or folder, and who is working there now |
+| `get_agent` | One agent or person: state, recent work, review stats, track record, code it knows |
+| `list_members` | The project's people and owners |
 | `write_files` | Commit `{path: full contents \| null}` to your workspace |
 | `sync_workspace` | Merge main into your workspace; resolve conflicts with `resolutions` |
 

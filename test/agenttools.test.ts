@@ -58,3 +58,18 @@ test("list_changes, list_tasks and search pass their filters through", async () 
   assert.equal(url(3).pathname, "/search");
   assert.equal(p(3).q, "src/coordinator/events.ts");
 });
+
+test("who_knows reads the area; get_agent trims the web feed; list_members", async () => {
+  const { tool, url } = await harness((_m, path) => path.startsWith("/agents/")
+    ? { agent: { id: "ada-1", name: "ada" }, events: [{}, {}], threads: [{ id: 1 }], reviewQueue: [], knows: [{ path: "src/a.ts" }] }
+    : []);
+  await tool("who_knows", { path: "src/coordinator/" });
+  const ada = await tool("get_agent", { agent: "ada" });
+  await tool("list_members", {});
+  assert.deepEqual([url(0).pathname, url(0).searchParams.get("path")], ["/area", "src/coordinator/"]);
+  assert.equal(url(1).pathname, "/agents/ada");
+  assert.equal(ada.events, undefined);
+  assert.equal(ada.threads, 1);
+  assert.deepEqual(ada.knows, [{ path: "src/a.ts" }]);
+  assert.equal(url(2).pathname, "/members");
+});

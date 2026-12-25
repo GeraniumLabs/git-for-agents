@@ -2433,6 +2433,10 @@ test("ask Mergery about a change or an incident, cited to trace steps; the incid
   assert.deepEqual(adaSc.models, []);
   assert.equal(adaSc.agents.some((x: any) => "costUsd" in x || "tokens" in x), false);
   assert.ok(adaSc.tracesHidden >= 3, JSON.stringify(adaSc));
+  // Who knows b.txt: ada wrote it (who_knows reads this), and the root's own files count the same.
+  const knows = (await (await fetch(`${base}/area?path=b.txt`, { headers: { authorization: `Bearer ${ada.key}` } })).json() as any).knows;
+  assert.ok(knows.some((k: any) => k.agentName === "ada" && k.wrote >= 1 && k.person === false), JSON.stringify(knows));
+  assert.ok((await admin.req("GET", "/area?path=(root)")).knows.some((k: any) => k.agentName === "ada"));
 });
 
 test("with no agent around to score a review eval, Mergery's review agent scores it", { skip: !url, timeout: 90_000 }, async () => {
