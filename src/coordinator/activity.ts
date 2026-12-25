@@ -4,6 +4,7 @@
 // as plain functions over the coordinator (see ./context.ts).
 
 import type { Coord } from "./context";
+import { activeIntents } from "./tasks";
 import { HttpError } from "./shared";
 import { reviewTasks } from "./reviews";
 import { thread } from "./threads";
@@ -110,7 +111,7 @@ export function profile(co: Coord, id: string) {
     // Agents working under this agent's key by their own names.
     underKey: co.agentStates("WHERE a.via = ? ORDER BY a.created_at", a.id),
     tasks: co.sql.exec("SELECT id, title, status, updated_at FROM tasks WHERE assignee = ? OR id IN (SELECT task_id FROM changes WHERE agent_id = ?) ORDER BY updated_at DESC LIMIT 20", a.id, a.id).toArray(),
-    intents: co.activeIntents().filter((i) => i.agent_id === a.id),
+    intents: activeIntents(co).filter((i) => i.agent_id === a.id),
     changes: co.sql.exec("SELECT id, title, status, files, updated_at FROM changes WHERE agent_id = ? ORDER BY id DESC LIMIT 20", a.id).toArray().map((c) => ({ ...c, files: (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path) })),
     threads: co.sql.exec("SELECT id FROM threads WHERE created_by = ? OR to_agent = ? ORDER BY updated_at DESC LIMIT 10", a.id, a.id).toArray().map((r) => thread(co, r.id as number)),
     events: co.rowsToEvents(co.sql.exec("SELECT * FROM events WHERE actor = ? OR to_agent = ? ORDER BY seq DESC LIMIT 60", a.id, a.id).toArray()),

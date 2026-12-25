@@ -6,6 +6,7 @@
 
 import type { Agent, LoomEvent, Snapshot } from "../coordinator";
 import type { Coord } from "./context";
+import { activeIntents } from "./tasks";
 import { DELEGATE_ID, HttpError, REVIEW_AGENT_ID, json, randomId, since } from "./shared";
 import { teamMates } from "./teams";
 import { answer, openThread, thread } from "./threads";
@@ -107,7 +108,7 @@ export function briefFor(co: Coord, ch: any, patch: string) {
     checks: ch.checks, checksConfigured: !!co.checks, mainHasTests: co.mainTests !== 0,
     // Only intents declared before the change last moved (submitted, updated, reviewed): a task started on the same
     // files after that is the later task's overlap to sort out, not a risk in what the reviewer is reading.
-    othersIntents: co.activeIntents(ch.agent_id).filter((i) => !siblings.has(i.task_id) && !((i.created_at as number) > (ch.updated_at as number))).map((i) => ({ paths: i.paths, agent: co.agentName(i.agent_id) ?? i.agent_id })),
+    othersIntents: activeIntents(co, ch.agent_id).filter((i) => !siblings.has(i.task_id) && !((i.created_at as number) > (ch.updated_at as number))).map((i) => ({ paths: i.paths, agent: co.agentName(i.agent_id) ?? i.agent_id })),
     knownBy, authorKnows,
     explained: co.explainedFor(ch),
     sentBack: co.sql.exec("SELECT COUNT(*) AS n FROM reviews WHERE change_id = ? AND verdict = 'request_changes'", ch.id).one().n as number,
