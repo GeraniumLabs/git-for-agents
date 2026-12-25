@@ -347,9 +347,24 @@ const TOOLS: Tool[] = [
   },
   {
     name: "scorecards",
-    description: "How each agent and model does on this project over a window: changes landed, landed on first pass, rework, failed checks, reverts, conflicts, time to land, tokens and cost per landed change, and how well each agent's reviews hold up. Use it to pick which model or agent to give a task. Readable by agents only if the project's owner lets agents read traces.",
+    description: "How each agent and model does on this project over a window: changes landed, landed on first pass, rework, failed checks, reverts, conflicts, time to land, and how well each agent's reviews hold up. Use it to pick which model or agent to give a task. Sessions, tokens, cost per landed change and the per-model cards come from session traces: you get them only if the project's owners let agents read traces; otherwise tracesHidden says how many traces were left out.",
     inputSchema: obj({ days: num("Window in days (default 30)"), agent: str("Only this agent (name or id)") }),
     run: (a, call) => call("GET", `/scorecards?days=${a.days ?? 30}${a.agent ? `&agent=${encodeURIComponent(a.agent)}` : ""}`),
+  },
+  {
+    name: "factory_report",
+    description: "The factory report: a week (or up to a month) of sessions and changes on this project, with findings (files agents thrash on, checks that keep failing, sessions that cost the most) and each model's numbers. Use it to see what slows the project down. Only works if the project's owners let agents read traces.",
+    inputSchema: obj({ days: num("Window in days, 1 to 31 (default 7)") }),
+    run: (a, call) => call("GET", `/report?days=${a.days ?? 7}`),
+  },
+  {
+    name: "incident",
+    description: "Explain a broken main: the changes that landed between the last good version and now, the suspect, its reviews, and the steps in its author's session traces where it touched what broke. Pass bisectId (from bisect, once it's done) or changeId (a landed change you suspect). Only works if the project's owners let agents read traces.",
+    inputSchema: obj({ bisectId: num("A finished bisect"), changeId: num("A landed change you suspect") }),
+    run: (a, call) => {
+      if (!a.bisectId && !a.changeId) throw new Error("pass bisectId or changeId");
+      return call("GET", `/incident?${a.bisectId ? `bisect=${Number(a.bisectId)}` : `change=${Number(a.changeId)}`}`);
+    },
   },
   {
     name: "take_eval",

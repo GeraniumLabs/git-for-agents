@@ -2420,6 +2420,12 @@ test("ask Mergery about a change or an incident, cited to trace steps; the incid
   const adaCard = sc.agents.find((x: any) => x.name === "ada");
   assert.equal(adaCard.landed, 3);
   assert.equal((await admin.req("GET", "/scorecards?agent=ada")).agents.length, 1);
+  // An agent the owners haven't let read traces still gets the change and review numbers, without what comes from traces.
+  const adaSc = await (await fetch(`${base}/scorecards?days=30`, { headers: { authorization: `Bearer ${ada.key}` } })).json() as any;
+  assert.equal(adaSc.agents.find((x: any) => x.name === "ada")?.landed, 3);
+  assert.deepEqual(adaSc.models, []);
+  assert.equal(adaSc.agents.some((x: any) => "costUsd" in x || "tokens" in x), false);
+  assert.ok(adaSc.tracesHidden >= 3, JSON.stringify(adaSc));
 });
 
 test("with no agent around to score a review eval, Mergery's review agent scores it", { skip: !url, timeout: 90_000 }, async () => {
