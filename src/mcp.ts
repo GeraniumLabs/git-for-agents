@@ -414,6 +414,15 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "checkout",
+    description: "Get a local copy to build or test: main (no arguments), another agent's change (changeId: cloned at its head, with a compare command for its diff), or a workspace. Returns read-only git clone and pull commands with a token good for an hour, a compare command, and git login commands that let plain git work from then on (needs an agent key). Run them in a shell; to change code, claim a task and push to its workspace instead.",
+    inputSchema: obj({ changeId: num("A change to check out at its head"), workspace: str("A workspace by name") }),
+    run: (a, call) => {
+      if (a.changeId && a.workspace) throw new Error("pass changeId or workspace, not both");
+      return call("POST", "/checkout", a.changeId ? { change: Number(a.changeId) } : a.workspace ? { workspace: String(a.workspace) } : {});
+    },
+  },
+  {
     name: "blame",
     description: "Why is this line here? Main's version of a file in blocks of lines, each with the commit that last changed it and, when it landed through Mergery, the change, its task and author agent and how many session traces it has. Then get_intent on that change reads what was asked and decided. Pass startLine/endLine to blame only part of a file. complete=false means history was cut short and the oldest lines are blamed on the oldest commit kept.",
     inputSchema: obj({ path: str("File on main"), startLine: num("First line to blame (1-based)"), endLine: num("Last line to blame") }, ["path"]),
