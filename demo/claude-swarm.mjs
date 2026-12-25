@@ -6,7 +6,7 @@
 //   LOOM_URL=http://127.0.0.1:8787 LOOM_ADMIN_TOKEN=dev-admin \
 //     node demo/claude-swarm.mjs [--project name] [--builders 3] [--reviewers 2]
 //       [--contest] [--model claude-opus-5-5] [--effort medium] [--budget 5]
-//       [--max-turns 60] [--check]
+//       [--max-turns 60] [--check] [--gateway [--gateway-id default]]
 //       [--repo <git url> --tasks tasks.json [--issues]] [--public] [--no-traces]
 //
 // Without --project it creates a fresh project seeded from the todo service
@@ -31,7 +31,11 @@ const BASE = process.env.LOOM_URL ?? "http://127.0.0.1:8787";
 const ADMIN = process.env.LOOM_ADMIN_TOKEN ?? "dev-admin";
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i > -1 ? process.argv[i + 1] : d; };
 const flag = (n) => process.argv.includes(`--${n}`);
-const MODEL = arg("model", process.env.CLAUDE_MODEL ?? "claude-opus-5-5");
+// --gateway: any model AI Gateway serves (default GLM 5.3 Flash on Workers AI), through its
+// Anthropic-compatible /ai/v1/messages. Needs CF_ACCOUNT_ID and CF_AI_TOKEN (AI Gateway Run on
+// the gateway); every call is logged on that gateway with its cost, tagged loom=swarm.
+const GATEWAY = flag("gateway") ? arg("gateway-id", process.env.CF_AI_GATEWAY ?? "default") : null;
+const MODEL = arg("model", GATEWAY ? "@cf/zai-org/glm-5.3-flash" : (process.env.CLAUDE_MODEL ?? "claude-opus-5-5"));
 const EFFORT = arg("effort", "medium");
 const BUILDERS = Number(arg("builders", 3));
 const REVIEWERS = Number(arg("reviewers", 2));
@@ -50,6 +54,10 @@ const PRICES = {
   "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2 },
   "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.2 },
   "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01 },
+  // Workers AI, Dec 2026 (developers.cloudflare.com/workers-ai/platform/pricing).
+  "@cf/zai-org/glm-5.3": { input: 1.4, output: 4.4, cacheRead: 0.26 },
+  "@cf/zai-org/glm-5.3-flash": { input: 0.15, output: 0.5, cacheRead: 0.03 },
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1214": { input: 0.3, output: 1.2, cacheRead: 0.006 },
 };
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
@@ -134,7 +142,7 @@ How to work here:
     const toolDefs = tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema }));
     for (let turn = 0; turn < MAX_TURNS; turn++) {
       if (spent() >= BUDGET) { log(agent.name, `stopping: the run has spent $${spent().toFixed(2)} of its $${BUDGET} budget`); return; }
-      const response = await client.beta.messages.create({
+      const response = GATEWAY ? await client.messages.create({ model: MODEL, max_tokens: 16000, system, tools: toolDefs, messages }) : await client.beta.messages.create({
         model: MODEL,
         max_tokens: 16000,
         output_config: { effort: EFFORT },
@@ -178,7 +186,14 @@ How to work here:
 const cap = (text) => text.length <= MAX_RESULT ? text : `${text.slice(0, MAX_RESULT)}\n[cut at ${MAX_RESULT} characters; read a narrower range or a single file]`;
 
 async function main() {
-  if (!CHECK) client = new Anthropic();
+  if (!CHECK) client = GATEWAY
+    ? (() => {
+        const account = process.env.CF_ACCOUNT_ID, token = process.env.CF_AI_TOKEN;
+        if (!account || !token) throw new Error("--gateway needs CF_ACCOUNT_ID and CF_AI_TOKEN");
+        return new Anthropic({ apiKey: null, authToken: token, baseURL: `https://api.cloudflare.com/client/v4/accounts/${account}/ai`,
+          defaultHeaders: { "cf-aig-gateway-id": GATEWAY, "cf-aig-metadata": JSON.stringify({ loom: "swarm" }) } });
+      })()
+    : new Anthropic();
   const log = (who, msg) => console.log(`${new Date().toISOString().slice(11, 19)}  ${who.padEnd(6)} ${msg}`);
   let project = arg("project");
   const admin = new Mergery(BASE, project ?? "", ADMIN);
