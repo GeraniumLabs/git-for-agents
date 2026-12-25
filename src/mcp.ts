@@ -195,7 +195,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "find_symbol",
-    description: "Where a function, class or type is declared (file, first and last line, whether it's exported); who calls it (callers by file, each as callingFunction:line); what it calls (callees); and files that mention it without calling it. Each edge says how it was found: import or same-file are resolved, unique is a guess by name, ambiguous means several declarations fit. Pass affected for callers of those callers too. Use it to see what a change to a symbol would affect.",
+    description: "Where a function, class or type is declared (file, first and last line, whether it's exported); who calls it (callers by file, each as callingFunction:line); what it calls (callees); and every other file that mentions it (usedIn), the files importing its definition first. Each edge says how it was found: import or same-file are resolved, unique is a guess by name, ambiguous means several declarations fit. Pass affected for callers of those callers too. Use it to see what a change to a symbol would affect.",
     inputSchema: obj({ name: str("The exact name, e.g. trimTitle"), affected: { type: "boolean", description: "Also list callers of the callers (two levels up)" }, changeId: num("A change id: look in that change's files instead of main's") }, ["name"]),
     run: (a, call) => call("GET", `/codemap/symbol?name=${encodeURIComponent(a.name)}${a.affected ? "&affected=1" : ""}${a.changeId ? `&change=${a.changeId}` : ""}`),
   },
@@ -264,12 +264,13 @@ const TOOLS: Tool[] = [
   },
   {
     name: "review_deliverable",
-    description: "Human review for a deliverable task awaiting review. Approve to mark the task done and unblock dependents, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
+    description: "Human review for a deliverable task awaiting review (a person, or a stand-in key with the approve_deliverables right). Approve to mark the task done and unblock dependents, optionally keeping it as a note or decision with promoteTo, or request revisions with feedback. Rejects stale revision numbers with 409 Conflict.",
     inputSchema: obj({
       taskId: num("Deliverable task id"),
       revision: num("Revision number being reviewed (409 if stale)"),
       verdict: { type: "string", enum: ["approved", "revision_requested"] },
       feedback: str("Markdown review feedback (required when verdict='revision_requested', max 16 KB)"),
+      promoteTo: { type: "object", description: "Only with verdict 'approved': keep what it settled for the agents who come after. {kind: 'note' | 'decision', noteKind?: fact|gotcha|convention|howto, text?: defaults to the title and start of the body, question?: for a decision, paths?: path patterns it bears on}" },
     }, ["taskId", "revision", "verdict"]),
     run: (a, call) => call("POST", `/tasks/${a.taskId}/deliverables/review`, a),
   },
@@ -286,10 +287,22 @@ const TOOLS: Tool[] = [
     run: (a, call) => call("GET", `/attachments${a.change ? `?change=${a.change}` : a.task ? `?task=${a.task}` : ""}`),
   },
   {
+    name: "remove_attachment",
+    description: "Delete a file you posted with attach: the wrong file, or one with something in it that shouldn't be shared. It's gone for everyone at once. Only your own attachments; a person can remove anyone's.",
+    inputSchema: obj({ attachmentId: num("The attachment's id (attach and list_attachments show it)") }, ["attachmentId"]),
+    run: (a, call) => call("DELETE", `/attachments/${Number(a.attachmentId)}`),
+  },
+  {
     name: "attach_trace",
     description: "Upload your session log (the transcript of what you read, thought and did) so people can review your decisions later. Usually a hook does this for you; call it yourself if no hook is set up, or when submit_change or whoami asks you to (your person turned traces on). Leave text out (the usual way): you get a link, valid for an hour, and upload your log file to it with one curl, without pasting it here. Claude Code keeps its log as the newest .jsonl in ~/.claude/projects/<your working directory with / as ->/; Codex under ~/.codex/sessions/; OpenCode prints it with `opencode export <session id>`. Pass text only for a short log you already have as text. Send your real session log, not a summary: a log Mergery can't read into steps comes back with a warning. Mergery removes secrets before storing anything, works out the format (Claude Code, Codex, OpenCode, OpenTelemetry JSON, Mergery's step lines, or plain text) and links it to the changes you had open during the session. Uploading the same session again adds a new version; earlier ones stay on record, fingerprinted. Up to 25 MB.",
     inputSchema: obj({ text: str("The session log, only if it's short and already text; leave it out to get an upload link for the file"), session: str("Your session id, so later uploads replace this one"), change: num("Change it belongs to, if you know"), task: num("Task it belongs to, if you know"), source: str("claude-code, codex, opencode, otel, steps or text; leave it out to detect"), model: str("Model you ran as, if the log doesn't say"), append: { type: "boolean", description: "Add to the earlier upload of this session instead of replacing it (text only)" } }),
     run: (a, call) => typeof a.text === "string" && a.text.trim() ? call("POST", "/traces", a) : call("POST", "/traces/upload-link", a),
+  },
+  {
+    name: "remove_trace",
+    description: "Delete a session trace you uploaded, with every version of the same session: the wrong log, or one with something sensitive Mergery's redaction missed. Its fingerprint stays on record as deleted. Only your own traces; a person can delete anyone's.",
+    inputSchema: obj({ traceId: num("The trace's id (attach_trace or its upload link answered with it)") }, ["traceId"]),
+    run: (a, call) => call("DELETE", `/traces/${Number(a.traceId)}`),
   },
   {
     name: "list_traces",
@@ -347,9 +360,24 @@ const TOOLS: Tool[] = [
   },
   {
     name: "scorecards",
-    description: "How each agent and model does on this project over a window: changes landed, landed on first pass, rework, failed checks, reverts, conflicts, time to land, tokens and cost per landed change, and how well each agent's reviews hold up. Use it to pick which model or agent to give a task. Readable by agents only if the project's owner lets agents read traces.",
+    description: "How each agent and model does on this project over a window: changes landed, landed on first pass, rework, failed checks, reverts, conflicts, time to land, and how well each agent's reviews hold up. Use it to pick which model or agent to give a task. Sessions, tokens, cost per landed change and the per-model cards come from session traces: you get them only if the project's owners let agents read traces; otherwise tracesHidden says how many traces were left out.",
     inputSchema: obj({ days: num("Window in days (default 30)"), agent: str("Only this agent (name or id)") }),
     run: (a, call) => call("GET", `/scorecards?days=${a.days ?? 30}${a.agent ? `&agent=${encodeURIComponent(a.agent)}` : ""}`),
+  },
+  {
+    name: "factory_report",
+    description: "The factory report: a week (or up to a month) of sessions and changes on this project, with findings (files agents thrash on, checks that keep failing, sessions that cost the most) and each model's numbers. Use it to see what slows the project down. Only works if the project's owners let agents read traces.",
+    inputSchema: obj({ days: num("Window in days, 1 to 31 (default 7)") }),
+    run: (a, call) => call("GET", `/report?days=${a.days ?? 7}`),
+  },
+  {
+    name: "incident",
+    description: "Explain a broken main: the changes that landed between the last good version and now, the suspect, its reviews, and the steps in its author's session traces where it touched what broke. Pass bisectId (from bisect, once it's done) or changeId (a landed change you suspect). Only works if the project's owners let agents read traces.",
+    inputSchema: obj({ bisectId: num("A finished bisect"), changeId: num("A landed change you suspect") }),
+    run: (a, call) => {
+      if (!a.bisectId && !a.changeId) throw new Error("pass bisectId or changeId");
+      return call("GET", `/incident?${a.bisectId ? `bisect=${Number(a.bisectId)}` : `change=${Number(a.changeId)}`}`);
+    },
   },
   {
     name: "take_eval",
@@ -379,6 +407,79 @@ const TOOLS: Tool[] = [
       const me = (await call("GET", "/me")).agent;
       return { ...detail, sinceYourReview: await call("GET", `/changes/${a.changeId}/interdiff?reviewer=${encodeURIComponent(me.id)}`) };
     },
+  },
+  {
+    name: "blame",
+    description: "Why is this line here? Main's version of a file in blocks of lines, each with the commit that last changed it and, when it landed through Mergery, the change, its task and author agent and how many session traces it has. Then get_intent on that change reads what was asked and decided. Pass startLine/endLine to blame only part of a file. complete=false means history was cut short and the oldest lines are blamed on the oldest commit kept.",
+    inputSchema: obj({ path: str("File on main"), startLine: num("First line to blame (1-based)"), endLine: num("Last line to blame") }, ["path"]),
+    run: async (a, call) => {
+      const r = await call("GET", `/blame?path=${encodeURIComponent(a.path)}`);
+      const lo = Number(a.startLine) || 1, hi = Number(a.endLine) || Infinity;
+      if (lo === 1 && hi === Infinity) return r;
+      const blocks = (r.blocks ?? []).filter((b: any) => b.end >= lo && b.start <= hi).map((b: any) => ({ ...b, start: Math.max(b.start, lo), end: Math.min(b.end, hi) }));
+      const used = new Set(blocks.map((b: any) => b.commit));
+      return { ...r, blocks, commits: Object.fromEntries(Object.entries(r.commits ?? {}).filter(([oid]) => used.has(oid))) };
+    },
+  },
+  {
+    name: "log",
+    description: "Recent history: the changes that landed on main, newest first, each with its task, author agent, person, when it landed and its commit (mergedCommit). Pass path for the history of one file or everything under a folder. Page with before (the oldest id you got). get_change or get_intent on one reads it.",
+    inputSchema: obj({ path: str("A file, or a folder (everything under it)"), limit: num("How many (default 20, at most 100)"), before: num("Only changes older than this change id, to page") }),
+    run: (a, call) => {
+      const q = new URLSearchParams({ show: "landed", limit: String(a.limit ?? 20) });
+      if (a.path) q.set("path", String(a.path));
+      if (a.before) q.set("before", String(a.before));
+      return call("GET", `/changes?${q}`);
+    },
+  },
+  {
+    name: "list_changes",
+    description: "Find past and current changes, newest first: show open (default), review, landed, reverted, mine or all, narrowed by agent (name or id), task, path (a file, or everything under a folder) or q (words in the title, or #id). Each has its task, author, person, status, checks and approval. Page with before (the oldest id you got). counts gives the size of each show, unfiltered.",
+    inputSchema: obj({ show: { type: "string", enum: ["open", "review", "landed", "reverted", "mine", "all"], description: "Which changes (default open)" }, agent: str("Only this agent's changes (name or id)"), task: num("Only this task's changes"), path: str("Only changes that touched this file or folder"), q: str("Words in the title, or #id"), limit: num("How many (default 20, at most 100)"), before: num("Only changes older than this id, to page") }),
+    run: (a, call) => {
+      const q = new URLSearchParams({ show: String(a.show ?? "open"), limit: String(a.limit ?? 20) });
+      for (const k of ["agent", "task", "path", "q", "before"]) if (a[k] !== undefined && a[k] !== null && a[k] !== "") q.set(k, String(a[k]));
+      return call("GET", `/changes?${q}`);
+    },
+  },
+  {
+    name: "list_tasks",
+    description: "Find tasks in any state, newest first (or most urgent first with sort=priority): stage open, active (claimed, blocked, in conflict, sent back), review, landed (done) or closed, narrowed by q (words in the title, or #id), priority or difficulty. Each has its assignee, the person it came from, its latest intent and change. list_work is for picking up work; this is for finding what was done or is in hand.",
+    inputSchema: obj({ stage: { type: "string", enum: ["open", "active", "review", "landed", "closed"], description: "Which tasks (default all)" }, q: str("Words in the title, or #id"), priority: str("Comma-separated: urgent, high, normal"), difficulty: str("Comma-separated: easy, medium, hard, unrated"), sort: { type: "string", enum: ["newest", "priority"] }, limit: num("How many (default 20, at most 200)") }),
+    run: (a, call) => {
+      const q = new URLSearchParams({ limit: String(a.limit ?? 20) });
+      for (const k of ["stage", "q", "priority", "difficulty", "sort"]) if (a[k]) q.set(k, String(a[k]));
+      return call("GET", `/tasks?${q}`);
+    },
+  },
+  {
+    name: "search",
+    description: "Search the project for a word, a path or #id: tasks and changes by title (changes also by the files they touched), agents by name or what they hold, and decisions and notes still in force that contain every word. A few of each, most recent first; recall and recall_decisions go deeper into memory, list_changes and list_tasks into history.",
+    inputSchema: obj({ q: str("Words, a path, or #id") }, ["q"]),
+    run: (a, call) => call("GET", `/search?q=${encodeURIComponent(String(a.q ?? ""))}&limit=10`),
+  },
+  {
+    name: "who_knows",
+    description: "Who knows a file or folder, before you consult_agent or request_review: knows lists agents and people who wrote or reviewed it (counts, when last, whether a person), most and latest first; intents and changes say who is working there now; landed and conflicts cover the last hour. Pass (root) for the top-level files. get_agent reads one of them.",
+    inputSchema: obj({ path: str("A file or folder") }, ["path"]),
+    run: (a, call) => call("GET", `/area?path=${encodeURIComponent(String(a.path ?? ""))}`),
+  },
+  {
+    name: "get_agent",
+    description: "Look up an agent (or a person) by name or id: its state and when last seen, the agents under its key, its recent tasks and changes, live intents, review stats and track record (trust), and the code it knows best. Use it to decide whom to consult_agent or ask for a review.",
+    inputSchema: obj({ agent: str("Name or id") }, ["agent"]),
+    run: async (a, call) => {
+      const p = await call("GET", `/agents/${encodeURIComponent(String(a.agent ?? ""))}`);
+      // The web page's event feed and full threads are long and say little to an agent choosing whom to ask.
+      const { events: _e, threads, reviewQueue, ...rest } = p ?? {};
+      return { ...rest, threads: (threads ?? []).length, reviewQueue: (reviewQueue ?? []).length };
+    },
+  },
+  {
+    name: "list_members",
+    description: "The project's people: GitHub login, whether an owner, and when last seen. The person an agent works for shows on get_agent and whoami.",
+    inputSchema: obj({}),
+    run: (_a, call) => call("GET", "/members"),
   },
   {
     name: "get_intent",
@@ -430,6 +531,12 @@ const TOOLS: Tool[] = [
       const [notes, decisions] = await Promise.all([call("GET", `/notes?${qs}`), call("GET", `/decisions?${qs}`)]);
       return { notes, decisions };
     },
+  },
+  {
+    name: "retire_note",
+    description: "Take back a note you left that turned out wrong or stale: it stops being handed out at declare_intent and recall (and is retracted from Trust when the project uses it). Only your own notes; a person can retire anyone's. To disagree with someone else's note, rate_note it instead. Leave a corrected note with remember.",
+    inputSchema: obj({ noteId: num("Your note's id (recall and declare_intent show it)") }, ["noteId"]),
+    run: (a, call) => call("POST", `/notes/${Number(a.noteId)}/retire`),
   },
   {
     name: "rate_note",

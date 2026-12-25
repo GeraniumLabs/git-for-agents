@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EMPTY_RECORD, MAX_WEIGHT, MIN_WEIGHT, tally, trust } from "../src/reputation.ts";
+import { EMPTY_DELIVERABLES, EMPTY_RECORD, MAX_WEIGHT, MIN_WEIGHT, deliverableRates, describeDeliverables, tally, trust } from "../src/reputation.ts";
 
 test("a newcomer's approval counts for exactly one", () => {
   const t = trust(EMPTY_RECORD);
@@ -40,4 +40,13 @@ test("tally ranks candidates by weight, then by number of votes", () => {
   assert.deepEqual(t.map((x) => x.candidate), ["a", "b", "c"]);
   assert.equal(t[0].weight, 1.2);
   assert.equal(t[0].votes, 2);
+});
+
+test("deliverables are counted apart from code, with their own rates", () => {
+  assert.equal(describeDeliverables(EMPTY_DELIVERABLES), null);
+  assert.deepEqual(deliverableRates(EMPTY_DELIVERABLES), { firstPassRate: null, roundsPerApproved: null });
+  const r = { tasks: 4, approved: 3, firstPass: 2, revisionRounds: 2, awaiting: 1 };
+  assert.equal(describeDeliverables(r), "3 of 4 deliverables approved, 2 first time, 2 revision rounds, 1 waiting on a person");
+  assert.deepEqual(deliverableRates(r), { firstPassRate: 67, roundsPerApproved: 0.67 });
+  assert.equal(describeDeliverables({ ...EMPTY_DELIVERABLES, tasks: 1 }), "0 of 1 deliverable approved");
 });
