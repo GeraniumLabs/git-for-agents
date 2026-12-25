@@ -20,6 +20,7 @@ import { MERGE_ATTEMPTS, MERGE_SLOW_RETRY_MS, isMergeLockActive, mergeRetryDelay
 import { matches } from "../paths";
 import { isRuleFile } from "../reposkills";
 import { readIds } from "../tasklists";
+import { openAfterReview } from "./afterreview";
 
 /** How far back main's history reconcileMerging looks for a cut-off change's head: past the last few landings, not all of history. */
 const RECONCILE_HISTORY = 50;
@@ -288,7 +289,9 @@ export async function afterMerge(co: Coord, landed: Landed[], run?: string) {
     const ch = co.change(id);
     const unreviewed = co.skipsReview(ch.files) && !co.sql.exec("SELECT 1 FROM reviews WHERE change_id = ? LIMIT 1", id).toArray().length;
     try {
-      await afterMerged(co, ch, commit, version, files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}) });
+      // A Turbo landing that skipped the review Auto would have asked for gets one now (./afterreview.ts).
+      const turbo = openAfterReview(co, id);
+      await afterMerged(co, ch, commit, version, files, { batch: landed.length, ...(unreviewed ? { noReview: true } : {}), ...(turbo ? { turbo: true, reviewAfter: true } : {}) });
     } catch (e) {
       if (!key) throw e;
       console.error(`after the merge of #${id}`, e);

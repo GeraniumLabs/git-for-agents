@@ -87,6 +87,7 @@ export async function showReport(days, summarize = false) {
   $("#detail-body").innerHTML = `
     <h3>Factory report · last ${r.days} days</h3>
     <p class="meta">${plural(r.sessions, ["session", "sessions"])}, ${plural(r.changes, ["change", "changes"])}, ${r.landed} landed. <a href="#report/${r.days === 7 ? 30 : 7}">Last ${r.days === 7 ? 30 : 7} days</a> · <a href="#scorecards">Scorecards</a></p>
+    ${r.turbo?.landed ? `<p class="meta">Landed in Turbo, reviewed after: ${r.turbo.landed} landed with no review first; ${r.turbo.approved} approved after, ${r.turbo.reverted} reverted, ${r.turbo.objected} objected to${r.turbo.open ? `, ${r.turbo.open} still waiting${r.turbo.stuck ? ` (${r.turbo.stuck} over an hour)` : ""}` : ""}.</p>` : ""}
     ${r.summary ? `<div class="card ask-answer"><p>${esc(r.summary.text)}</p><p class="meta">Written by ${esc(r.summary.model)} from this report's findings and rows.</p></div>` : r.sessions || r.changes ? `<div class="row"><button class="ghost" id="rp-sum">Summarize it</button><span class="meta">One model call, counted with the day's questions.</span></div>` : ""}
     <h2>What to change</h2>
     ${r.findings.map((f) => `<div class="card"><b>${esc(f.title)}</b><p class="meta">${esc(f.detail)}</p><p>${esc(f.suggest)}</p><p class="meta">${f.refs.map((x) => x.startsWith("#") ? `<a href="#change/${x.slice(1)}">${esc(x)}</a>` : `<span class="mono">${esc(x)}</span>`).join(" ")}</p></div>`).join("") || `<p class="empty">Nothing stood out. Findings need session traces: turn on uploads in Connect an agent.</p>`}

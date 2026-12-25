@@ -19,6 +19,7 @@ import { needsPerson } from "../notify";
 import { type ReviewModel, type ReviewResult } from "../reviewer";
 import type { ModelSource, Sealed } from "../effects";
 import { sendEffect } from "./effects";
+import { afterReviewBotQueue, afterReviewRow, afterReviewVerdict } from "./afterreview";
 
 const ACCEPT_MS = 5 * 60_000; // to accept or decline a review request
 const REVIEW_MS = 30 * 60_000; // to deliver an accepted review
@@ -182,6 +183,8 @@ export async function review(co: Coord, actor: Agent, id: number, body: { verdic
   if (ch.agent_id === actor.id) throw new HttpError(403, "agents cannot review their own change");
   // A review can't change what already happened; it used to flip merged and
   // closed changes to "changes requested" (and cost the author a landed change).
+  // Except a Turbo landing's review after landing (./afterreview.ts): an approval clears it, an objection opens a revert.
+  if (ch.status === "merged" && afterReviewRow(co, id)?.status === "open") return afterReviewVerdict(co, actor, id, body);
   if (["merged", "merging", "closed", "abandoned"].includes(ch.status)) {
     throw new HttpError(409, `change ${id} is ${ch.status}, so a review can't change it${ch.status === "merged" ? "; if something in it needs fixing, create_task for the fix" : ""}`);
   }
@@ -481,7 +484,9 @@ export function agentReviewQueue(co: Coord) {
       AND NOT EXISTS (SELECT 1 FROM review_requests r JOIN agents a ON a.id = r.reviewer
                       WHERE r.change_id = c.id AND r.status IN ('open','accepted') AND a.role != 'human' AND a.last_seen > ?)`, REVIEW_AGENT_ID, present).toArray()
     .filter((c) => co.meta(`agent_review:${c.id}`) !== c.head && !co.openContest(c.task_id as number))
-    .map((c) => ({ id: c.id as number, head: c.head as string, due: (c.updated_at as number) + after }));
+    .map((c) => ({ id: c.id as number, head: c.head as string, due: (c.updated_at as number) + after, key: `agent_review:${c.id}` }))
+    // Turbo landings whose review after landing no agent has taken.
+    .concat(afterReviewBotQueue(co, after));
 }
 
 export function agentReviewDue(co: Coord): number | null {
@@ -494,7 +499,7 @@ export function sweepAgentReviews(co: Coord): number | null {
   const now = Date.now();
   for (const c of agentReviewQueue(co).filter((c) => c.due <= now)) {
     // One try per head: a failure shows as stuck, it doesn't loop.
-    co.setMeta(`agent_review:${c.id}`, c.head);
+    co.setMeta(c.key, c.head);
     co.waitUntil(runAgentReview(co, c.id, c.head).catch((e) => co.emit("review.agent_failed", { change: c.id, data: { reason: String(e?.message ?? e).slice(0, 200) } })));
   }
   return agentReviewDue(co);
@@ -622,12 +627,13 @@ export async function runAgentReview(co: Coord, id: number, head: string) {
 /** The model's review, unless the change moved on while it read. */
 export async function applyAgentReview(co: Coord, id: number, head: string, r: ReviewResult) {
   const now = co.change(id);
-  if (now.head !== head || now.status !== "review") return; // it moved on while the model read it
+  const afterLanding = now.status === "merged" && afterReviewRow(co, id)?.status === "open";
+  if (now.head !== head || (now.status !== "review" && !afterLanding)) return; // it moved on while the model read it
   if (!r.ok) return co.emit("review.agent_failed", { change: id, task: now.task_id, data: { reason: r.reason } });
   const agent: Agent = { id: REVIEW_AGENT_ID, name: REVIEW_AGENT_ID, role: "reviewer" };
   await review(co, agent, id, { verdict: r.verdict, body: `${r.body}
 
-(Mergery's review agent, ${r.model} through AI Gateway. Nobody else was around to review it.)`, comments: r.comments });
+(Mergery's review agent, ${r.model} through AI Gateway. Nobody else was around to review it${afterLanding ? "; it had already landed in Turbo" : ""}.)`, comments: r.comments });
 }
 
 /** Ask the next best-placed agent, preferring ones who are around now. */
