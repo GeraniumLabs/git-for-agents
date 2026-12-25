@@ -41,7 +41,7 @@ import { keepIds, readIds } from "./tasklists";
 import { type Difficulty, difficultyFilter } from "./difficulty";
 import { teamApproval, teamFilter, teamVoteWeights } from "./teams";
 import { DELIVERABLE_LIMITS, DeliverableValidationError, SANDBOX_CSP, parsePromoteTo, parseTaskKind, utf8Bytes, validateDeliverableInput, type PromoteTo } from "./deliverables";
-import { validateBaseChange } from "./stacking";
+import { BASE_LANDED_SQL, stackSentence, unlandedBases, validateBaseChange, type StackBase } from "./stacking";
 import { RULE_PATTERNS, buildSkillIndex, findEntry, guidesFor, isRuleFile, lintReads, lintRuleFiles, lintView, pathsIn, projectSkillPath, skillsFor, starterProjectSkill, summary as skillSummary, type LintFinding, type RuleEntry, type SkillIndex } from "./reposkills";
 import { archive, blame, checkout, commitToWorkspace, fileWrites, gitCredential, onPush, gitServiceStatus, openMain, openRepo, readCommits, readFiles, remote, remoteUrl, repoFor, setGitServiceMode, token } from "./coordinator/git";
 import { approvalsNeeded, describeMode, effectiveMode, parseModeSetting, readModeSetting, type ModeSetting } from "./reviewmode";
@@ -2115,6 +2115,15 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return this.meta("rules_protected") !== "off";
   }
 
+  /** The bases under a stacked change that haven't landed yet, nearest first; empty when it isn't stacked or they have. */
+  stackBases(id: number): StackBase[] {
+    const row = this.sql.exec("SELECT base_change_id FROM changes WHERE id = ?", id).toArray()[0];
+    return unlandedBases((row?.base_change_id as number | null) ?? null, (b) => {
+      const r = this.sql.exec("SELECT id, title, status, base_change_id FROM changes WHERE id = ?", b).toArray()[0];
+      return r ? { id: r.id as number, title: (r.title as string) ?? "", status: r.status as string, baseChangeId: (r.base_change_id as number | null) ?? null } : null;
+    });
+  }
+
   private checkBaseChange(changeId: number | null, baseChangeId: number | null | undefined) {
     return validateBaseChange(changeId, baseChangeId, (id) => {
       const row = this.sql.exec("SELECT id, base_change_id FROM changes WHERE id = ?", id).toArray()[0];
@@ -2217,6 +2226,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const text = patch ? await patch.text() : "";
     return {
       ...ch, agentName: this.agentName(ch.agent_id), human: this.humanRef((ch.human as string | null) ?? this.humanOf(ch.agent_id)), from: this.taskFrom(task).from, task, intents, reviews, approval: this.approval(id), contest: task.attempt ? task.parent : null,
+      stack: (() => { const bases = this.stackBases(id); return bases.length ? { on: bases[0].id, bases, text: stackSentence(bases) } : null; })(),
       reverts: task.reverts ?? null, revertedBy: ch.status === "merged" ? revertOf(this, id) : null, afterReview: afterReviewRow(this, id), evals: this.changeEvals(id), preview: await previewView(this, id),
       patch: text, context: ctx ? await ctx.json() : null,
       threads: reviewThreads(this, id), brief: briefFor(this, ch, text), attachments: attachmentsWhere(this, "change_id = ?", id),
@@ -2253,7 +2263,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const plus = also?.length ? ` ${asked(also)}` : "";
       if (it.kind === "approval") {
         const guarded = this.guardedFiles((it.files as string[]).map((path) => ({ path } as FileChange))).length > 0;
-        out.push({ kind: "approval", why: (guarded ? "It touches protected paths, so a person has to approve it before it lands." : "This task was set to need a person's approval before it lands.") + plus,
+        const stacked = stackSentence(this.stackBases(id));
+        out.push({ kind: "approval", why: (guarded ? "It touches protected paths, so a person has to approve it before it lands." : "This task was set to need a person's approval before it lands.") + (stacked ? ` ${stacked}` : "") + plus,
           todo: "Read the diff, then Approve it or Request changes with what to fix. Agents' approvals don't count here." });
       } else if (it.kind === "brief") {
         out.push({ kind: "brief", why: `The brief flagged it: ${(it.reasons as string[]).join("; ") || "several small risks add up"}.${plus}`,
@@ -2624,9 +2635,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
         // Another batch could run past the alarm's limit: leave it to the next alarm, which the
         // retry below arms right away, so each batch with checks gets a whole pass to itself.
         if (this.checks && Date.now() - passStarted > 60_000) break;
-        // A change whose task agreed to land after another task waits its turn.
+        // A change whose task agreed to land after another task waits its turn, and so does a stacked change
+        // whose base hasn't landed: its workspace holds the base's commits, so landing it would land them unapproved.
         const ids = this.sql.exec(`SELECT c.id FROM changes c JOIN tasks t ON t.id = c.task_id
           WHERE c.status = 'queued' AND c.updated_at <= ? AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))
+            AND ${BASE_LANDED_SQL}
           ORDER BY c.updated_at, c.id LIMIT ?`, Date.now(), MERGE_BATCH).toArray().map((r) => r.id as number);
         if (!ids.length) break;
         // A change whose last merge failed or was cut off goes on its own. A batch of several changes to a big
@@ -2663,7 +2676,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     // While a Workflow merge runs, queued changes wait for its end, which arms the alarm: counting them here
     // would bring the alarm back every second for nothing.
     const retry = this.meta("merge_flow") ? null : this.sql.exec(`SELECT MIN(c.updated_at) AS t FROM changes c JOIN tasks t ON t.id = c.task_id
-      WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done')))`).one().t as number | null;
+      WHERE c.status = 'queued' AND (t.waits_for IS NULL OR EXISTS (SELECT 1 FROM tasks w WHERE w.id = t.waits_for AND w.status IN ('merged','done'))) AND ${BASE_LANDED_SQL}`).one().t as number | null;
     const deadline = this.sql.exec("SELECT MIN(deadline) AS t FROM review_requests WHERE status IN ('open','accepted') AND deadline IS NOT NULL").one().t as number | null;
     const done = this.sql.exec("SELECT MIN(done_at) AS t FROM workspaces WHERE status IN ('merged','closed') AND done_at IS NOT NULL").one().t as number | null;
     const asked = this.sql.exec("SELECT MIN(deadline) AS t FROM threads WHERE kind = 'question' AND status = 'open' AND deadline IS NOT NULL").one().t as number | null;
@@ -5208,7 +5221,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       const files = (JSON.parse(c.files as string) as FileChange[]).map((f) => f.path);
       if (!this.guardedFiles(files.map((path) => ({ path } as FileChange)), c.team as number | null).length && !personApproves(this, c.id as number)) continue;
       const why = this.sql.exec("SELECT data FROM events WHERE type = 'delegate.escalated' AND change_id = ? ORDER BY seq DESC LIMIT 1", c.id).toArray()[0];
-      items.push({ kind: "approval", change: c.id, title: c.title, agent: c.agent_id, files, escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at });
+      const bases = this.stackBases(c.id as number);
+      items.push({ kind: "approval", change: c.id, title: c.title, agent: c.agent_id, files, escalated: why ? JSON.parse(why.data as string).reason : null, since: c.updated_at,
+        stack: bases.length ? { on: bases[0].id, bases, text: stackSentence(bases) } : null });
     }
     // Changes whose review brief says a person should look (protected paths are listed above).
     const listed = new Set(items.filter((i) => i.kind === "approval").map((i) => i.change));

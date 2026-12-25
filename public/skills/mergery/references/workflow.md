@@ -76,6 +76,7 @@ The answer can include:
 - **explanations** ({path: why}): one line per file on what changed there and why, always for files outside your intent. Reviewers read them in the change's Intent view (with no session trace, they are what it shows); `explainHint` in the result names files still missing one.
 - **approach** is required for a contest attempt: 2-3 plain sentences (60-280 chars) for a person: what it does differently, what it gives up.
 - `attach` screenshots of UI changes, builds and test logs to the change (text or base64, up to 25 MB).
+- **Stacked on another open change?** Pass `baseChangeId` (on `submit_change` or `update_change`). Your workspace holds the base's commits, so the queue holds your change, even approved, until the base lands with its own approval; reviewers and Mergery's review agent then judge only your part. A base that's withdrawn leaves yours stuck: unlink it (`baseChangeId: null`) or rebase onto main.
 
 Then `request_review {changeId, reviewers?, note?}` with the best of the returned `suggestedReviewers`, or leave out names to let Mergery pick.
 

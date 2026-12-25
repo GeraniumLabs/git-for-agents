@@ -31,7 +31,9 @@ export async function enqueue(co: Coord, id: number) {
   co.setMeta(`merge_attempts:${id}`, null);
   co.sql.exec("UPDATE changes SET status = 'queued', updated_at = ? WHERE id = ?", Date.now(), id);
   const position = co.sql.exec("SELECT COUNT(*) AS n FROM changes WHERE status IN ('queued','merging') AND id <= ?", id).one().n;
-  co.emit("change.queued", { change: id, task: co.change(id).task_id, data: { position } });
+  const bases = co.stackBases(id);
+  // Stacked on a change that hasn't landed: approved, but it waits (the queue skips it, BASE_LANDED_SQL) until its base lands.
+  co.emit("change.queued", { change: id, task: co.change(id).task_id, data: bases.length ? { position, waitsForChange: bases[0].id, bases: bases.map((b) => b.id) } : { position } });
   await co.setAlarm(Date.now());
 }
 

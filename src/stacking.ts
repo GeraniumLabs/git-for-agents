@@ -235,3 +235,81 @@ export function buildTeamBundleSummary(changes: BundleChange[]): TeamBundleSumma
     orderedIds: ordered.map((c) => c.id),
   };
 }
+
+// ── Stacked changes in the merge queue ──
+// A stacked change's workspace holds its base's commits too, so landing it
+// lands the base's work. Dec 25 2026: #136 (stacked on #135 ← #133, #131)
+// was approved and merged while its bases were still in review, and brought
+// all three into main unapproved. So a stacked change waits in the queue
+// until its base has landed, and the base needs its own approval.
+
+/**
+ * SQL for the merge queue's WHERE clause, with `c` the change row: true when
+ * the change isn't stacked, or its base has landed. Used both to pick the
+ * next batch and to arm the retry alarm, so a held change neither lands nor
+ * keeps bringing the alarm back.
+ */
+export const BASE_LANDED_SQL = "(c.base_change_id IS NULL OR EXISTS (SELECT 1 FROM changes b WHERE b.id = c.base_change_id AND b.status = 'merged'))";
+
+export interface StackBase { id: number; title: string; status: string }
+
+/** The bases under a change, nearest first, until one has landed (or a cycle or a gap ends the walk). */
+export function unlandedBases(baseChangeId: number | null | undefined, lookup: (id: number) => (StackBase & { baseChangeId?: number | null }) | null | undefined): StackBase[] {
+  const out: StackBase[] = [];
+  const seen = new Set<number>();
+  let cur = baseChangeId ?? null;
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const b = lookup(cur);
+    if (!b || b.status === "merged") break;
+    out.push({ id: b.id, title: b.title, status: b.status });
+    cur = b.baseChangeId ?? null;
+  }
+  return out;
+}
+
+const STATUS_WORDS: Record<string, string> = {
+  review: "in review", queued: "approved and queued", merging: "merging", conflict: "in conflict",
+  changes_requested: "sent back for changes", checks_failed: "failing checks", abandoned: "withdrawn", closed: "closed",
+};
+
+/**
+ * One sentence for a person deciding on a stacked change: what it sits on,
+ * that it lands only after that, and what to do when the base won't land.
+ * Null when nothing under it is still to land.
+ */
+export function stackSentence(bases: StackBase[]): string | null {
+  if (!bases.length) return null;
+  const [first, ...rest] = bases;
+  const word = (s: string) => STATUS_WORDS[s] ?? s;
+  const under = rest.length ? `, which sits on ${rest.map((b) => `#${b.id} (${word(b.status)})`).join(", ")}` : "";
+  const dead = bases.some((b) => b.status === "abandoned" || b.status === "closed");
+  return `Stacked on #${first.id} ${first.title ? `“${first.title}” ` : ""}(${word(first.status)})${under}. Its workspace holds #${first.id}'s commits too, so judge only its own part; it lands only after ${bases.length > 1 ? "each of those has" : `#${first.id} has`}, each with its own approval.`
+    + (dead ? " A base was withdrawn or closed, so this one can't land as it is: unlink it (update_change with baseChangeId null) so its whole diff is reviewed, or rebase it onto main." : "");
+}
+
+/** Both sides of every file a change touches against main, at one head (Snapshot in src/coordinator.ts). */
+export interface StackSnapshot {
+  before: Record<string, string | null>;
+  after: Record<string, string | null>;
+}
+
+/**
+ * A stacked change's own diff: from its base's head to its own, instead of
+ * from main. Each change's snapshot covers the files it touches against main,
+ * so a file only one of them touches reads as main has it. Mergery's review
+ * agent reads this, so it stops calling the base's work out of scope.
+ */
+export function stackRelativeDiff(child: StackSnapshot, base: StackSnapshot, diff: (path: string, was: string | null, now: string | null) => string): { files: string[]; patch: string } {
+  const main = (path: string) => path in child.before ? child.before[path] : (base.before[path] ?? null);
+  let patch = "";
+  const files: string[] = [];
+  for (const path of [...new Set([...Object.keys(child.after), ...Object.keys(base.after)])].sort()) {
+    const was = path in base.after ? base.after[path] : main(path);
+    const now = path in child.after ? child.after[path] : main(path);
+    if (was === now) continue;
+    const d = diff(path, was, now);
+    if (d) { patch += d; files.push(path); }
+  }
+  return { files, patch };
+}
