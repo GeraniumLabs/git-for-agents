@@ -9,6 +9,7 @@ import { limitsView } from "./quotas";
 import { markSeen, openBlockingThreads, reviewTasks } from "./reviews";
 import { HttpError, PRIORITIES, PRIORITY_RANK } from "./shared";
 import { teamTodo } from "./teams";
+import { thread } from "./threads";
 import { attachmentsWhere } from "./traces";
 import { revertOf } from "./checks";
 import { difficultyFilter } from "../difficulty";
@@ -300,7 +301,7 @@ export function taskView(co: Coord, taskId: number) {
     parent: task.parent ? co.sql.exec("SELECT id, title, status, attempts FROM tasks WHERE id = ?", task.parent).toArray()[0] ?? null : null,
     subtasks: co.sql.exec("SELECT id, title, status, assignee FROM tasks WHERE parent = ? ORDER BY id", taskId).toArray(),
     intents, changes,
-    threads: co.sql.exec("SELECT id FROM threads WHERE task_id = ? ORDER BY updated_at DESC LIMIT 20", taskId).toArray().map((r) => co.thread(r.id as number)),
+    threads: co.sql.exec("SELECT id FROM threads WHERE task_id = ? ORDER BY updated_at DESC LIMIT 20", taskId).toArray().map((r) => thread(co, r.id as number)),
     decisions: co.decisionRows("task_id = ? ORDER BY id DESC LIMIT 20", taskId),
     attachments: attachmentsWhere(co, "task_id = ?", taskId),
     events,
