@@ -57,3 +57,12 @@ test("a binary file carries over only when its bytes are the same", () => {
   assert.equal(sameDiff(a, { before: { "shot.png": null }, after: { "shot.png": img(2) } }), false);
   assert.equal(onlyMergedMain({ before: { "s.png": img(0) }, after: { "s.png": img(1) } }, { before: { "s.png": img(3) }, after: { "s.png": img(1) } }), false);
 });
+
+test("an unchanged binary in a change doesn't stop its approval carrying over a main move elsewhere", () => {
+  const img = `\x89PNG\0\0${"\uFFFD".repeat(50)}`;
+  const a = { before: { "s.png": null, "a.ts": "x\ny\n" }, after: { "s.png": img, "a.ts": "x\ny\nz\n" } };
+  const b = { before: { "s.png": null, "a.ts": "w\nx\ny\n" }, after: { "s.png": img, "a.ts": "w\nx\ny\nz\n" } };
+  assert.equal(onlyMergedMain(a, b), true);
+  // The same bytes on every side: nothing to merge, so it carries.
+  assert.equal(onlyMergedMain({ before: { "s.png": img }, after: { "s.png": img } }, { before: { "s.png": img }, after: { "s.png": img } }), true);
+});

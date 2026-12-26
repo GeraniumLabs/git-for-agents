@@ -26,7 +26,7 @@ export class DivergedError extends Error {
 }
 
 // The shared, storage-free parts live in ./gitcore.ts; re-exported so existing imports keep working.
-export { diffFlat, isBinaryText, mergeText, unifiedDiff } from "./gitcore";
+export { diffFlat, mergeText, unifiedDiff } from "./gitcore";
 export type { ConflictHunk, FileChange, FileConflict, Identity, MergeResult } from "./gitcore";
 
 /**

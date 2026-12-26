@@ -9,7 +9,8 @@
 // describes the code that will land, so it carries over.
 
 import { diff3Merge } from "node-diff3";
-import { isBinaryText, unifiedDiff } from "./gitops";
+import { isBinaryText } from "./gitcore";
+import { unifiedDiff } from "./gitops";
 
 /** Both sides of every file a change touches, as analyze() stores them per head. */
 export interface DiffSnapshot {
