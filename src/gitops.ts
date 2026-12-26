@@ -278,20 +278,39 @@ export class Workspace {
     return git.writeCommit({ fs: this.fs, dir: DIR, commit: { tree, parent: parents, author: who, committer: who, message } });
   }
 
-  /** Push `commit` to `branch` on a remote. Rejected unless it fast-forwards. */
+  /**
+   * Push `commit` to `branch` on a remote. Rejected unless it fast-forwards.
+   *
+   * isomorphic-git sends only the commits it can walk to, and stops at the
+   * shallow edge: whatever lies past it, it takes the remote to have. That
+   * holds for main's own history, but not for a workspace fetched a few
+   * commits deep whose history is branchy. Family-calendar change #20 (Dec
+   * 25 2026) merged four agents' branches: one reached main inside WS_DEPTH,
+   * so the merge needed nothing more, but another ran 8 deep, and the push
+   * left its oldest commits out. The remote turned the pack away ("missing
+   * object") on every try. When it does, fetch all the history and send again.
+   */
   async push(remote: Remote, commit: string, branch = "main"): Promise<void> {
     await git.writeRef({ fs: this.fs, dir: DIR, ref: `refs/heads/loom-push`, value: commit, force: true });
-    const res = await git.push({
-      fs: this.fs,
-      cache: this.cache,
-      http,
-      dir: DIR,
-      url: remote.url,
-      ref: "loom-push",
-      remoteRef: branch,
-      onAuth: auth(remote.token),
-    });
-    if (!res.ok) throw new Error(`push rejected: ${JSON.stringify(res.refs)}`);
+    const go = async () => {
+      const res = await git.push({
+        fs: this.fs,
+        cache: this.cache,
+        http,
+        dir: DIR,
+        url: remote.url,
+        ref: "loom-push",
+        remoteRef: branch,
+        onAuth: auth(remote.token),
+      });
+      if (!res.ok) throw new Error(`push rejected: ${JSON.stringify(res.refs)}`);
+    };
+    try {
+      await go();
+    } catch (e: any) {
+      if (!/missing (necessary )?objects?/i.test(String(e?.message ?? e)) || !(await this.deepen(true))) throw e;
+      await go();
+    }
   }
 
   /**

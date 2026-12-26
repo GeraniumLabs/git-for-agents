@@ -110,3 +110,34 @@ test("reading the files of a commit older than a shallow checkout deepens to it"
   assert.equal(await w.readText(files.get("main.txt")!.oid), "main 20\n");
   assert.equal(depthOf(w), 50, "one step was enough");
 });
+
+test("a push from a shallow workspace fetch sends the commits past the edge (branchy history, family-calendar #20)", async () => {
+  // Main, then a workspace that merges a short branch (2 deep) and a long one (6 deep): the short one reaches
+  // main inside the fetch depth, so nothing deepens before the push, and the long one's oldest commits lie past
+  // the shallow edge.
+  const work = join(root, "branchy");
+  git(root, "init", "-q", "-b", "main", work);
+  const commit = (name: string) => { writeFileSync(join(work, `${name}.txt`), `${name}\n`); git(work, "add", "."); git(work, "commit", "-q", "-m", name); };
+  for (let i = 1; i <= 12; i++) commit(`main-${i}`);
+  git(root, "clone", "-q", "--bare", "--single-branch", "-b", "main", work, "branchy-main.git");
+  git(work, "checkout", "-q", "-b", "long");
+  for (let i = 1; i <= 6; i++) commit(`long-${i}`);
+  git(work, "checkout", "-q", "-b", "short", "main");
+  commit("short-1");
+  commit("short-2");
+  git(work, "checkout", "-q", "long");
+  git(work, "merge", "-q", "--no-edit", "short");
+  commit("fixes");
+  git(root, "clone", "-q", "--bare", "--single-branch", "-b", "long", work, "branchy-ws.git");
+  git(join(root, "branchy-ws.git"), "symbolic-ref", "HEAD", "refs/heads/long");
+  git(join(root, "branchy-ws.git"), "branch", "-m", "long", "main");
+  git(join(root, "branchy-main.git"), "config", "http.receivepack", "true");
+
+  const w = await Workspace.open(remote("branchy-main"), "main", null, MERGE_HISTORY);
+  const tip = (await w.head())!;
+  const head = await w.fetchFrom("ws", remote("branchy-ws"), "main", 5);
+  assert.ok(await w.isAncestor(tip, head), "main is reachable inside the fetch, so the merge queue fast-forwards");
+  await w.pushBranch(remote("branchy-main"), head, "mergery-merge/test-fold", tip);
+  assert.equal(git(join(root, "branchy-main.git"), "rev-parse", "mergery-merge/test-fold"), head);
+  assert.equal(git(join(root, "branchy-main.git"), "rev-list", "--count", "mergery-merge/test-fold", "^main"), "10", "every commit of the workspace arrived");
+});
