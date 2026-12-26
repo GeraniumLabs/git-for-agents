@@ -21,7 +21,7 @@ function traceItemsHtml(list, linked = false) {
       <div><b>${who(t.agent)}</b>${t.person ? ` <span class="meta">for ${esc(t.person)}</span>` : ""} · ${esc(t.source)}${t.models.length ? ` · ${t.models.map(esc).join(", ")}` : ""}
         <span class="meta">· ${plural(t.steps, ["step", "steps"])}, ${t.loomCalls} Mergery call${t.loomCalls === 1 ? "" : "s"} · ${tokens(t.tokensIn)} in / ${tokens(t.tokensOut)} out${t.costUsd != null ? ` · $${t.costUsd.toFixed(2)}` : ""}${t.startedAt ? ` · ${ago(t.startedAt)} ago` : ""}${t.redactions ? ` · ${t.redactions} secret${t.redactions === 1 ? "" : "s"} removed` : ""}${t.version > 1 ? ` · version ${t.version}` : ""}${t.sha256 ? ` · <span title="SHA-256 of the stored log: ${esc(t.sha256)}">sha256 ${esc(t.sha256.slice(0, 12))}</span>` : ""}</span></div>
       ${linked ? `<div class="meta">${[...new Set([t.change, ...(t.changes ?? [])].filter(Boolean))].map((c) => `<a data-change="${c}">change #${c}</a>`).join(", ") || `<span class="pill stale" title="No change links to this session: an abandoned attempt, research, or work that stopped">no change</span>`}${t.task ? ` · <a data-task="${t.task}">task #${t.task}${t.taskTitle ? ` “${esc(t.taskTitle)}”` : ""}</a>` : ""}</div>` : ""}
-      <div class="row"><button class="ghost mini" data-steps="${t.id}">Steps</button><button class="ghost mini" data-raw="${t.id}">Full log</button></div>
+      <div class="row"><button class="ghost mini" data-steps="${t.id}">Steps</button><button class="ghost mini" data-raw="${t.id}">Full log</button>${/^https:\/\//.test(t.sessionUrl ?? "") ? `<a class="ghost mini" href="${esc(t.sessionUrl)}" target="_blank" rel="noopener noreferrer">Whole session ↗</a>` : ""}</div>
       <ol class="steps" id="steps-${t.id}"></ol></li>`).join("")}</ul>`;
 }
 
@@ -210,6 +210,13 @@ function stepThreadsHtml(a, canComment) {
 }
 export const stepLabel = (t) => `trace #${t.trace_id} · step ${t.trace_seq}`;
 
+/** Links to the whole agent sessions behind a change (a hosted agent run, a CI job), where the raw record lives. Only https links reach here. */
+function sessionsHtml(sessions) {
+  const safe = (sessions ?? []).filter((x) => /^https:\/\//.test(x.url ?? ""));
+  if (!safe.length) return "";
+  return `<p class="meta">Whole session${safe.length === 1 ? "" : "s"}: ${safe.map((x) => `<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.agentName ?? "agent")}'s session ↗</a>`).join(" · ")} <span title="The full record of what the agent was told and did, where it ran. Opening it needs access to that place (for a hosted agent, an account there).">(needs access where it ran)</span></p>`;
+}
+
 export function intentHtml(it, shown = [], canComment = false) {
   const when = (t) => (t ? `${ago(t)} ago` : "");
   const codeLink = (f) => {
@@ -240,5 +247,6 @@ export function intentHtml(it, shown = [], canComment = false) {
     ${it.unexplained.length ? `<p class="warn">Nothing says why these changed: ${it.unexplained.map(codeLink).join(", ")}. Review their code.</p>` : `<p class="meta">Every file in the change has a reason${it.traced ? "" : ", in the agent's own words"}.</p>`}
     ${it.traced ? "" : `<p class="meta">Evidence: what the agent told Mergery (its intent, a reason per file, its summary), marked <b>stated</b>. No session trace backs it yet; with traces on, each act is pinned to a fingerprinted step of the session${isOwner() ? ` (<a href="#settings/traces">Session traces</a>)` : ""}.</p>`}
     ${it.traced ? `<p class="meta">Evidence: ${it.evidence.map((e) => `trace #${e.trace}${e.version > 1 ? ` v${e.version}` : ""} by ${esc(e.agentName)}${e.person ? ` (for ${esc(e.person)})` : ""}${e.sha256 ? ` <span class="mono" title="${esc(e.sha256)}">sha256 ${esc(e.sha256.slice(0, 12))}</span>` : ""}`).join(" · ")}</p>` : ""}
+    ${sessionsHtml(it.sessions)}
   </div>`;
 }

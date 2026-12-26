@@ -24,7 +24,7 @@ import { USER_HEADER, githubTokenRequest, sameSecret, type User } from "./auth";
 import { KEY_KINDS, isKeyKind, seal, sealer, unseal, type KeyKind } from "./secrets";
 import { githubRepo, issueTask, openIssues, sourceUrl, type ImportSource, type Issue } from "./importer";
 import { checkSize } from "./attachments";
-import { redact, traceKeys, traceLimits } from "./traces";
+import { redact, sessionUrlOf, traceKeys, traceLimits } from "./traces";
 import { DEFAULT_REVIEW_AGENT, type ReviewAgentConfig } from "./reviewer";
 import { needsPerson } from "./notify";
 import { foldReviewAsks, type ReviewAskRow } from "./reviewasks";
@@ -369,6 +369,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
       "ALTER TABLE tags ADD COLUMN git_error TEXT",
       "ALTER TABLE tags ADD COLUMN mirror_oid TEXT",
       "ALTER TABLE tags ADD COLUMN mirror_error TEXT",
+      // A link to the whole agent session behind a change or trace (a hosted run, a CI job), from any agent.
+      "ALTER TABLE changes ADD COLUMN session_url TEXT",
+      "ALTER TABLE traces ADD COLUMN session_url TEXT",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
       "UPDATE changes SET status = 'closed' WHERE status = 'changes_requested' AND EXISTS (SELECT 1 FROM events e WHERE e.type = 'change.closed' AND e.change_id = changes.id)",
@@ -1951,8 +1954,9 @@ export class ProjectCoordinator extends DurableObject<Env> {
 
   // ── changes: the agent-native pull request ───────────────────────────────
 
-  async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string; baseChangeId?: number | null }) {
+  async submitChange(actor: Agent, body: { taskId: number; title?: string; summary?: string; context?: any; approach?: string; baseChangeId?: number | null; sessionUrl?: string | null }) {
     const task = this.task(body.taskId);
+    const sessionUrl = this.sessionUrlFrom(body);
     if (task.kind === "deliverable") throw new HttpError(400, `task ${body.taskId} is a deliverable task; use submit_deliverable instead of submit_change`);
     if (task.assignee !== actor.id) throw new HttpError(403, `task ${body.taskId} is assigned to ${task.assignee ? this.agentName(task.assignee as string) : "nobody"}, not to you (${actor.name}); claim it first`);
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
@@ -2003,7 +2007,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
         status, JSON.stringify(analysis.files), JSON.stringify(outside), JSON.stringify(analysis.symbols), JSON.stringify(explanationsOf((body as any).explanations)), now, now, this.humanOf(actor.id), baseChangeId)
       .one();
     const id = row.id as number;
-    this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?), skill_lint = ? WHERE id = ?", body.taskId, analysis.skillLint, id);
+    this.sql.exec("UPDATE changes SET team = (SELECT team FROM tasks WHERE id = ?), skill_lint = ?, session_url = ? WHERE id = ?", body.taskId, analysis.skillLint, sessionUrl ?? this.meta(`session_url:t${body.taskId}`), id);
     this.sql.exec("UPDATE tasks SET status = 'in_review', updated_at = ? WHERE id = ?", now, body.taskId);
     await this.saveContext(id, actor, body, analysis.patch, analysis.head, analysis.snapshot);
     await checkChangeIntent(this, id, analysis.patch);
@@ -2027,11 +2031,14 @@ export class ProjectCoordinator extends DurableObject<Env> {
     return { ...this.change(id), suggestedReviewers: status === "review" ? await rankedCandidates(this, id, 3) : [], ...(traceAsk ? { traceAsk } : {}), ...(hint ? { summaryHint: hint } : {}), ...(explainHint ? { explainHint } : {}) };
   }
 
-  async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null }, via: "push" | "sync" | null = null, analyzed?: Awaited<ReturnType<ProjectCoordinator["analyze"]>>) {
+  async updateChange(actor: Agent, id: number, body: { summary?: string; context?: any; title?: string; explanations?: unknown; baseChangeId?: number | null; sessionUrl?: string | null }, via: "push" | "sync" | null = null, analyzed?: Awaited<ReturnType<ProjectCoordinator["analyze"]>>) {
     if (body.summary != null) body = { ...body, summary: summaryOf(body.summary) };
     const ch = this.change(id);
     if (ch.agent_id !== actor.id) throw new HttpError(403, `change ${id} is ${this.agentName(ch.agent_id as string)}'s, not yours (${actor.name})`);
     if (ch.status === "merged" || ch.status === "merging") throw new HttpError(409, `change ${id} is ${ch.status}`);
+    const sessionUrl = this.sessionUrlFrom(body);
+    if (sessionUrl !== undefined) this.sql.exec("UPDATE changes SET session_url = ? WHERE id = ?", sessionUrl, id);
+    else if (!ch.session_url && this.meta(`session_url:t${ch.task_id}`)) this.sql.exec("UPDATE changes SET session_url = ? WHERE id = ?", this.meta(`session_url:t${ch.task_id}`), id);
     const analysis = analyzed ?? (await this.analyze(ch.workspace, ch.head as string | null, ch.base_version as number));
     // The merge queue may have taken the change while we were analyzing.
     if (["merged", "merging"].includes(this.change(id).status)) throw new HttpError(409, `change ${id} was merged meanwhile`);
@@ -4787,6 +4794,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
   private asksForTraces(person: string | undefined): boolean {
     return !!person && !!this.sql.exec("SELECT 1 FROM trace_keys WHERE person = ? AND kind = 'other' AND revoked_at IS NULL LIMIT 1", person).toArray().length;
   }
+  /** A change's session link from submit or update: sessionUrl, or context.sessionUrl; undefined when neither says. */
+  sessionUrlFrom(body: { sessionUrl?: unknown; context?: any }): string | null | undefined {
+    const given = body.sessionUrl !== undefined ? body.sessionUrl : body.context && typeof body.context === "object" && !Array.isArray(body.context) ? body.context.sessionUrl : undefined;
+    try { return sessionUrlOf(given); } catch (e) { throw new HttpError(400, (e as Error).message); }
+  }
+
   /** Whether a person has a hook uploading their agent's sessions, so asking that agent too would upload twice. */
   private hookedFor(person: string | undefined): boolean {
     return !!person && !!this.sql.exec("SELECT 1 FROM trace_keys WHERE person = ? AND kind != 'other' AND revoked_at IS NULL LIMIT 1", person).toArray().length;
@@ -4799,7 +4812,7 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const askAll = this.traceSettings.askAll;
     if (askAll ? this.hookedFor(actor.under?.id) : !this.asksForTraces(actor.under?.id)) return null;
     if (this.sql.exec(`SELECT 1 FROM traces WHERE ${LIVE_TRACE} AND agent_id = ? AND (change_id = ? OR EXISTS (SELECT 1 FROM json_each(traces.links) WHERE value = ?)) LIMIT 1`, actor.id, changeId, changeId).toArray().length) return null;
-    return `${askAll ? "This project collects session traces from every agent" : `${this.agentName(actor.under!.id)} turned on session traces`}: call attach_trace with change ${changeId} and no text: it gives you a link, and you upload your session log file to it with one curl (send the file itself, not a summary). ${TRACE_LOG_PLACES} Upload again with the same session id when you change it, so reviewers can check your intent.`;
+    return `${askAll ? "This project collects session traces from every agent" : `${this.agentName(actor.under!.id)} turned on session traces`}: call attach_trace with change ${changeId} and no text: it gives you a link, and you upload your session log file to it with one curl (send the file itself, not a summary). ${TRACE_LOG_PLACES} Upload again with the same session id when you change it, so reviewers can check your intent. With no log you can reach, pass sessionUrl on update_change instead: a link to your run where it ran.`;
   }
 
   private revokeTraceKey(actor: Agent, id: string) {

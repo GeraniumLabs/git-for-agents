@@ -26,6 +26,31 @@ export const TRACE_SOURCES: TraceSource[] = ["claude-code", "codex", "opencode",
  * Mergery's own step format, for a harness Mergery has no reader for: one
  * JSON object per line. Told to agents whose upload came out as plain text.
  */
+/**
+ * A link to the agent's whole session where it ran (a hosted agent's session page, a CI job, a tracing tool's run):
+ * the raw record behind a change, for any agent, and the only one for an agent whose harness keeps no log it can upload. https only, so a page never renders a javascript: link.
+ * Undefined when not given, null to clear; anything else that isn't an https URL is an error.
+ */
+export function sessionUrlOf(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || (typeof v === "string" && !v.trim())) return null;
+  const s = String(v).trim();
+  let u: URL | null = null;
+  try { u = new URL(s); } catch { /* below */ }
+  if (!u || u.protocol !== "https:" || s.length > 500) throw new TypeError("sessionUrl is an https link to your session (at most 500 characters), such as the page of the agent run or CI job");
+  return u.toString();
+}
+
+/**
+ * A commit's session trailer: `Agent-Session: <https link>`, which any agent or runner can write, or a harness's own
+ * name for it (Claude Code writes `Claude-Session:`). The link to the run that made the commit.
+ */
+export function sessionTrailer(message: string): string | null {
+  const m = /^(?:Agent|Claude)-Session:\s*(https:\/\/\S+)\s*$/im.exec(message ?? "");
+  if (!m) return null;
+  try { return sessionUrlOf(m[1]) ?? null; } catch { return null; }
+}
+
 export const STEP_FORMAT = 'One JSON object per line: {"ts": "2026-11-15T09:30:00Z" or epoch ms, "kind": "prompt" | "message" | "thought" | "tool_call" | "tool_result" | "error", "text": "what was said", "tool": "the tool\'s name", "input": {its arguments}, "output": "its result", "model": "model id", "tokensIn": n, "tokensOut": n}. Only kind is required; send source "steps".';
 const STEP_KINDS = new Set(["prompt", "context", "thought", "message", "tool_call", "tool_result", "error"]);
 

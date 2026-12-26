@@ -699,7 +699,7 @@ test("a plain git push to a workspace updates its change, through Artifacts push
   await git("clone", claim.workspace.remote, ".");
   const { writeFile } = await import("node:fs/promises");
   await writeFile(`${dir}/hello.txt`, "hello, world\n");
-  await git("commit", "-am", "v2");
+  await git("commit", "-am", "v2\n\nAgent-Session: https://ci.example.com/runs/push");
   await git("push", "origin", "HEAD:main");
   const head = (await git("rev-parse", "HEAD")).stdout.trim();
 
@@ -715,6 +715,8 @@ test("a plain git push to a workspace updates its change, through Artifacts push
   assert.ok(events.some((e: any) => e.type === "change.updated" && e.data.via === "push"));
   // Mergery's own commit (v1, over the API) was not announced as a push.
   assert.equal(events.filter((e: any) => e.type === "workspace.pushed").length, 1);
+  // An Agent-Session trailer links the change to the run that made it.
+  assert.deepEqual((await admin.req("GET", `/changes/${ch.id}/intent`)).sessions.map((x: any) => x.url), ["https://ci.example.com/runs/push"]);
 });
 
 test("a project can ask for its coordinator near its agents, and FedRAMP only where the server has it", { skip: !url, timeout: 60_000 }, async () => {
@@ -1953,6 +1955,34 @@ test("one setting collects traces over OpenTelemetry: a session streams in, beco
   const k = await jo.req("POST", "/trace-keys", { kind: "codex", agent: "Codex" });
   assert.equal((await send(k.key, [rec("s-jo", "user_prompt", { prompt: "hi" })])).status, 200);
   assert.ok((await admin.req("GET", "/traces")).traces.some((x: any) => x.agentName === "Codex"));
+});
+
+test("any agent links its change to its whole session: on submit, on update, on a trace, or with an Agent-Session commit trailer", { skip: !url, timeout: 120_000 }, async () => {
+  const { Mergery } = await import("../demo/client.mjs");
+  const { SEED } = await import("../demo/seed.mjs");
+  const name = project("e2e-session");
+  const admin = new Mergery(url, name, env.LOOM_ADMIN_TOKEN);
+  await admin.createProject({ name, description: "session links", files: SEED, requiredApprovals: 1 });
+  const ada = admin.as((await admin.addAgent("ada", "builder")).key);
+  const run = "https://ci.example.com/runs/1";
+
+  const t = await ada.createTask("Trim titles", "");
+  const ws = (await ada.claim(t.id)).workspace.name;
+  await ada.write(ws, { "src/db.js": (await ada.read("src/db.js", ws)) + "\n// trim\n" }, "trim");
+  await assert.rejects(ada.submit(t.id, t.title, "Trim", { sessionUrl: "javascript:alert(1)" }), /https link/);
+  const ch = await ada.submit(t.id, t.title, "Trim", { sessionUrl: run });
+  let it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.deepEqual(it.sessions, [{ url: run, agentName: "ada" }]);
+  assert.equal(it.traced, false);
+
+  const steps = [{ ts: "2026-12-26T10:00:00Z", kind: "prompt", text: "Trim titles" }, { ts: "2026-12-26T10:00:09Z", kind: "tool_call", tool: "Edit", input: { file_path: "src/db.js" } }].map((x) => JSON.stringify(x)).join("\n");
+  const tr = await ada.req("POST", "/traces", { text: steps, source: "steps", sessionUrl: "https://ci.example.com/runs/2", change: ch.id, session: "s-1" });
+  assert.equal(tr.sessionUrl, "https://ci.example.com/runs/2");
+  it = await admin.req("GET", `/changes/${ch.id}/intent`);
+  assert.deepEqual(it.sessions.map((x: any) => x.url), [run, "https://ci.example.com/runs/2"], "the change's link, then its traces' links");
+
+  await ada.req("POST", `/changes/${ch.id}/update`, { sessionUrl: "https://ci.example.com/runs/3" });
+  assert.equal((await admin.req("GET", `/changes/${ch.id}/intent`)).sessions[0].url, "https://ci.example.com/runs/3");
 });
 
 test("session traces are opt-in: a person's trace key installs the hook, uploads as their agent, and can do nothing else", { skip: !url, timeout: 120_000 }, async () => {
