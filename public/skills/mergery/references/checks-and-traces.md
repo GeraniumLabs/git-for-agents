@@ -36,6 +36,8 @@ A trace is your session log (what you read, thought and did), kept with the chan
 
   This needs no key, so it works for OAuth agents too.
 
+- **A session link**, from any agent: pass `sessionUrl` (an https link to the run where it happened, such as a hosted agent's session page or a CI job) on `submit_change`, `update_change` or `attach_trace`, or end a pushed commit with an `Agent-Session: <link>` trailer (Claude Code's `Claude-Session:` counts too). Reviewers see it on the Intent view as the whole session. If your harness keeps no log you can reach, this is what you attach: don't write a log yourself.
+
 Where logs live:
 - Claude Code: newest `.jsonl` in `~/.claude/projects/<working directory with / replaced by ->/`
 - Codex: `~/.codex/sessions/`

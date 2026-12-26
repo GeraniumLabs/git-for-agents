@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, mentionsOf, otelSetup, otlpLogLines, otlpSpanId, parseTrace, promptOf, redact, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
+import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, mentionsOf, otelSetup, otlpLogLines, otlpSpanId, parseTrace, promptOf, redact, sessionTrailer, sessionUrlOf, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -414,4 +414,19 @@ test("otelSetup: environment variables for Claude Code, an [otel] block for Code
   const cx = otelSetup("https://mergery.dev", "acme", "codex", "k") as any;
   assert.match(cx.toml, /^\[otel\]\nlog_user_prompt = true\n/);
   assert.match(cx.toml, /endpoint = "https:\/\/mergery\.dev\/api\/projects\/acme\/otlp\/v1\/logs", protocol = "json", headers = \{ "Authorization" = "Bearer k" \}/);
+});
+
+test("session links: https only, and an Agent-Session commit trailer (or Claude Code's Claude-Session) names one", () => {
+  assert.equal(sessionUrlOf(undefined), undefined);
+  assert.equal(sessionUrlOf(""), null);
+  assert.equal(sessionUrlOf(null), null);
+  assert.equal(sessionUrlOf(" https://claude.ai/code/session_01Abc "), "https://claude.ai/code/session_01Abc");
+  assert.throws(() => sessionUrlOf("javascript:alert(1)"), /https link/);
+  assert.throws(() => sessionUrlOf("http://example.com/s"), /https link/);
+  assert.throws(() => sessionUrlOf(`https://x.dev/${"a".repeat(600)}`), /500/);
+  const msg = "Trim titles\n\nBody text.\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01Abc\n";
+  assert.equal(sessionTrailer(msg), "https://claude.ai/code/session_01Abc");
+  assert.equal(sessionTrailer("Fix\n\nAgent-Session: https://ci.example.com/runs/7"), "https://ci.example.com/runs/7");
+  assert.equal(sessionTrailer("no trailer here"), null);
+  assert.equal(sessionTrailer("Claude-Session: javascript:alert(1)"), null);
 });

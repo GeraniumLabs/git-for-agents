@@ -10,7 +10,7 @@ import { HttpError, LIVE_TRACE, TRACE_LOG_PLACES, json, randomId, sha256 } from 
 import { AttachmentError, bytesOf, checkSize, cleanName, sha256 as digestOf, kindOf, serveHeaders, typeOf } from "../attachments";
 import { type FileChange } from "../gitops";
 import { KEY_KINDS, type KeyKind } from "../secrets";
-import { MAX_TRACE_BYTES, STEP_FORMAT, type Step, TRACE_SOURCES, type TraceSource, checkPattern, detectSource, dropThoughts, gunzip, gzip, intentOf, intentToOtlp, mentionsOf, otelSetup, otlpLogLines, parseTrace, redact, sha256Hex, statedIntent, toOtlp, traceKeys } from "../traces";
+import { MAX_TRACE_BYTES, STEP_FORMAT, type Step, TRACE_SOURCES, type TraceSource, checkPattern, detectSource, dropThoughts, gunzip, gzip, intentOf, intentToOtlp, mentionsOf, otelSetup, otlpLogLines, parseTrace, redact, sessionUrlOf, sha256Hex, statedIntent, toOtlp, traceKeys } from "../traces";
 
 /** attach_trace's upload links: an hour, a few dozen uploads. */
 const TRACE_LINK_MS = 3600_000;
@@ -47,7 +47,7 @@ export function traceCount(co: Coord, changeId: number): number {
 
 export function traceView(co: Coord, r: any) {
   return {
-    id: r.id, agent: r.agent_id, agentName: co.agentName(r.agent_id), source: r.source, sessionId: r.session_id, runner: r.runner,
+    id: r.id, agent: r.agent_id, agentName: co.agentName(r.agent_id), source: r.source, sessionId: r.session_id, runner: r.runner, sessionUrl: r.session_url ?? null,
     task: r.task_id, change: r.change_id, changes: JSON.parse(r.links ?? "[]"), models: JSON.parse(r.models ?? "[]"),
     startedAt: r.started_at, endedAt: r.ended_at, steps: r.step_count, loomCalls: r.loom_calls, tokensIn: r.tokens_in, tokensOut: r.tokens_out, costUsd: r.cost_usd,
     size: r.size, stored: r.stored, redactions: r.redactions, redactionKinds: JSON.parse(r.redaction_kinds ?? "{}"), thoughts: !!r.thoughts,
@@ -167,6 +167,7 @@ export async function traceUploadLink(co: Coord, actor: Agent, body: any, url: U
     const v = body?.[k];
     if (v !== undefined && v !== null && v !== "") params[k] = String(v).slice(0, 200);
   }
+  try { const s = sessionUrlOf(body?.sessionUrl); if (s) params.sessionUrl = s; } catch (e) { throw new HttpError(400, (e as Error).message); }
   if (params.source && !TRACE_SOURCES.includes(params.source as TraceSource)) throw new HttpError(400, `source is one of ${TRACE_SOURCES.join(", ")}`);
   if (params.change && !Number.isFinite(Number(params.change))) throw new HttpError(400, "change is a change id");
   if (params.task && !Number.isFinite(Number(params.task))) throw new HttpError(400, "task is a task id");
@@ -274,6 +275,8 @@ export async function uploadTrace(co: Coord, actor: Agent, req: Request, body: a
   const now = Date.now();
   const expires = limits.days > 0 ? now + limits.days * 86_400_000 : null;
   const runner = body.runner ? String(body.runner).slice(0, 80) : null;
+  let sessionUrl: string | null | undefined;
+  try { sessionUrl = sessionUrlOf(body.sessionUrl); } catch (e) { throw new HttpError(400, (e as Error).message); }
   const models = parsed.models.length ? parsed.models : body.model ? [String(body.model).slice(0, 80)] : [];
   const cols = [actor.id, taskId, changeId, JSON.stringify(links), source, sessionOf, runner, JSON.stringify(models), parsed.startedAt, parsed.endedAt,
     parsed.steps.length, parsed.steps.filter((x) => x.loomCall && x.kind === "tool_call").length, parsed.tokensIn, parsed.tokensOut, parsed.costUsd,
@@ -281,8 +284,8 @@ export async function uploadTrace(co: Coord, actor: Agent, req: Request, body: a
   const version = earlier ? (earlier.version ?? 1) + 1 : 1;
   const id = co.sql.exec(`INSERT INTO traces (agent_id, task_id, change_id, links, source, session_id, runner, models, started_at, ended_at,
     step_count, loom_calls, tokens_in, tokens_out, cost_usd, size, stored, redactions, redaction_kinds, thoughts, created_at, updated_at, expires_at,
-    sha256, original_sha256, version)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, ...cols, now, now, expires, sha, originalSha, version).one().id as number;
+    sha256, original_sha256, version, session_url)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, ...cols, now, now, expires, sha, originalSha, version, sessionUrl ?? earlier?.session_url ?? null).one().id as number;
   try {
     const keys = traceKeys(co.project, id);
     await Promise.all([
@@ -505,13 +508,26 @@ export async function changeIntent(co: Coord, id: number, opts: { traces?: boole
     // The person the change's agent worked for when it was submitted.
     directedBy: co.humanRef((ch.human as string | null) ?? co.humanOf(ch.agent_id))?.login ?? null,
     person, agent,
-    evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: co.agentName(t.agent_id), person: co.humanRef(co.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id })),
+    evidence: traces.map((t) => ({ trace: t.id, agent: t.agent_id, agentName: co.agentName(t.agent_id), person: co.humanRef(co.humanOf(t.agent_id))?.login ?? null, version: t.version ?? 1, sha256: t.sha256, session: t.session_id, runner: t.runner ?? null, sessionUrl: t.session_url ?? null })),
+    // Links to the whole sessions behind the change, where they ran: the raw record, for whoever can open it.
+    sessions: sessionLinks(co, ch, linked),
     unexplained: paths.filter((p) => !agent.some((a) => a.kind === "edit" && (a.why || a.trace) && a.files.some((f: string) => f === p || f.endsWith(`/${p}`)))),
     ...(traces.length < linked.length ? {
       tracesHidden: linked.length - traces.length,
       note: `${linked.length - traces.length} session trace${linked.length - traces.length === 1 ? "" : "s"} on this change ${linked.length - traces.length === 1 ? "is" : "are"} left out: only the project's people can read traces, unless an owner lets agents read them in Settings. This is the agent's stated intent, people's decisions and reviews; unexplained counts only the reasons shown here.`,
     } : {}),
   };
+}
+
+/** The change's own session link (from submit, update or a commit's Claude-Session trailer) and its traces' links, once each. */
+export function sessionLinks(co: Coord, ch: any, traces: any[]): { url: string; agentName: string | null }[] {
+  const out: { url: string; agentName: string | null }[] = [];
+  const add = (url: unknown, agent: unknown) => {
+    if (typeof url === "string" && url && !out.some((o) => o.url === url)) out.push({ url, agentName: co.agentName(agent as string) ?? null });
+  };
+  add(ch.session_url, ch.agent_id);
+  for (const t of traces) add(t.session_url, t.agent_id);
+  return out;
 }
 
 /** The files of a change that neither a trace nor the author's own words explain, for a nudge at submit. */

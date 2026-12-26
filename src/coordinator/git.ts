@@ -12,6 +12,7 @@ import type { Coord } from "./context";
 import { assertInScope } from "./quotas";
 import { HttpError, json } from "./shared";
 import { traceCount } from "./traces";
+import { sessionTrailer } from "../traces";
 import { type Push, subscribePushes } from "../events";
 import { FilesShapeError, normalizeFiles } from "../files";
 import { aliasUrl } from "../gitalias";
@@ -407,8 +408,9 @@ export async function onPush(co: Coord, p: Push) {
   if (p.after && co.meta(`pushed:${p.repo}`) === p.after) return { ignored: "Mergery's own push" };
   co.readCache.drop(p.repo);
   co.emit("workspace.pushed", { actor: ws.agent_id, task: ws.task_id, data: { workspace: p.repo, head: p.after, before: p.before, commits: p.commits } });
-  const ch = co.sql.exec("SELECT id, agent_id, head FROM changes WHERE task_id = ? AND workspace = ? AND status NOT IN ('merged','merging','abandoned','closed')", ws.task_id, p.repo).toArray()[0];
+  const ch = co.sql.exec("SELECT id, agent_id, head, session_url FROM changes WHERE task_id = ? AND workspace = ? AND status NOT IN ('merged','merging','abandoned','closed')", ws.task_id, p.repo).toArray()[0];
   if (!ch) return await submitOnPush(co, ws, p);
+  if (!ch.session_url) await sessionFromPush(co, ws, p);
   if (p.after && ch.head === p.after) return { change: ch.id, unchanged: true };
   const owner = co.sql.exec("SELECT id, name, role FROM agents WHERE id = ?", ch.agent_id).toArray()[0] as unknown as Agent | undefined;
   if (!owner) return { change: ch.id, ignored: "its author is gone" };
@@ -419,6 +421,33 @@ export async function onPush(co: Coord, p: Push) {
     // Merging meanwhile, or nothing against main any more: the push stays in the activity.
     if (e instanceof HttpError) return { change: ch.id, ignored: e.message };
     throw e;
+  }
+}
+
+/**
+ * A pushed commit can name the run that made it (an `Agent-Session:` trailer, or Claude Code's `Claude-Session:`): the task's change links to it,
+ * so reviewers can open the whole session. Remembered per task, so a change submitted after the push finds it too.
+ */
+export function noteSession(co: Coord, taskId: number, message: string) {
+  const session = sessionTrailer(message);
+  if (!session || co.meta(`session_url:t${taskId}`) === session) return;
+  co.setMeta(`session_url:t${taskId}`, session);
+  co.sql.exec("UPDATE changes SET session_url = ? WHERE task_id = ? AND status NOT IN ('merged','abandoned','closed') AND session_url IS NULL", session, taskId);
+}
+
+/**
+ * A push to a change that has no session link yet: read the pushed commit's message for one. Only the first few
+ * pushes of a task are read, so an agent that never writes the trailer costs nothing after them.
+ */
+async function sessionFromPush(co: Coord, ws: any, p: Push) {
+  const tries = Number(co.meta(`session_tries:t${ws.task_id}`) ?? "0");
+  if (!p.after || tries >= 3 || co.meta(`session_url:t${ws.task_id}`)) return;
+  co.setMeta(`session_tries:t${ws.task_id}`, String(tries + 1));
+  try {
+    const w = await openRepo(co, remote(co, ws.name, await token(co, ws.name, "read")), "read");
+    noteSession(co, ws.task_id, (await w.log(p.after, 1))[0]?.message ?? "");
+  } catch (e) {
+    console.error("reading the pushed commit for its session", ws.name, e);
   }
 }
 
@@ -442,6 +471,7 @@ export async function submitOnPush(co: Coord, ws: any, p: Push) {
     console.error("reading the pushed commit", ws.name, e);
     return { change: null };
   }
+  noteSession(co, ws.task_id, message);
   const sub = submitTrailers(message);
   if (!sub) return { change: null };
   try {
