@@ -10,6 +10,7 @@
 // record, and its comments open threads the author answers.
 
 import Anthropic from "@anthropic-ai/sdk";
+import { isBinaryText } from "./gitcore";
 
 export interface ReviewAgentConfig {
   enabled: boolean;
@@ -87,17 +88,51 @@ export function isLowSignalFile(path: string): boolean {
   return /\.(min\.js|min\.css|map)$/i.test(base);
 }
 
+/**
+ * A patch cut into one piece per file. Mergery's own diffs (unifiedDiff) start
+ * each file at `--- a/…` / `+++ b/…`; git's at `diff --git`. Hunk lengths are
+ * followed, so a removed line that itself starts with "-- " doesn't start a file.
+ * Text before any file header, or a patch with none, is one piece with no path.
+ */
 export function splitPatchByFile(patch: string): { path: string; text: string }[] {
   if (!patch) return [];
-  const parts = patch.split(/(?=^diff --git )/m).filter((p) => p.length > 0);
-  if (parts.length === 1 && !parts[0].startsWith("diff --git ")) {
-    return [{ path: "", text: parts[0] }];
+  const lines = patch.split(/(?<=\n)/);
+  const files: { path: string; text: string; minus: boolean }[] = [];
+  let cur: { path: string; text: string; minus: boolean } | null = null;
+  let oldLeft = 0, newLeft = 0;
+  const strip = (l: string, side: string) => l.slice(4).replace(/\r?\n$/, "").replace(/\t.*$/, "").replace(new RegExp(`^${side}/`), "");
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (oldLeft > 0 || newLeft > 0) {
+      if (l.startsWith("-")) oldLeft--;
+      else if (l.startsWith("+")) newLeft--;
+      else if (!l.startsWith("\\")) { oldLeft--; newLeft--; }
+    } else if (l.startsWith("diff --git ")) {
+      const m = l.match(/^diff --git a\/(.+?) b\/(.+?)\r?\n?$/);
+      cur = { path: m ? m[2] : "", text: "", minus: false };
+      files.push(cur);
+    } else if (l.startsWith("--- ") && lines[i + 1]?.startsWith("+++ ")) {
+      const minus = strip(l, "a"), plus = strip(lines[i + 1], "b");
+      const path = plus === "/dev/null" ? minus : plus;
+      // The --- line of a `diff --git` file belongs to it; any other starts a file of its own.
+      if (cur && cur.text.startsWith("diff --git ") && !cur.minus) { cur.minus = true; if (!cur.path) cur.path = path; }
+      else { cur = { path, text: "", minus: true }; files.push(cur); }
+    } else {
+      const h = l.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
+      if (h) { oldLeft = h[1] === undefined ? 1 : Number(h[1]); newLeft = h[2] === undefined ? 1 : Number(h[2]); }
+    }
+    if (!cur) { cur = { path: "", text: "", minus: false }; files.push(cur); }
+    cur.text += l;
   }
-  return parts.map((text) => {
-    const firstLine = text.split("\n", 1)[0];
-    const m = firstLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
-    return { path: m ? m[2] : "", text };
-  });
+  return files.map(({ path, text }) => ({ path, text }));
+}
+
+/** A file's diff whose lines are binary bytes (a patch saved before diffs named binaries): its header and one line. */
+function binaryStub(file: { path: string; text: string }): string | null {
+  const body = file.text.split("\n").slice(0, 400).join("\n");
+  if (!isBinaryText(body)) return null;
+  const header = file.text.split("\n").filter((l, i) => i < 6 && /^(diff --git |--- |\+\+\+ )/.test(l));
+  return `${header.join("\n")}${header.length ? "\n" : ""}Binary file ${file.path || "(unnamed)"} changed (not shown)\n`;
 }
 
 export function packPatchChunks(
@@ -117,11 +152,21 @@ export function packPatchChunks(
     }
   };
 
+  // Small files first, in patch order, then the big ones (over a quarter of a chunk): one huge
+  // generated file early on would otherwise fill the chunks and leave the code unread.
+  const kept: { path: string; text: string }[] = [];
   for (const file of files) {
     if (file.path && isLowSignalFile(file.path)) {
       skipped.push(file.path);
       continue;
     }
+    const stub = binaryStub(file);
+    kept.push(stub ? { path: file.path, text: stub } : file);
+  }
+  const big = (f: { text: string }) => f.text.length > limit / 4;
+  const ordered = [...kept.filter((f) => !big(f)), ...kept.filter(big)];
+
+  for (const file of ordered) {
     if (file.text.length > limit) {
       flush();
       const label = file.path || "this file";

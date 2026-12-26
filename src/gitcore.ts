@@ -185,11 +185,30 @@ export function mergeText(base: string, ours: string, theirs: string): { text: s
   return { text, hunks };
 }
 
-/** A unified diff for one file, with three lines of context. */
+/**
+ * Whether a blob read as text (UTF-8, bad bytes replaced) is really binary:
+ * git's own test, a NUL in the first 8000 bytes, or text where more than 1 in
+ * 100 characters didn't decode. An image diffed line by line is megabytes of
+ * noise that pushes the real code out of every reader's budget.
+ */
+export function isBinaryText(s: string | null): boolean {
+  if (!s) return false;
+  const head = s.slice(0, 8000);
+  if (head.includes("\0")) return true;
+  let bad = 0;
+  for (let i = 0; i < head.length; i++) if (head.charCodeAt(i) === 0xfffd) bad++;
+  return bad > 2 && bad * 100 > head.length;
+}
+
+/** A unified diff for one file, with three lines of context. A binary file is one line, as git shows it. */
 export function unifiedDiff(path: string, before: string | null, after: string | null): string {
   const split = (s: string | null) => (s ? s.replace(/\n$/, "").split("\n") : []);
-  const a = split(before), b = split(after);
   const header = `--- ${before === null ? "/dev/null" : "a/" + path}\n+++ ${after === null ? "/dev/null" : "b/" + path}\n`;
+  if (isBinaryText(before) || isBinaryText(after)) {
+    if (before === after) return "";
+    return `${header}Binary files ${before === null ? "/dev/null" : "a/" + path} and ${after === null ? "/dev/null" : "b/" + path} differ\n`;
+  }
+  const a = split(before), b = split(after);
   const chunks = diffIndices(a, b);
   if (!chunks.length) return "";
   const CTX = 3;
