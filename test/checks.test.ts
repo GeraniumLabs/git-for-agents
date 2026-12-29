@@ -30,22 +30,27 @@ test("isOomKill detects exit 137 with no output beyond the [Mergery] header", ()
 
 const { RunLine, replacedResult } = await import("../src/checks");
 
-test("check runs from different callers wait their turn; none stops another", async () => {
-  const line = new RunLine();
-  const a = { caller: "agent:a:task:1", stop: () => { throw new Error("a must not be stopped"); } };
+test("separate runs go side by side on their own machines, then wait their turn; none stops another", async () => {
+  const line = new RunLine(2);
+  const never = () => { throw new Error("a separate run must not be stopped"); };
+  const a = { caller: "agent:a:task:1", stop: never };
+  const b = { caller: "agent:b:task:2", stop: never };
   assert.equal(await line.enter(a, 1000), "go");
-  const b = { caller: "agent:b:task:2" };
-  const bTurn = line.enter(b, 1000);
-  assert.equal(line.current, a, "b waits while a runs");
-  line.leave(a);
-  assert.equal(await bTurn, "go");
-  assert.equal(line.current, b);
+  assert.equal(await line.enter(b, 1000), "go");
+  assert.deepEqual([a.lane, b.lane].sort(), [0, 1], "each on its own machine");
+  const c = { caller: "merge" } as { caller: string; lane?: number };
+  const cTurn = line.enter(c, 1000);
+  assert.equal(line.waiting.length, 1, "past the cap, c waits");
   line.leave(b);
-  assert.equal(line.current, null);
+  assert.equal(await cTurn, "go");
+  assert.equal(c.lane, b.lane, "c takes the machine b left");
+  line.leave(a);
+  line.leave(c);
+  assert.equal(line.running.length, 0);
 });
 
 test("a rerun from the same caller replaces its older run, running or waiting", async () => {
-  const line = new RunLine();
+  const line = new RunLine(1);
   let stopped = 0;
   const first = { caller: "agent:a:task:1", stop: () => { stopped++; } };
   assert.equal(await line.enter(first, 1000), "go");
@@ -66,14 +71,24 @@ test("a rerun from the same caller replaces its older run, running or waiting", 
   assert.equal(stopped, 1);
 });
 
+test("a replacement with a free machine starts at once beside the run it stops", async () => {
+  const line = new RunLine(2);
+  let stopped = 0;
+  const first = { caller: "merge", stop: () => { stopped++; } };
+  await line.enter(first, 1000);
+  const next = { caller: "merge" };
+  assert.equal(await line.enter(next, 1000), "go");
+  assert.equal(stopped, 1);
+});
+
 test("a run that waits past its limit gives up as busy and leaves the line", async () => {
-  const line = new RunLine();
+  const line = new RunLine(1);
   const a = { caller: "a" };
   await line.enter(a, 1000);
   assert.equal(await line.enter({ caller: "b" }, 10), "busy");
   assert.equal(line.waiting.length, 0);
   line.leave(a);
-  assert.equal(line.current, null);
+  assert.equal(line.running.length, 0);
 });
 
 test("a replaced run says so and is not read as a memory kill", () => {
