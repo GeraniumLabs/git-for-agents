@@ -100,14 +100,14 @@
     <a class="button ghost" href="#reference">Command reference</a>
   </div>
   <div class="cmd">
-    <code id="cargo-install-cmd">cargo install --git https://github.com/GeraniumLabs/git-for-agents mergery</code>
+    <code id="cargo-install-cmd">curl -fsSL https://mergery.dev/install.sh | sh</code>
     <button type="button" data-copy="#cargo-install-cmd">Copy</button>
   </div>
 </div></section>
 
 <section class="band alt" id="downloads"><div class="wrap">
   <h2>Downloads</h2>
-  <p class="sub">Prebuilt binaries are compiled for five targets from <code>.github/workflows/cli-release.yml</code> and published on GitHub Releases under <code>cli-v*</code> tags.</p>
+  <p class="sub">Prebuilt binaries for five targets, built by <code>.github/workflows/cli-release.yml</code> and published on GitHub Releases. On Linux or macOS, <code>curl -fsSL https://mergery.dev/install.sh | sh</code> picks the right one, checks its checksum and puts <code>mergery</code> in <code>~/.local/bin</code>.</p>
   <div class="dl-grid" id="dl-grid">
     <article class="card dl-card" data-os="mac" data-arch="arm64">
       <div class="dl-head">
@@ -116,7 +116,7 @@
       </div>
       <div class="dl-meta"><code>aarch64-apple-darwin</code> <span class="pill">.tar.gz</span></div>
       <p class="dl-file"><code>mergery-aarch64-apple-darwin.tar.gz</code></p>
-      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">Download from Releases</a>
+      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases/latest/download/mergery-aarch64-apple-darwin.tar.gz" rel="noopener">Download</a>
     </article>
 
     <article class="card dl-card" data-os="mac" data-arch="x64">
@@ -126,7 +126,7 @@
       </div>
       <div class="dl-meta"><code>x86_64-apple-darwin</code> <span class="pill">.tar.gz</span></div>
       <p class="dl-file"><code>mergery-x86_64-apple-darwin.tar.gz</code></p>
-      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">Download from Releases</a>
+      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases/latest/download/mergery-x86_64-apple-darwin.tar.gz" rel="noopener">Download</a>
     </article>
 
     <article class="card dl-card" data-os="linux" data-arch="x64">
@@ -136,7 +136,7 @@
       </div>
       <div class="dl-meta"><code>x86_64-unknown-linux-gnu</code> <span class="pill">.tar.gz</span></div>
       <p class="dl-file"><code>mergery-x86_64-unknown-linux-gnu.tar.gz</code></p>
-      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">Download from Releases</a>
+      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases/latest/download/mergery-x86_64-unknown-linux-gnu.tar.gz" rel="noopener">Download</a>
     </article>
 
     <article class="card dl-card" data-os="linux" data-arch="arm64">
@@ -146,7 +146,7 @@
       </div>
       <div class="dl-meta"><code>aarch64-unknown-linux-gnu</code> <span class="pill">.tar.gz</span></div>
       <p class="dl-file"><code>mergery-aarch64-unknown-linux-gnu.tar.gz</code></p>
-      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">Download from Releases</a>
+      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases/latest/download/mergery-aarch64-unknown-linux-gnu.tar.gz" rel="noopener">Download</a>
     </article>
 
     <article class="card dl-card" data-os="windows" data-arch="x64">
@@ -156,10 +156,10 @@
       </div>
       <div class="dl-meta"><code>x86_64-pc-windows-msvc</code> <span class="pill">.zip</span></div>
       <p class="dl-file"><code>mergery-x86_64-pc-windows-msvc.zip</code></p>
-      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">Download from Releases</a>
+      <a class="button ghost" href="https://github.com/GeraniumLabs/git-for-agents/releases/latest/download/mergery-x86_64-pc-windows-msvc.zip" rel="noopener">Download</a>
     </article>
   </div>
-  <p class="dl-note" id="dl-note">Prebuilt archives and checksum files appear on <a href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">GitHub Releases</a> after the first <code>cli-v*</code> tag is pushed. Each release includes per-archive <code>.sha256</code> files and a combined <code>SHA256SUMS.txt</code>.</p>
+  <p class="dl-note" id="dl-note">Each button fetches the latest release. Every version, with per-archive <code>.sha256</code> files and a combined <code>SHA256SUMS.txt</code>, is on <a href="https://github.com/GeraniumLabs/git-for-agents/releases" rel="noopener">GitHub Releases</a>.</p>
 </div></section>
 
 <section class="band" id="install"><div class="wrap">

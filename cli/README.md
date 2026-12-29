@@ -6,7 +6,15 @@ A fast, standalone Rust CLI for interacting with [Mergery](https://mergery.dev) 
 
 ### Download a prebuilt binary
 
-Grab the archive for your platform from the [GitHub Releases](https://github.com/GeraniumLabs/git-for-agents/releases) page (tags matching `cli-v*`), verify its SHA256 checksum, and place `mergery` on your `PATH`.
+On Linux or macOS:
+
+```bash
+curl -fsSL https://mergery.dev/install.sh | sh
+```
+
+It picks the build for your machine, checks its SHA256 checksum and installs `mergery` to `~/.local/bin` (set `MERGERY_INSTALL_DIR` to change that, `MERGERY_VERSION` to pin a version).
+
+Or grab the archive for your platform from [mergery.dev/cli](https://mergery.dev/cli#downloads) or [GitHub Releases](https://github.com/GeraniumLabs/git-for-agents/releases) (tags `cli-v*`), verify its SHA256 checksum, and place `mergery` on your `PATH`.
 
 Supported release targets:
 - Linux: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
@@ -22,6 +30,10 @@ cargo install --git https://github.com/GeraniumLabs/git-for-agents mergery
 ```
 
 From a clone of the repository: `cargo install --path cli`.
+
+### Releasing
+
+`.github/workflows/cli-release.yml` publishes `cli-v<version>` from `version` in `cli/Cargo.toml` the first time that version reaches GitHub `main`. To ship a new CLI, bump the version in a change; nobody needs to push a tag.
 
 ## Quickstart
 

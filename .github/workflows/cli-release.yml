@@ -1,7 +1,22 @@
 name: CLI Release
 
+# Builds the CLI for five targets and publishes a GitHub Release named
+# cli-v<version>, where <version> is the one in cli/Cargo.toml.
+#
+# Mergery mirrors only main to GitHub, never tags, so a release cannot wait
+# for someone to push a tag. Instead every push to main that touches cli/
+# (or this file) checks whether cli-v<version> exists yet; if not, it builds
+# and publishes it, creating the tag at that commit. To ship a new CLI, land a
+# change that bumps `version` in cli/Cargo.toml. Pushing a cli-v* tag by hand
+# and "Run workflow" still work too.
+
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "cli/**"
+      - ".github/workflows/cli-release.yml"
     tags:
       - "cli-v*"
   pull_request:
@@ -9,11 +24,56 @@ on:
       - "cli/**"
       - ".github/workflows/cli-release.yml"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build every target but publish nothing"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: cli-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    name: Decide whether to release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' cli/Cargo.toml | head -n1)
+          if [ -z "$version" ]; then echo "::error::no version in cli/Cargo.toml"; exit 1; fi
+          tag="cli-v$version"
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "$tag" ]; then
+            echo "::error::tag ${{ github.ref_name }} does not match cli/Cargo.toml version $version"; exit 1
+          fi
+          release=false
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            if gh api "repos/${{ github.repository }}/releases/tags/$tag" >/dev/null 2>&1; then
+              echo "::notice::$tag is already released; bump version in cli/Cargo.toml to ship a new one"
+            else
+              release=true
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          build=$release
+          if [ "${{ inputs.dry_run }}" = "true" ]; then release=false; build=true; fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "CLI $version, tag $tag, release: $release" >> "$GITHUB_STEP_SUMMARY"
+
   test:
     name: Test CLI
     runs-on: ubuntu-latest
@@ -27,8 +87,8 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/cli-v') || github.event_name == 'workflow_dispatch'
+    needs: [plan, test]
+    if: needs.plan.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -89,8 +149,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/cli-v')
+    needs: [plan, build]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -110,4 +170,8 @@ jobs:
             artifacts/*.zip
             artifacts/*.sha256
             artifacts/SHA256SUMS.txt
+          tag_name: ${{ needs.plan.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Mergery CLI ${{ needs.plan.outputs.version }}
+          make_latest: true
           generate_release_notes: true
