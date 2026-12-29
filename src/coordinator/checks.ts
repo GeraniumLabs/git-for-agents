@@ -7,7 +7,7 @@
 import type { Agent } from "../coordinator";
 import type { Coord } from "./context";
 import { checkHint, withInstall } from "../brief";
-import { type CheckResult, type CheckSource, isOomKill, runCheck } from "../checks";
+import { CheckBusyError, type CheckResult, type CheckSource, isOomKill, runCheck } from "../checks";
 import { blame, mainRemote, openMain, remote, token } from "./git";
 import { enqueue, mergeMessage, recordConflict } from "./merge";
 import { assertCheckQuota, chargeChecks } from "./quotas";
@@ -93,7 +93,12 @@ export async function checkSource(co: Coord, w: GitRepo, commit: string): Promis
   return { source, done: () => w.deleteBranch(remote, branch).catch((e) => console.error("checks branch", branch, e)) };
 }
 
-export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDemand = false, commandOverride?: string, reusePass = false): Promise<CheckResult> {
+/**
+ * `caller` names whose run this is, for the runner's line: a new run from the same caller replaces
+ * its older one, other callers' runs wait (see RunLine in ../checks.ts). Leave it out for a run that
+ * should never replace anything.
+ */
+export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDemand = false, commandOverride?: string, reusePass = false, caller?: string): Promise<CheckResult> {
   await w.ensure(commit);
   const flat = await w.flatten(commit);
   // Only the file list and package.json here: the container fetches the code itself, so a
@@ -135,7 +140,7 @@ export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDeman
   const src = await checkSource(co, w, commit).catch((e) => { console.error("checks source", e); return null; });
   let r: CheckResult;
   try {
-    r = await runCheck(co.env, co.project, src?.source ?? (await allFiles()), command, timeoutSec, secrets, undefined, co.checkSize);
+    r = await runCheck(co.env, co.project, src?.source ?? (await allFiles()), command, timeoutSec, secrets, undefined, co.checkSize, caller);
   } finally {
     if (src) co.waitUntil(src.done());
   }
@@ -143,7 +148,7 @@ export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDeman
   if (r.fetchFailed) {
     // The runner couldn't fetch the code: send it the files, as before, so the checks still run.
     console.error("checks fetch failed, sending the files", r.output.slice(-500));
-    r = await runCheck(co.env, co.project, await allFiles(), command, timeoutSec, secrets, undefined, co.checkSize);
+    r = await runCheck(co.env, co.project, await allFiles(), command, timeoutSec, secrets, undefined, co.checkSize, caller);
   }
   co.setMeta(`checks_ms:${day}`, String(used + r.ms));
   await co.meter("checks", { add: co.checkMinutesOf(r.ms) });
@@ -152,9 +157,13 @@ export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDeman
     co.sql.exec("DELETE FROM check_passes WHERE at <= ?", Date.now() - CHECK_PASS_TTL_MS);
   }
   // Say what ran where, so a failure reads as the code's or the setup's.
+  if (r.replaced) return r;
   r.output = `[Mergery] ${flat.size} files at ${commit.slice(0, 7)}, a fresh copy with nothing installed${fetched ? " (fetched by the runner)" : ""}; ran \`${command}\`${added ? ` (Mergery added \`${added}\`: the check command installs nothing)` : ""}\n${r.output}`;
   return r;
 }
+
+/** The merge queue's runs: one pass at a time, so a new one replaces a pass that was cut off mid-run. */
+const MERGE_CALLER = "merge";
 
 /**
  * Run the checks on the whole batch as it would land. If they pass, it all
@@ -165,8 +174,9 @@ export async function checkCommit(co: Coord, w: GitRepo, commit: string, onDeman
 export async function checkBatch(co: Coord, w: GitRepo, main: string, landed: { ch: any; before: string; commit: string }[]) {
   const ids = landed.map((l) => l.ch.id as number);
   co.emit("checks.started", { data: { changes: ids, command: co.checks!.command } });
-  const whole = await checkCommit(co, w, landed[landed.length - 1].commit, false, undefined, true);
+  const whole = await checkCommit(co, w, landed[landed.length - 1].commit, false, undefined, true, MERGE_CALLER);
   chargeChecks(co, landed.map((l) => l.ch.agent_id as string), whole.ms);
+  if (whole.replaced) throw new Error("a newer merge pass replaced this one's checks; it carries on");
   if (whole.ok) {
     for (const l of landed) recordChecks(co, l.ch, whole, l.commit);
     return { landed, tip: landed[landed.length - 1].commit };
@@ -189,8 +199,9 @@ export async function checkBatch(co: Coord, w: GitRepo, main: string, landed: { 
       if (!result.tree) { recordConflict(co, ch, result.conflicts); continue; }
       commit = await w.commit(result.tree, [tip, ch.head], mergeMessage(co, ch), MERGE_IDENTITY);
     }
-    const r = await checkCommit(co, w, commit, false, undefined, true);
+    const r = await checkCommit(co, w, commit, false, undefined, true, MERGE_CALLER);
     chargeChecks(co, [ch.agent_id as string], r.ms);
+    if (r.replaced) throw new Error("a newer merge pass replaced this one's checks; it carries on");
     if (isOomKill(r)) {
       throw new Error("the check runner was killed for memory (exit 137) before any test output; retrying");
     }
@@ -247,9 +258,16 @@ export async function checkWorkspace(co: Coord, actor: Agent, taskId: number) {
     note = "Ran on main with your workspace merged in: what would land.";
   } else if (merged) note = "Your workspace conflicts with main, so this ran on your workspace alone; sync_workspace before you submit.";
   assertCheckQuota(co, actor);
-  const r = await checkCommit(co, w, commit, true, undefined, true).catch((e) => { throw e instanceof CheckBudgetError ? new HttpError(429, e.message) : e; });
+  // Same agent, same task: a rerun replaces the one still going (the agent stopped waiting for it). Another
+  // agent's run, or this agent's on another task, waits its turn instead.
+  const r = await checkCommit(co, w, commit, true, undefined, true, `agent:${actor.id}:task:${taskId}`).catch((e) => {
+    if (e instanceof CheckBudgetError) throw new HttpError(429, e.message);
+    if (e instanceof CheckBusyError) throw new HttpError(503, e.message);
+    throw e;
+  });
   chargeChecks(co, [actor.id], r.ms);
-  co.emit("checks.ran", { actor: actor.id, task: taskId, data: { ok: r.ok, command: r.command, ms: r.ms } });
+  co.emit("checks.ran", { actor: actor.id, task: taskId, data: { ok: r.ok, command: r.command, ms: r.ms, ...(r.replaced ? { replaced: true } : {}) } });
+  if (r.replaced) return { ...r, note: "A newer run_checks of yours on this task replaced this one, so it was stopped. Its result is the one to read." };
   return { ...r, note };
 }
 
@@ -411,7 +429,7 @@ export async function runBisect(co: Coord, id: number, actor: Agent, command: st
     if (results.has(i)) return results.get(i)!;
     if (steps.length >= MAX_BISECT_RUNS) throw new Error(`gave up after ${MAX_BISECT_RUNS} runs`);
     const p = points[i];
-    const r = await checkCommit(co, w, p.commit, onDemand, command ?? undefined);
+    const r = await checkCommit(co, w, p.commit, onDemand, command ?? undefined, false, `bisect:${id}`);
     chargeChecks(co, [actor.id], r.ms);
     steps.push({ change: p.change, title: p.title, version: p.version, ok: r.ok, ms: r.ms, ...(r.ok ? {} : { output: r.output.slice(-800) }) });
     co.sql.exec("UPDATE bisects SET steps = ? WHERE id = ?", JSON.stringify(steps), id);

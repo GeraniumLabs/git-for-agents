@@ -86,7 +86,7 @@ export async function buildPreview(co: Coord, id: number, head: string) {
     for (const [path, { oid, mode }] of flat) all.set(path, { bytes: await w.readBytes(oid), mode });
     const pool = await co.meter("checks", { gate: true });
     if (pool && !pool.ok) throw new Error(co.poolEmpty("checks", pool, "previews don't build"));
-    const r = await runCheck(co.env, co.project, all, settings.command, co.checks?.timeoutSec ?? 600, await secretsFor(co, true), settings.dir || ".", co.checkSize);
+    const r = await runCheck(co.env, co.project, all, settings.command, co.checks?.timeoutSec ?? 600, await secretsFor(co, true), settings.dir || ".", co.checkSize, `preview:${id}`);
     chargeChecks(co, [ch.agent_id], r.ms);
     await co.meter("checks", { add: co.checkMinutesOf(r.ms) });
     if (!r.ok || !r.archive) throw new Error(`the build failed:\n${r.output.slice(-1200)}`);

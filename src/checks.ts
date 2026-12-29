@@ -23,6 +23,23 @@ export interface CheckResult {
   archive?: Uint8Array;
   /** With a source: getting the code failed, so nothing ran. The caller can send the files instead. */
   fetchFailed?: boolean;
+  /** A newer run from the same caller (see runCheck's caller) took this one's place, so it was stopped. */
+  replaced?: boolean;
+}
+
+/** What a run that gave way to a newer run from the same caller returns: not a failure of the code. */
+export const REPLACED_EXIT = 143;
+export const replacedResult = () => ({ ok: false, exitCode: REPLACED_EXIT, replaced: true as const, output: "[Mergery] Stopped: a newer run from the same caller replaced this one before it finished. This says nothing about the code." });
+
+/**
+ * Raised when a run waited its whole time limit for other callers' runs and
+ * never started. The project's one machine was busy, the code wasn't tested.
+ */
+export class CheckBusyError extends Error {
+  constructor(waitedSec: number, ahead: number) {
+    super(`the check runner stayed busy with other runs for ${waitedSec}s (${ahead} ahead), so these checks never started; try again`);
+    this.name = "CheckBusyError";
+  }
 }
 
 /**
@@ -71,14 +88,23 @@ export function isOomKill(r: Pick<CheckResult, "ok" | "exitCode" | "output">): b
  * Run `command` over `code` (the files, or a branch the runner fetches) and
  * report. `secrets` become environment variables in the run; their values
  * are masked in the output it returns.
+ *
+ * `caller` says whose run this is (the merge queue, or one agent on one
+ * task). A new run from the same caller is a replacement: the caller has
+ * moved on, so its older run stops. Runs from different callers are separate
+ * and wait their turn; none stops another. With no caller a run is separate.
  */
-export async function runCheck(env: Env, project: string, code: Map<string, { bytes: Uint8Array; mode: string }> | CheckSource, command: string, timeoutSec: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<CheckResult> {
+export async function runCheck(env: Env, project: string, code: Map<string, { bytes: Uint8Array; mode: string }> | CheckSource, command: string, timeoutSec: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic", caller?: string): Promise<CheckResult> {
   const source = isSource(code) ? code : null;
   const archive = source ? null : tar(code as Map<string, { bytes: Uint8Array; mode: string }>);
   const masked = source ? { ...secrets, MERGERY_GIT_TOKEN: source.token } : secrets;
   const started = Date.now();
   if (env.CHECKS) {
-    const r = await env.CHECKS.getByName(project).run(archive ?? source!, command, timeoutSec * 1000, secrets, collect, size);
+    const r = await env.CHECKS.getByName(project).run(archive ?? source!, command, timeoutSec * 1000, secrets, collect, size, caller).catch((e: any) => {
+      // RPC errors lose their class: bring a busy runner back as one, so callers can tell it from a broken one.
+      const m = /stayed busy with other runs for (\d+)s \((\d+) ahead\)/.exec(String(e?.message ?? e));
+      throw m ? new CheckBusyError(Number(m[1]), Number(m[2])) : e;
+    });
     return { ...r, output: tail(maskSecrets(r.output, masked)), ms: Date.now() - started, runner: "container", command };
   }
   if (env.ARTIFACTS_SHIM_URL) {
@@ -94,38 +120,101 @@ export async function runCheck(env: Env, project: string, code: Map<string, { by
   throw new Error("no check runner: deploy with the CHECKS container binding, or run the Artifacts shim locally");
 }
 
-/** One container per project. Runs are serialized by the coordinator's merge queue; each gets a fresh directory. */
-export class CheckRunner extends DurableObject<Env> {
-  /** The run in progress, if any. Runs are one at a time, so another one still here was orphaned. */
-  private current: string | null = null;
+/** A run in the CheckRunner's line, or the one running. */
+interface Slot {
+  caller: string;
+  /** A newer run from the same caller took its place. */
+  replaced?: boolean;
+  /** Wakes a waiting run: its turn came, or it was replaced. */
+  wake?: () => void;
+  /** Stops a running run's command, once it has one. */
+  stop?: () => void;
+}
 
-  async run(code: Uint8Array | CheckSource, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic"): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array; fetchFailed?: boolean }> {
-    const c = this.ctx.container;
-    if (!c) throw new Error("the CHECKS Durable Object has no container configured");
-    // The project changed its machine size: the running container is the old size, so start over.
-    // A run still going belongs to a caller that was cut off (a merge pass that hit the alarm's
-    // 15-minute limit). Left alone it shares the machine with this run, both crawl, and neither
-    // finishes: start over on a clean container.
-    if (c.running && (this.current || (await this.ctx.storage.get<CheckSize>("size")) !== size)) {
+/**
+ * Who runs next, and whom a new run replaces. Kept apart from the container
+ * so the rules can be tested without one.
+ *
+ * Runs go one at a time on the project's one machine. A new run from the
+ * caller of the run in progress (or of one waiting) replaces it: the waiting
+ * one leaves the line, the running one is stopped. Any other run waits.
+ * Before Dec 29 every new run destroyed the container if another was going,
+ * on the theory that it was an orphan of a cut-off merge pass; two agents
+ * checking at once then killed each other's runs over and over (exit 137).
+ */
+export class RunLine {
+  current: Slot | null = null;
+  waiting: Slot[] = [];
+
+  /** Line up a run. Resolves with "go" when it may start, "replaced" if a newer run from its caller came first, or "busy" if `waitMs` passed. */
+  async enter(slot: Slot, waitMs: number): Promise<"go" | "replaced" | "busy"> {
+    for (const w of this.waiting) if (w.caller === slot.caller) { w.replaced = true; w.wake?.(); }
+    this.waiting = this.waiting.filter((w) => w.caller !== slot.caller);
+    if (this.current && this.current.caller === slot.caller && !this.current.replaced) {
+      this.current.replaced = true;
+      this.current.stop?.();
+    }
+    if (!this.current) { this.current = slot; return "go"; }
+    this.waiting.push(slot);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const woke = await new Promise<boolean>((r) => { slot.wake = () => r(true); timer = setTimeout(() => r(false), Math.max(0, waitMs)); });
+    if (timer !== undefined) clearTimeout(timer);
+    if (slot.replaced) return "replaced";
+    if (!woke || this.current !== slot) { this.waiting = this.waiting.filter((w) => w !== slot); return "busy"; }
+    return "go";
+  }
+
+  /** The run is over: hand the machine to the next in line. */
+  leave(slot: Slot) {
+    if (this.current !== slot) return;
+    const next = this.waiting.shift() ?? null;
+    this.current = next;
+    next?.wake?.();
+  }
+}
+
+/** One container per project, one run at a time (see RunLine); each run gets a fresh directory. */
+export class CheckRunner extends DurableObject<Env> {
+  private line = new RunLine();
+  /** A destroy in progress: the next start waits for it. */
+  private destroying: Promise<void> | null = null;
+
+  private destroy(c: Container) {
+    this.destroying ??= (async () => {
       await c.destroy().catch(() => {});
       for (let i = 0; i < 20 && c.running; i++) await new Promise((r) => setTimeout(r, 500));
-    }
-    if (!c.running) {
-      // Installing dependencies needs the network; the code runs isolated in this container.
-      c.start({ image: c.images.checks, enableInternet: true, instance: INSTANCE[size] });
-      await this.ctx.storage.put("size", size);
-      await c.setInactivityTimeout(WARM_MS);
-    }
-    const id = crypto.randomUUID();
-    this.current = id;
+    })().finally(() => { this.destroying = null; });
+    return this.destroying;
+  }
+
+  async run(code: Uint8Array | CheckSource, command: string, timeoutMs: number, secrets: Record<string, string> = {}, collect?: string, size: CheckSize = "basic", caller?: string): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array; fetchFailed?: boolean; replaced?: boolean }> {
+    const c = this.ctx.container;
+    if (!c) throw new Error("the CHECKS Durable Object has no container configured");
+    const slot: Slot = { caller: caller ?? crypto.randomUUID() };
+    const started = Date.now();
+    const turn = await this.line.enter(slot, timeoutMs);
+    if (turn === "replaced") return replacedResult();
+    if (turn === "busy") throw new CheckBusyError(Math.round((Date.now() - started) / 1000), this.line.waiting.length + (this.line.current ? 1 : 0));
     try {
-      return await this.runIn(c, `/work/${id}`, code, command, timeoutMs, secrets, collect);
+      if (this.destroying) await this.destroying;
+      // The project changed its machine size: the running container is the old size, so start over.
+      // Nothing else is running now (one run at a time), so this stops no one.
+      if (c.running && (await this.ctx.storage.get<CheckSize>("size")) !== size) await this.destroy(c);
+      if (slot.replaced) return replacedResult();
+      if (!c.running) {
+        // Installing dependencies needs the network; the code runs isolated in this container.
+        c.start({ image: c.images.checks, enableInternet: true, instance: INSTANCE[size] });
+        await this.ctx.storage.put("size", size);
+        await c.setInactivityTimeout(WARM_MS);
+      }
+      // Time spent waiting in line counts against the run's limit, so a caller with a deadline (a merge pass) keeps it.
+      return await this.runIn(c, `/work/${crypto.randomUUID()}`, code, command, Math.max(1000, timeoutMs - (Date.now() - started)), secrets, collect, slot);
     } finally {
-      if (this.current === id) this.current = null;
+      this.line.leave(slot);
     }
   }
 
-  private async runIn(c: Container, dir: string, code: Uint8Array | CheckSource, command: string, timeoutMs: number, secrets: Record<string, string>, collect?: string): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array; fetchFailed?: boolean }> {
+  private async runIn(c: Container, dir: string, code: Uint8Array | CheckSource, command: string, timeoutMs: number, secrets: Record<string, string>, collect: string | undefined, slot: Slot): Promise<{ ok: boolean; exitCode: number; output: string; archive?: Uint8Array; fetchFailed?: boolean; replaced?: boolean }> {
     const source = code instanceof Uint8Array ? null : code;
     // The container takes a moment to accept commands after it starts.
     let unpacked: ExecOutput | null = null;
@@ -140,6 +229,8 @@ export class CheckRunner extends DurableObject<Env> {
         await new Promise((r) => setTimeout(r, 1000));
       }
     }
+    // Replaced while the code was coming in: don't start the command.
+    if (slot.replaced) return replacedResult();
     if (unpacked!.exitCode !== 0) return { ok: false, exitCode: unpacked!.exitCode, output: `${source ? "fetching" : "unpacking"} the code failed:\n${new TextDecoder().decode(unpacked!.stdout)}`, ...(source ? { fetchFailed: true } : {}) };
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -149,11 +240,20 @@ export class CheckRunner extends DurableObject<Env> {
       // The exec's signal alone doesn't end a run: output() kept waiting well past the timeout
       // (hosted-trust, Dec 5). Race it against a timer, and on timeout stop the process and the
       // container, so nothing keeps running with the next run.
-      const out = await Promise.race([p.output(), new Promise<null>((r) => { timer = setTimeout(() => r(null), timeoutMs); })]);
+      // A newer run from the same caller stops this one: the same kill as a timeout, reported as a replacement.
+      const stopped = new Promise<"replaced">((r) => { slot.stop = () => r("replaced"); });
+      if (slot.replaced) slot.stop!();
+      const out = await Promise.race([p.output(), stopped, new Promise<null>((r) => { timer = setTimeout(() => r(null), timeoutMs); })]);
+      if (out === "replaced") {
+        abort.abort();
+        try { p.kill(9); } catch { /* already gone */ }
+        await this.destroy(c);
+        return replacedResult();
+      }
       if (!out) {
         abort.abort();
         try { p.kill(9); } catch { /* already gone */ }
-        await c.destroy().catch(() => {});
+        await this.destroy(c);
         return timedOut;
       }
       const result = { ok: out.exitCode === 0, exitCode: out.exitCode, output: new TextDecoder().decode(out.stdout) };
@@ -164,9 +264,11 @@ export class CheckRunner extends DurableObject<Env> {
       if (t.exitCode !== 0) return { ...result, ok: false, output: `${result.output}\nno ${sub}/ folder after the build: ${new TextDecoder().decode(t.stderr ?? new Uint8Array())}` };
       return { ...result, archive: new Uint8Array(t.stdout) };
     } catch (e: any) {
+      if (slot.replaced) return replacedResult();
       if (abort.signal.aborted) return timedOut;
       throw e;
     } finally {
+      slot.stop = undefined;
       if (timer !== undefined) clearTimeout(timer);
       if (c.running) this.ctx.waitUntil(c.exec(["rm", "-rf", dir]).then((p) => p.exitCode).catch(() => {}));
     }
