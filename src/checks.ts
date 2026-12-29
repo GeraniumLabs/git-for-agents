@@ -173,11 +173,14 @@ export class RunLine {
     if (lane >= 0) { slot.lane = lane; this.running.push(slot); return "go"; }
     this.waiting.push(slot);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const woke = await new Promise<boolean>((r) => { slot.wake = () => r(true); timer = setTimeout(() => r(false), Math.max(0, waitMs)); });
+    await new Promise<void>((r) => { slot.wake = () => r(); timer = setTimeout(() => r(), Math.max(0, waitMs)); });
     if (timer !== undefined) clearTimeout(timer);
     if (slot.replaced) return "replaced";
-    if (!woke || !this.running.includes(slot)) { this.waiting = this.waiting.filter((w) => w !== slot); return "busy"; }
-    return "go";
+    // Go by where the slot is, not by which promise won: leave() may promote it just after its timer
+    // fired, and a promoted slot told "busy" would hold its lane forever (nobody calls leave() for it).
+    if (this.running.includes(slot)) return "go";
+    this.waiting = this.waiting.filter((w) => w !== slot);
+    return "busy";
   }
 
   /** The run is over: hand its machine to the next in line. */

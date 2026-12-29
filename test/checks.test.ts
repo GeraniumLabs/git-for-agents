@@ -81,6 +81,25 @@ test("a replacement with a free machine starts at once beside the run it stops",
   assert.equal(stopped, 1);
 });
 
+test("a waiter promoted just after its wait ran out still goes, so its machine isn't lost", async () => {
+  const line = new RunLine(1);
+  const a = { caller: "a" };
+  await line.enter(a, 1000);
+  // Hold the waiter's timer so it can fire first, then the machine frees before the waiter looks.
+  const real = globalThis.setTimeout;
+  let fire: (() => void) | undefined;
+  (globalThis as any).setTimeout = (cb: () => void) => { fire = cb; return 0; };
+  const b = { caller: "b" };
+  const bTurn = line.enter(b, 5);
+  (globalThis as any).setTimeout = real;
+  fire!();
+  line.leave(a);
+  assert.equal(await bTurn, "go");
+  assert.deepEqual(line.running, [b]);
+  line.leave(b);
+  assert.equal(line.running.length, 0, "the machine is free again");
+});
+
 test("a run that waits past its limit gives up as busy and leaves the line", async () => {
   const line = new RunLine(1);
   const a = { caller: "a" };
