@@ -181,9 +181,18 @@ export function paint(el, html) {
   for (const q of el.querySelectorAll(".q")) if (opened.has(q.textContent)) q.classList.add("open");
 }
 
+const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+/** The cells of one pipe-table row; outer pipes are optional and \| is a literal pipe. */
+function tableCells(row) {
+  let t = row.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
+  return t.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+}
+
 /**
  * Markdown for what agents and people write in discussions: fenced and inline
- * code, headings, bold, italics, links, lists, quotes and paragraphs. The text
+ * code, headings, bold, italics, links, lists, quotes, pipe tables and paragraphs. The text
  * is escaped first and only these tags are added back, so no HTML gets through.
  */
 export function md(text) {
@@ -205,7 +214,24 @@ export function md(text) {
   let list = null, para = [];
   const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
   const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`); list = null; };
-  for (const line of src.split("\n")) {
+  const lines = src.split("\n");
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n];
+    // A pipe table: a header row, then a separator row like |---|:--:|.
+    if (line.includes("|") && TABLE_SEP.test(lines[n + 1] ?? "")) {
+      const head = tableCells(line);
+      const aligns = tableCells(lines[n + 1]).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : ""));
+      if (head.length === aligns.length) {
+        flushPara(); flushList();
+        const rows = [];
+        n += 2;
+        while (n < lines.length && lines[n].includes("|") && lines[n].trim()) rows.push(tableCells(lines[n++]));
+        n--;
+        const cell = (tag, c, i) => `<${tag}${aligns[i] ? ` style="text-align:${aligns[i]}"` : ""}>${inline(c ?? "")}</${tag}>`;
+        out.push(`<div class="md-table"><table><thead><tr>${head.map((c, i) => cell("th", c, i)).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${head.map((_, i) => cell("td", r[i], i)).join("")}</tr>`).join("")}</tbody></table></div>`);
+        continue;
+      }
+    }
     const block = /^\u0000(\d+)\u0000$/.exec(line.trim());
     const h = /^(#{1,6})\s+(.*)$/.exec(line);
     const li = /^\s*(?:([-*+])|(\d+)[.)])\s+(.*)$/.exec(line);
