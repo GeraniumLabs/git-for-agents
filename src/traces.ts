@@ -23,7 +23,7 @@ export const MAX_TRACE_BYTES = 25 * 1024 * 1024;
  * Which reading of logs a trace's steps came from. Raise it when a parser learns to read something it
  * couldn't, and traces stored with 0 steps by an older one are read again from their log (rereadTrace).
  */
-export const PARSER_VERSION = 2;
+export const PARSER_VERSION = 3;
 
 export type TraceSource = "claude-code" | "codex" | "opencode" | "otel" | "steps" | "text";
 export const TRACE_SOURCES: TraceSource[] = ["claude-code", "codex", "opencode", "otel", "steps", "text"];
@@ -209,8 +209,40 @@ const jsonLines = (text: string): any[] => {
     if (!t) continue;
     try { out.push(JSON.parse(t)); } catch { /* a cut-off last line, or prose */ }
   }
-  return out;
+  // No line is an object by itself: maybe objects one after another, each over many lines (stored
+  // files concatenated with cat, JSON lines pretty-printed with jq).
+  return out.some((v) => v && typeof v === "object") ? out : jsonValues(text);
 };
+
+/**
+ * The JSON objects in a text that holds several one after another, each pretty-printed over many lines, with
+ * anything between them skipped (a file name cat or head printed, a shell prompt). Strings are followed, so
+ * braces inside them don't count.
+ */
+export function jsonValues(text: string, max = 200_000): any[] {
+  const out: any[] = [];
+  let depth = 0, start = -1, inString = false, escaped = false;
+  for (let i = 0; i < text.length && out.length < max; i++) {
+    const c = text.charCodeAt(i);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === 92) escaped = true; // backslash
+      else if (c === 34) inString = false; // quote
+      continue;
+    }
+    if (depth === 0) {
+      if (c === 123) { start = i; depth = 1; } // {
+      continue;
+    }
+    if (c === 34) inString = true;
+    else if (c === 123) depth++;
+    else if (c === 125 && --depth === 0) { // }
+      try { out.push(JSON.parse(text.slice(start, i + 1))); } catch { /* not JSON after all */ }
+      start = -1;
+    }
+  }
+  return out;
+}
 
 /** Which format a log is in, from its first lines. */
 export function detectSource(text: string): TraceSource {
@@ -229,6 +261,7 @@ export function detectSource(text: string): TraceSource {
     if (!t.startsWith("{")) continue;
     try { lines.push(JSON.parse(t)); } catch { /* cut off, or prose */ }
   }
+  if (!lines.length && /^\s*\{\s*$/m.test(head)) lines.push(...jsonValues(text.slice(0, 4_000_000), 40));
   if (lines.some((l) => ["session_meta", "response_item", "event_msg", "turn_context"].includes(l?.type) && l.payload)) return "codex";
   if (lines.some((l) => ["user", "assistant", "summary", "system"].includes(l?.type) && (l.message || l.sessionId || l.summary))) return "claude-code";
   if (lines.some(isOpenCodeLine)) return "opencode";

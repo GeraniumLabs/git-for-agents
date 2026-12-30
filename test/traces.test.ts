@@ -303,6 +303,24 @@ test("an OpenCode export with terminal colours, a byte-order mark and output aft
   assert.equal(parseTrace(messy).steps.length, 9);
 });
 
+test("OpenCode's stored message and part files, concatenated with cat (each pretty-printed), become steps", () => {
+  const files = [
+    { id: "msg_1", sessionID: "ses_cat", role: "user", time: { created: 1762938000000 } },
+    { id: "msg_2", sessionID: "ses_cat", role: "assistant", modelID: "glm-5.3-flash", time: { created: 1762938001000, completed: 1762938009000 }, tokens: { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } } },
+    { id: "prt_1", sessionID: "ses_cat", messageID: "msg_1", type: "text", text: "Wire the adapter {but keep} the \"API\"" },
+    { id: "prt_2", sessionID: "ses_cat", messageID: "msg_2", type: "tool", tool: "edit", callID: "c1", state: { status: "completed", input: { filePath: "src/registry.ts" }, output: "ok", time: { start: 1762938002000, end: 1762938003000 } } },
+    { id: "prt_3", sessionID: "ses_cat", messageID: "msg_2", type: "tool", tool: "mergery_submit_change", callID: "c2", state: { status: "completed", input: { taskId: 19 }, output: "change #17", time: { start: 1762938004000, end: 1762938005000 } } },
+  ];
+  const log = files.map((f, i) => `==> storage/${i}.json <==\n${JSON.stringify(f, null, 2)}`).join("\n\n");
+  assert.equal(detectSource(log), "opencode");
+  const t = parseTrace(log, "opencode");
+  assert.equal(t.sessionId, "ses_cat");
+  assert.deepEqual(t.steps.map((s) => s.kind), ["prompt", "tool_call", "tool_result", "tool_call", "tool_result"]);
+  assert.equal(t.steps[0].preview, 'Wire the adapter {but keep} the "API"', "braces and quotes inside strings don't split a file");
+  assert.equal(t.steps[3].loomCall, "submit_change");
+  assert.equal(t.tokensIn, 100);
+});
+
 test("a trace stored with 0 steps by an older parser is read again; one with steps, or already read by this parser, isn't", () => {
   assert.equal(needsReread({ step_count: 0, parser: null }), true, "stored before parsers were versioned");
   assert.equal(needsReread({ step_count: 0, parser: PARSER_VERSION - 1 }), true);
