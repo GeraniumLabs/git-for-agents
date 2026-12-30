@@ -7,7 +7,7 @@ import { eventsEnabled, projectOfWorkspace, pushOf } from "./events";
 import { MAX_ATTACHMENT_BYTES, tooBig } from "./attachments";
 
 import { AGENT_HEADER, ASKS_HEADER, DIRECTIVES_HEADER, PERSON_AGENT_HEADER } from "./coordinator";
-import { TOOL_HEADER } from "./toolusage";
+import { ORIGIN_HEADER, TOOL_HEADER } from "./toolusage";
 import { formatCredential, parseCredentialRequest, projectCandidates, repoOf } from "./gitlogin";
 import { aliasPath, upstreamRequest } from "./gitalias";
 import { PAID_PLANS, PLANS, billingOn, forSale, priceId, testMode, checkoutSession, planUpdate, portalSession, serverLimits, switchPlan, verifyStripe, type PaidPlan, type PlanRow, type ProjectPlan } from "./billing";
@@ -871,6 +871,7 @@ export default {
             if (who) headers[AGENT_HEADER] = who;
           }
           if (call.tool) headers[TOOL_HEADER] = call.tool;
+          headers[ORIGIN_HEADER] = url.origin;
           const res = await (await coordinator(env, project)).fetch(`https://do${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
           const pending = res.headers.get(DIRECTIVES_HEADER);
           directives = pending ? JSON.parse(decodeURIComponent(pending)) : [];

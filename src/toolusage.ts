@@ -13,6 +13,8 @@
 
 /** Set by the MCP endpoint on its calls into the project: which tool the agent called. Internal calls only. */
 export const TOOL_HEADER = "x-loom-tool";
+/** The public origin the MCP endpoint was reached at, so links a tool hands back (an upload link) are ones anyone can open. */
+export const ORIGIN_HEADER = "x-loom-origin";
 
 /** The code tools, whatever route they reach. */
 export const CODE_TOOLS = new Set(["list_files", "read_file", "code_map", "search_code", "find_symbol", "read_symbol"]);
