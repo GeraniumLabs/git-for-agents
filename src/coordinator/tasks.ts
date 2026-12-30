@@ -21,6 +21,9 @@ import { isHousekeeping } from "../brief";
 import { filterStackUndeclared } from "../stacking";
 import { forecastNext, intentNext, overlapAdvice, pendingNext } from "../overlaps";
 
+/** What a deliverable task's claim tells the agent to do: it has no workspace or change, so nothing else in the claim says how it ends. */
+export const DELIVERABLE_NEXT = "A deliverable task: no workspace, no change. Do the work it describes, then submit_deliverable {taskId, title, body} (Markdown; format html with html for a page). A person approves it, which marks the task done, or sends it back with feedback (get_deliverable, revise, submit_deliverable again).";
+
 /** Task ids from a request field: a list of ids of tasks on this board, or a 400 saying what's wrong. */
 export function taskIds(co: Coord, field: string, value: unknown, self?: number): number[] {
   let ids: number[];
@@ -179,6 +182,7 @@ export async function claim(co: Coord, actor: Agent, taskId: number) {
       git: null,
       context: null,
       memory: await co.taskMemory(taskId, actor.id),
+      next: DELIVERABLE_NEXT,
       ...origin,
     };
   }

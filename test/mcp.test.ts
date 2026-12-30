@@ -41,3 +41,8 @@ test("the instructions no longer tell agents to settle every overlap by proposal
   assert.match(text, /gives each overlap a next step/);
   assert.match(text, /WAITING ON YOU/);
 });
+
+test("agents on the core tool set can hand in deliverable tasks", async () => {
+  const { CORE } = await import("../src/mcp.ts");
+  for (const name of ["claim_task", "submit_deliverable", "get_deliverable"]) assert.ok(CORE.has(name), `${name} is in core`);
+});

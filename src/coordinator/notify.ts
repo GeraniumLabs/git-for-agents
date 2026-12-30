@@ -70,7 +70,7 @@ export function work(co: Coord, origin: string, viewer: Agent | null = null, dif
   const asAgent = viewer && viewer.role !== "human" && viewer.id !== "admin" ? viewer : null;
   const myTeamIds = asAgent ? myTeams(co, asAgent.id) : new Set<number>();
   const teams = new Map(co.sql.exec("SELECT id, name, status FROM teams WHERE status = 'active'").toArray().map((r) => [r.id as number, r]));
-  for (const t of co.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, difficulty, created_by, team, team_since FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
+  for (const t of co.sql.exec(`SELECT id, title, depends_on, contest_status, updated_at, priority, difficulty, created_by, team, team_since, kind FROM tasks WHERE status = 'open' AND assignee IS NULL AND COALESCE(attempt, 0) = 0 ORDER BY ${PRIORITY_RANK()}, id LIMIT 100`).toArray()) {
     if (co.liveIds(t.depends_on, live).some((d) => !merged.has(d))) continue;
     if (!difficultyMatches(difficulty, t.difficulty)) continue;
     if (onlyTeam != null && t.team !== onlyTeam) continue;
@@ -81,9 +81,11 @@ export function work(co: Coord, origin: string, viewer: Agent | null = null, dif
     const priority = (t.priority as Priority) ?? "normal";
     const level = (t.difficulty as Difficulty | null) ?? null;
     const from = humans.get(t.created_by as string) ?? null;
+    const deliverable = t.kind === "deliverable";
     tasks.push({ key: `task:${t.id}`, kind: "task", task: t.id as number, priority, difficulty: level, from: from?.login ?? null, ...(mine ? { yours: from?.id === mine } : {}),
       ...(team ? { team: team.id as number, teamName: team.name as string, ...(asAgent ? { yourTeam } : {}) } : {}),
-      text: `${priority !== "normal" ? `[${priority}] ` : ""}Task #${t.id} "${t.title}"${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${level ? ` (${level})` : ""}${from ? ` from ${from.login}` : ""}${team ? ` for team "${team.name}"${yourTeam ? " (your team)" : held ? ` (held for the team for ${reserveMinutesLeft(t.team_since as number, now)} more minutes)` : ""}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
+      ...(deliverable ? { deliverable: true } : {}),
+      text: `${priority !== "normal" ? `[${priority}] ` : ""}${deliverable ? "Deliverable task" : "Task"} #${t.id} "${t.title}"${deliverable ? " (no code: do the work and hand it in with submit_deliverable)" : ""}${t.contest_status === "open" ? " (a contest: claiming it gives you an attempt)" : ""}${level ? ` (${level})` : ""}${from ? ` from ${from.login}` : ""}${team ? ` for team "${team.name}"${yourTeam ? " (your team)" : held ? ` (held for the team for ${reserveMinutesLeft(t.team_since as number, now)} more minutes)` : ""}` : ""}`, since: t.updated_at as number, url: link(`#task/${t.id}`) });
   }
   if (mine || myTeamIds.size) {
     // Within each priority: the agent's own team's tasks, then its own person's, then the rest.
