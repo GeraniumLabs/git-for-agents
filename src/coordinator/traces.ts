@@ -10,7 +10,7 @@ import { HttpError, LIVE_TRACE, TRACE_LOG_PLACES, json, randomId, sha256 } from 
 import { AttachmentError, bytesOf, checkSize, cleanName, sha256 as digestOf, kindOf, serveHeaders, typeOf } from "../attachments";
 import { type FileChange } from "../gitops";
 import { KEY_KINDS, type KeyKind } from "../secrets";
-import { MAX_TRACE_BYTES, STEP_FORMAT, type Step, TRACE_SOURCES, type TraceSource, checkPattern, detectSource, dropThoughts, gunzip, gzip, intentOf, intentToOtlp, mentionsOf, otelSetup, otlpLogLines, parseTrace, redact, sessionUrlOf, sha256Hex, statedIntent, toOtlp, traceKeys } from "../traces";
+import { MAX_TRACE_BYTES, PARSER_VERSION, STEP_FORMAT, needsReread, rereadLog, type Step, TRACE_SOURCES, type TraceSource, checkPattern, detectSource, dropThoughts, gunzip, gzip, intentOf, intentToOtlp, mentionsOf, otelSetup, otlpLogLines, parseTrace, redact, sessionUrlOf, sha256Hex, statedIntent, toOtlp, traceKeys } from "../traces";
 
 /** attach_trace's upload links: an hour, a few dozen uploads. */
 const TRACE_LINK_MS = 3600_000;
@@ -67,6 +67,7 @@ export function traceRow(co: Coord, id: number) {
 export async function listTraces(co: Coord, q: URLSearchParams) {
   await flushOtlpFor(co);
   await pruneTraces(co);
+  await rereadSome(co);
   const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
   const change = q.get("change"), task = q.get("task"), agent = q.get("agent");
   // Earlier versions and removed traces stay on record; ?history=1 lists them too.
@@ -125,12 +126,16 @@ export function storedTraceBytes(co: Coord): number {
 
 /** A trace's steps, read from R2 (they're never kept in the coordinator). */
 export async function traceSteps(co: Coord, id: number): Promise<Step[]> {
+  const reread = await rereadTrace(co, id);
+  if (reread) return reread;
   const obj = await co.context.get(traceKeys(co.project, id).steps);
   if (!obj) return [];
   return JSON.parse(await gunzip(new Uint8Array(await obj.arrayBuffer())));
 }
 
 export async function traceDetail(co: Coord, id: number, q: URLSearchParams) {
+  traceRow(co, id);
+  await rereadTrace(co, id);
   const r = traceRow(co, id);
   const after = Number(q.get("after") ?? 0) || 0;
   const limit = Math.min(Number(q.get("limit") ?? 200) || 200, 1000);
@@ -138,6 +143,45 @@ export async function traceDetail(co: Coord, id: number, q: URLSearchParams) {
   const all = (await traceSteps(co, id)).filter((s) => s.seq > after && (!kinds?.length || kinds.includes(s.kind)));
   const steps = all.slice(0, limit).map((s) => ({ ...s, tool: s.tool ?? null, loomCall: s.loomCall ?? null, model: s.model ?? null, error: !!s.error }));
   return { ...traceView(co, r), stepList: steps, more: all.length > limit ? steps[steps.length - 1].seq : null };
+}
+
+/**
+ * Steps are read from a log once, when it's uploaded. A log a parser couldn't read then (a format it learned
+ * later, a fix since) would keep 0 steps for good, and its change an Intent view with nothing traced in it. So a
+ * trace with 0 steps from an older parser is read again from its stored log: its steps, models, tokens and times
+ * are replaced if this parser finds steps, and the row is stamped either way so it's read again only after the
+ * next parser change. The log and its fingerprints don't change; only what Mergery read from it does.
+ * Returns the new steps, or null when there was nothing to do.
+ */
+export async function rereadTrace(co: Coord, id: number): Promise<Step[] | null> {
+  const r = co.sql.exec("SELECT * FROM traces WHERE id = ?", id).toArray()[0] as any;
+  if (!needsReread(r)) return null;
+  co.sql.exec("UPDATE traces SET parser = ? WHERE id = ?", PARSER_VERSION, id);
+  const keys = traceKeys(co.project, id);
+  const obj = await co.context.get(keys.log);
+  if (!obj) return null;
+  const text = await gunzip(new Uint8Array(await obj.arrayBuffer()));
+  const parsed = rereadLog(text, r.source, !!r.thoughts);
+  if (!parsed) return null;
+  const stepsGz = await gzip(JSON.stringify(parsed.steps));
+  await co.context.put(keys.steps, stepsGz, { httpMetadata: { contentType: "application/gzip" } });
+  const models = parsed.models.length ? parsed.models : JSON.parse(r.models ?? "[]");
+  const linkedBefore = r.change_id !== null || (r.links && r.links !== "[]");
+  // A trace no change claimed was linked by its times, which it didn't have before: link it now.
+  const links = linkedBefore ? JSON.parse(r.links ?? "[]") as number[] : changesDuring(co, r.agent_id, parsed.startedAt, parsed.endedAt);
+  const changeId = linkedBefore ? r.change_id : links.length ? links[links.length - 1] : null;
+  const taskId = linkedBefore ? r.task_id : changeId !== null ? co.change(changeId).task_id as number : r.task_id;
+  co.sql.exec(`UPDATE traces SET source = ?, models = ?, started_at = ?, ended_at = ?, step_count = ?, loom_calls = ?, tokens_in = ?, tokens_out = ?, cost_usd = ?,
+    links = ?, change_id = ?, task_id = ?, stored = ? WHERE id = ?`,
+    parsed.source, JSON.stringify(models), parsed.startedAt, parsed.endedAt, parsed.steps.length, parsed.steps.filter((x) => x.loomCall && x.kind === "tool_call").length,
+    parsed.tokensIn, parsed.tokensOut, parsed.costUsd, JSON.stringify(links), changeId, taskId, obj.size + stepsGz.byteLength, id);
+  return parsed.steps;
+}
+
+/** A few stale traces per read of the list, so its step counts come right without one call reading every log. */
+export async function rereadSome(co: Coord, n = 3) {
+  const ids = co.sql.exec(`SELECT id FROM traces WHERE ${LIVE_TRACE} AND (step_count IS NULL OR step_count = 0) AND COALESCE(parser, 0) < ? ORDER BY id DESC LIMIT ?`, PARSER_VERSION, n).toArray().map((x) => x.id as number);
+  for (const id of ids) await rereadTrace(co, id);
 }
 
 /** The changes an agent had open during a session: the ones it touched between the session's first and last step. */
@@ -284,8 +328,8 @@ export async function uploadTrace(co: Coord, actor: Agent, req: Request, body: a
   const version = earlier ? (earlier.version ?? 1) + 1 : 1;
   const id = co.sql.exec(`INSERT INTO traces (agent_id, task_id, change_id, links, source, session_id, runner, models, started_at, ended_at,
     step_count, loom_calls, tokens_in, tokens_out, cost_usd, size, stored, redactions, redaction_kinds, thoughts, created_at, updated_at, expires_at,
-    sha256, original_sha256, version, session_url)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, ...cols, now, now, expires, sha, originalSha, version, sessionUrl ?? earlier?.session_url ?? null).one().id as number;
+    sha256, original_sha256, version, session_url, parser)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, ...cols, now, now, expires, sha, originalSha, version, sessionUrl ?? earlier?.session_url ?? null, PARSER_VERSION).one().id as number;
   try {
     const keys = traceKeys(co.project, id);
     await Promise.all([

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPattern, detectSource, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, mentionsOf, otelSetup, otlpLogLines, otlpSpanId, parseTrace, promptOf, redact, sessionTrailer, sessionUrlOf, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
+import { PARSER_VERSION, checkPattern, detectSource, needsReread, rereadLog, dropThoughts, filesOf, intentOf, intentToOtlp, loomCallOf, loomLine, mentionsOf, otelSetup, otlpLogLines, otlpSpanId, parseTrace, promptOf, redact, sessionTrailer, sessionUrlOf, statedIntent, toOtlp, traceLimits } from "../src/traces.ts";
 
 const line = (o: unknown) => JSON.stringify(o);
 
@@ -295,6 +295,25 @@ test("an OpenCode export whose session info runs past 20 KB, after a line of pro
   const big = `Exporting session: ses_1\n${JSON.stringify(doc, null, 2)}`;
   assert.equal(detectSource(big), "opencode");
   assert.equal(parseTrace(big).steps.length, 9);
+});
+
+test("an OpenCode export with terminal colours, a byte-order mark and output after it is still read", () => {
+  const messy = `\uFEFF\x1b[0mExporting session: ses_1\x1b[0m\n${opencode}\n\x1b[32mdone\x1b[0m\n$ `;
+  assert.equal(detectSource(messy), "opencode");
+  assert.equal(parseTrace(messy).steps.length, 9);
+});
+
+test("a trace stored with 0 steps by an older parser is read again; one with steps, or already read by this parser, isn't", () => {
+  assert.equal(needsReread({ step_count: 0, parser: null }), true, "stored before parsers were versioned");
+  assert.equal(needsReread({ step_count: 0, parser: PARSER_VERSION - 1 }), true);
+  assert.equal(needsReread({ step_count: 0, parser: PARSER_VERSION }), false, "this parser already tried");
+  assert.equal(needsReread({ step_count: 12, parser: null }), false, "it has steps");
+  assert.equal(needsReread({ step_count: 0, parser: null, removed_at: 1 }), false, "its log is gone");
+  assert.equal(needsReread({ step_count: 0, parser: null, superseded_by: 9 }), false, "a newer version replaced it");
+  // Read again as what it was stored as, then as whatever it looks like now.
+  assert.equal(rereadLog(opencode, "opencode", true)?.steps.length, 9);
+  assert.equal(rereadLog(claudeCode, "text", true)?.source, "claude-code", "a log stored as text that is really a transcript");
+  assert.equal(rereadLog("Did the work, tests pass.", "text", true), null, "a summary an agent wrote has no steps to find");
 });
 
 test("Mergery's step lines: any harness can write them, and thoughts can be dropped", () => {

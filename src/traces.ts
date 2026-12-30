@@ -19,6 +19,12 @@ import type { Env } from "./env";
 
 export const MAX_TRACE_BYTES = 25 * 1024 * 1024;
 
+/**
+ * Which reading of logs a trace's steps came from. Raise it when a parser learns to read something it
+ * couldn't, and traces stored with 0 steps by an older one are read again from their log (rereadTrace).
+ */
+export const PARSER_VERSION = 2;
+
 export type TraceSource = "claude-code" | "codex" | "opencode" | "otel" | "steps" | "text";
 export const TRACE_SOURCES: TraceSource[] = ["claude-code", "codex", "opencode", "otel", "steps", "text"];
 
@@ -235,12 +241,19 @@ export function detectSource(text: string): TraceSource {
   return "text";
 }
 
-/** The whole text as one JSON value, allowing a line of prose before it (a CLI's "Exporting session…"). */
+/**
+ * The whole text as one JSON value, allowing a line of prose before it (a CLI's "Exporting session…"),
+ * output after it (a shell prompt, a "done" line when stderr went to the same file), a byte-order
+ * mark and terminal colour codes.
+ */
 function jsonDoc(text: string): any {
-  try { return JSON.parse(text); } catch { /* maybe a preamble */ }
-  const at = text.search(/^\s*[{[]/m);
-  if (at <= 0) return undefined;
-  try { return JSON.parse(text.slice(at)); } catch { return undefined; }
+  try { return JSON.parse(text); } catch { /* maybe a preamble, or something after it */ }
+  const clean = text.replace(/^\uFEFF/, "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const at = Math.max(0, clean.search(/^\s*[{[]/m));
+  const close = clean[clean.slice(at).search(/[{[]/) + at] === "[" ? "]" : "}";
+  const end = clean.lastIndexOf(close);
+  if (end <= at) return undefined;
+  try { return JSON.parse(clean.slice(at, end + 1)); } catch { return undefined; }
 }
 
 /** A line OpenCode writes: a {info, parts} message, a `run --format json` event, or a stored message or part. */
@@ -604,6 +617,25 @@ export function parseTrace(text: string, source: TraceSource = detectSource(text
   if (source === "otel") return parseOtel(text, keepThoughts);
   if (source === "steps") return parseSteps(text, keepThoughts);
   return parseText(text);
+}
+
+/** Whether a stored trace has 0 steps from a parser older than this one, so its log is worth reading again. */
+export function needsReread(r: { step_count?: number | null; parser?: number | null; removed_at?: unknown; superseded_by?: unknown } | undefined): boolean {
+  return !!r && !r.removed_at && !r.superseded_by && !((r.step_count ?? 0) > 0) && (r.parser ?? 0) < PARSER_VERSION;
+}
+
+/**
+ * Read a stored log again: as the format it was stored as, and if that finds nothing, as whatever it looks like
+ * now (an upload that said "text", or a format detection learned since). Null when there are still no steps.
+ */
+export function rereadLog(text: string, source: string, keepThoughts: boolean): ParsedTrace | null {
+  const as = TRACE_SOURCES.includes(source as TraceSource) ? source as TraceSource : detectSource(text);
+  let parsed = parseTrace(text, as, keepThoughts);
+  if (!parsed.steps.length) {
+    const detected = detectSource(text);
+    if (detected !== as) parsed = parseTrace(text, detected, keepThoughts);
+  }
+  return parsed.steps.length ? parsed : null;
 }
 
 /**

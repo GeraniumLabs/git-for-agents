@@ -372,6 +372,8 @@ export class ProjectCoordinator extends DurableObject<Env> {
       // A link to the whole agent session behind a change or trace (a hosted run, a CI job), from any agent.
       "ALTER TABLE changes ADD COLUMN session_url TEXT",
       "ALTER TABLE traces ADD COLUMN session_url TEXT",
+      // Which parser read a trace's steps (PARSER_VERSION), so 0-step traces stored by an older one are read again.
+      "ALTER TABLE traces ADD COLUMN parser INTEGER",
       // Repair changes a late review flipped to "changes requested" after they landed or closed.
       "UPDATE changes SET status = 'merged' WHERE status = 'changes_requested' AND merged_commit IS NOT NULL",
       "UPDATE changes SET status = 'closed' WHERE status = 'changes_requested' AND EXISTS (SELECT 1 FROM events e WHERE e.type = 'change.closed' AND e.change_id = changes.id)",
