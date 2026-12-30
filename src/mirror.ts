@@ -29,6 +29,12 @@ export interface MirrorRun {
   forced?: boolean;
   /** The copy has commits Mergery doesn't, so nothing was pushed. */
   diverged?: boolean;
+  /**
+   * The host turned the push away for a reason trying again won't fix: the token was refused (expired, revoked, no
+   * access), the repository is gone, or the branch is protected. Keeping up stops until someone saves a new token or
+   * repository, or presses Push now.
+   */
+  refused?: boolean;
   error?: string;
   /** Who asked; null for the mirror keeping up by itself. */
   by: string | null;
@@ -82,6 +88,20 @@ export function plausibleToken(raw: unknown): string {
 }
 
 /** A plain reason a push failed, from what git said. */
+/**
+ * Whether a failed push was turned away for good (see MirrorRun.refused), not cut off: the same patterns pushError
+ * explains as "fix the token / create the repository / unprotect the branch".
+ */
+export function pushRefused(e: any): boolean {
+  const msg = String(e?.message ?? e);
+  return /\b(401|403|404)\b|auth|permission|denied|not found|protected branch|GH006|pre-receive hook declined/i.test(msg);
+}
+
+/** Whether the mirror stopped keeping up and waits for a person: the copy diverged, or the host refused the push. */
+export function mirrorStopped(c: MirrorConfig | null, last: MirrorRun | null): boolean {
+  return !!c && !!last && !last.ok && last.url === c.url && !!(last.diverged || last.refused);
+}
+
 export function pushError(url: string, e: any): string {
   const msg = String(e?.message ?? e);
   const name = mirrorName(url);

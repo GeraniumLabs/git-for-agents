@@ -5,7 +5,7 @@
 import { newBreaker, nextAlarm } from "./alarmbreaker";
 import { DurableObject } from "cloudflare:workers";
 import { type GitRepo, MERGE_HISTORY, WS_DEPTH, Workspace, diffFlat, pushTags, unifiedDiff, type FileChange } from "./gitops";
-import { mirrorName, type MirrorConfig, type MirrorRun } from "./mirror";
+import { mirrorName, mirrorStopped, type MirrorConfig, type MirrorRun } from "./mirror";
 import { anyOverlap, matches, normalizePattern } from "./paths";
 import { MERGE_LOCK_MS, MERGE_PASS_MS, isMergeLockActive } from "./mergelock";
 import { makeStore, type RepoStore } from "./store";
@@ -5409,8 +5409,11 @@ export class ProjectCoordinator extends DurableObject<Env> {
     }
     // A mirror that stopped keeping up: main moved on and the copy on GitHub didn't.
     const mirror = this.mirrorConfig, mirrored = this.mirrorLast;
-    if (mirror?.auto && mirrored && !mirrored.ok && mirrored.url === mirror.url && mirrored.commit && mirrored.commit === this.meta("main_head")) {
-      items.push({ kind: "stuck", reason: `main isn't reaching ${mirrorName(mirror.url)}`, detail: mirrored.error ?? "the last push failed", since: mirrored.at, action: "settings", settings: "general", forYou: true, owners: true, todo: "Check the copy's token and branch in Settings › General." });
+    // A refused or diverged copy stays listed after main moves on: nothing more is pushed until a person acts.
+    const mirrorWaits = mirrorStopped(mirror, mirrored);
+    if (mirror?.auto && mirrored && !mirrored.ok && mirrored.url === mirror.url && mirrored.commit && (mirrorWaits || mirrored.commit === this.meta("main_head"))) {
+      items.push({ kind: "stuck", reason: `main isn't reaching ${mirrorName(mirror.url)}`, detail: mirrored.error ?? "the last push failed", since: mirrored.at, action: "settings", settings: "general", forYou: true, owners: true,
+        todo: mirrored.refused ? "Paste a new token under Settings › General › Copy on GitHub. Mergery stopped pushing until then, and the next push brings everything that landed since." : "Check the copy's token and branch in Settings › General." });
     }
     // The queue finishes these itself: a pass may run up to MERGE_LOCK_MS (checks included), and reconcileMerging
     // settles a cut-off one MERGE_STALL_MS after that. Listed (and emailed) only once both have had their chance;

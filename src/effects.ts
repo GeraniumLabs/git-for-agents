@@ -26,7 +26,7 @@
 import type { Env } from "./env";
 import { scoreWithModel, type EvalInput } from "./analysis";
 import { DivergedError, MERGE_HISTORY, Workspace, type Remote } from "./gitops";
-import { pushError } from "./mirror";
+import { pushError, pushRefused } from "./mirror";
 import { contextBucket, type Jurisdiction } from "./residency";
 import { reviewChange, type ReviewInput, type ReviewModel } from "./reviewer";
 import { unseal } from "./secrets";
@@ -172,6 +172,9 @@ export async function runEffect(env: Env, project: string, jurisdiction: Jurisdi
       const run = await mirrorPush({ main: b.main, url: b.url, branch: b.branch, token });
       if (run.ok) return run;
       if (run.diverged) throw new Final(run.error ?? "diverged", run);
+      // A refused token (or a missing repository, a protected branch) stays refused: six tries in a row, then a fresh
+      // push every alarm, alternating "GitHub won't let this token push" with "gave up after 6 tries" (hosted-trust, Dec 28).
+      if (run.refused) throw new Final(run.error ?? "the push was turned away", run);
       throw new Retry(run.error ?? "the push failed", run);
     }
     case "review": {
@@ -212,7 +215,7 @@ export async function postWebhook(f: typeof fetch, url: string, body: string, he
 }
 
 /** What one push of main to the mirror did. */
-export interface MirrorPushRun { ok: boolean; commit: string | null; before: string | null; upToDate?: boolean; forced?: boolean; diverged?: boolean; error?: string }
+export interface MirrorPushRun { ok: boolean; commit: string | null; before: string | null; upToDate?: boolean; forced?: boolean; diverged?: boolean; refused?: boolean; error?: string }
 
 /**
  * Push main's head out to the mirror. Never throws. `commit` pins what to
@@ -220,15 +223,18 @@ export interface MirrorPushRun { ok: boolean; commit: string | null; before: str
  */
 export async function mirrorPush(o: { main: Remote; url: string; branch: string; token: string; force?: boolean; commit?: string | null; seed?: Workspace | null }): Promise<MirrorPushRun> {
   let commit = o.commit ?? null;
+  // Only the push's own failure can be the host refusing: a 403 or 404 reading Mergery's main is ours, and passes.
+  let pushing = false;
   try {
     const w = await Workspace.open(o.main, "main", o.seed ?? null, MERGE_HISTORY);
     commit ??= await w.head();
     if (!commit) return { ok: false, commit: null, before: null, error: "main has no commits yet" };
+    pushing = true;
     const r = await w.pushOut(o.url, o.token, commit, o.branch, !!o.force);
     return { ok: true, commit, before: r.before, upToDate: !r.pushed, forced: r.forced || undefined };
   } catch (e: any) {
     if (e instanceof DivergedError) return { ok: false, commit, before: e.theirs, diverged: true, error: "diverged" };
-    return { ok: false, commit, before: null, error: pushError(o.url, e) };
+    return { ok: false, commit, before: null, error: pushError(o.url, e), ...(pushing && pushRefused(e) ? { refused: true } : {}) };
   }
 }
 

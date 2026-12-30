@@ -12,7 +12,7 @@ import { HttpError } from "./shared";
 import { MIRROR_OUTSTANDING_MS, pending, queued, sendEffect } from "./effects";
 import type { EffectReport, MirrorPushRun } from "../effects";
 import { DivergedError, type TagObject, type TagUpdate, Workspace, pushTags, remoteTags, tagOid } from "../gitops";
-import { type MirrorConfig, type MirrorRun, mirrorBranch, mirrorName, mirrorUrl, plausibleToken, pushError } from "../mirror";
+import { type MirrorConfig, type MirrorRun, mirrorBranch, mirrorName, mirrorStopped, mirrorUrl, plausibleToken, pushError, pushRefused } from "../mirror";
 import { MAX_TAG_NOTES, draftNotes, validTagName } from "../releases";
 import { seal, sealer, unseal } from "../secrets";
 
@@ -61,6 +61,9 @@ export async function setMirror(co: Coord, actor: Agent, body: { url?: string; r
   const auto = body.auto !== undefined ? !!body.auto : prev?.auto ?? true;
   const config: MirrorConfig = { url, branch, auto, setBy: actor.id, setAt: Date.now() };
   co.setMeta("mirror", JSON.stringify(config));
+  // The token was just checked against the host: a refusal recorded before no longer holds, so keeping up resumes.
+  const last = co.mirrorLast;
+  if (last?.refused) co.setMeta("mirror_last", JSON.stringify({ ...last, refused: undefined }));
   co.emit("mirror.set", { actor: actor.id, data: { repo: mirrorName(url), branch, auto, newToken: !!token } });
   // Catch the copy up now, rather than at the next landing.
   if (auto) mirrorSoon(co);
@@ -100,14 +103,14 @@ export async function exportMain(co: Coord, actor: Agent, body: { url?: string; 
 /** The mirror keeping up: after a landing, push main if the mirror is on. Landings close together share one push. */
 export function mirrorSoon(co: Coord) {
   const c = co.mirrorConfig;
-  if (!c?.auto) return;
+  if (!c?.auto || mirrorStopped(c, co.mirrorLast)) return;
   if (queued(co)) return void queueMirror(co).catch((e) => console.error("mirror", e));
   if (co.mirrorQueued) return;
   co.mirrorQueued = true;
   const run = serialMirror(co, async () => {
     co.mirrorQueued = false;
     const now = co.mirrorConfig;
-    if (!now?.auto) return null;
+    if (!now?.auto || mirrorStopped(now, co.mirrorLast)) return null;
     const token = await mirrorToken(co);
     if (!token) return recordMirror(co, { url: now.url, branch: now.branch, commit: co.meta("main_head"), before: null, ok: false, error: "the saved token can't be read any more (the Worker secret that sealed it changed); save it again under Settings", by: null, at: Date.now() });
     return pushMain(co, now.url, now.branch, token, false, null);
@@ -125,7 +128,8 @@ export async function mirrorCatchUp(co: Coord): Promise<number | null> {
   const c = co.mirrorConfig;
   const head = co.meta("main_head");
   const last = co.mirrorLast;
-  if (!c?.auto || !head || last?.diverged || (last?.ok && last.commit === head)) { co.setMeta("mirror_catchup_tries", null); return null; }
+  // A diverged copy or a refused token waits for a person: trying on every alarm only repeats the failure.
+  if (!c?.auto || !head || mirrorStopped(c, last) || (last?.ok && last.commit === head)) { co.setMeta("mirror_catchup_tries", null); return null; }
   const tries = Number(co.meta("mirror_catchup_tries") ?? 0);
   const later = Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(tries, 5));
   if (queued(co)) {
@@ -162,7 +166,7 @@ export async function mirrorCatchUp(co: Coord): Promise<number | null> {
  */
 export async function queueMirror(co: Coord) {
   const c = co.mirrorConfig;
-  if (!c?.auto) return;
+  if (!c?.auto || mirrorStopped(c, co.mirrorLast)) return;
   if (pending(co, "mirror", "mirror", Date.now() - MIRROR_OUTSTANDING_MS)) { co.setMeta("mirror_again", "1"); return; }
   co.setMeta("mirror_again", null);
   const sealed = JSON.parse(co.meta("mirror_token") ?? "null");
@@ -177,11 +181,18 @@ export async function onMirrorRun(co: Coord, b: { url: string; branch: string; b
   const base = { url: b.url, branch: b.branch, by: b.by, at: Date.now() };
   if (run?.ok) recordMirror(co, { ...base, commit: run.commit, before: run.before, ok: true, upToDate: run.upToDate, forced: run.forced });
   else if (run?.diverged) recordMirror(co, { ...base, commit: run.commit, before: run.before, ok: false, diverged: true, error: divergedError(b.url, b.branch) });
-  else recordMirror(co, { ...base, commit: run?.commit ?? co.meta("main_head"), before: null, ok: false, error: run?.error ?? (r.ok ? "the push said nothing" : r.error) });
+  else if (run?.refused) recordMirror(co, { ...base, commit: run.commit ?? co.meta("main_head"), before: null, ok: false, refused: true, error: run.error });
+  else {
+    // The dead-letter report carries no push of its own, only "gave up after 6 tries": keep the last try's reason,
+    // which says what's wrong, rather than hiding it behind the count.
+    const prev = co.mirrorLast;
+    const error = run?.error ?? (!r.ok && r.dead && prev && !prev.ok && prev.url === b.url && prev.error ? prev.error : r.ok ? "the push said nothing" : r.error);
+    recordMirror(co, { ...base, commit: run?.commit ?? co.meta("main_head"), before: null, ok: false, error });
+  }
   if (!finished) return;
   if (run?.ok && b.url === co.mirrorConfig?.url && tagsPending(co, "mirror")) co.waitUntil(serialTags(co, () => syncTags(co, "mirror")).catch((e) => console.error("tags", e)));
   // Landed while this one was on its way: push again, for the newer head.
-  if (co.meta("mirror_again") && !run?.diverged) await queueMirror(co);
+  if (co.meta("mirror_again") && !run?.diverged && !run?.refused) await queueMirror(co);
 }
 
 function divergedError(url: string, branch: string) {
@@ -200,8 +211,10 @@ export async function pushMain(co: Coord, url: string, branch: string, token: st
   const commit = co.meta("main_head");
   const base = { url, branch, commit, by, at: Date.now() };
   if (!commit) return recordMirror(co, { ...base, before: null, ok: false, error: "main has no commits yet" });
+  let pushing = false;
   try {
     const w = await openRepo(co, await mainRemote(co, "read"), "mirror");
+    pushing = true;
     const r = await w.pushOut(url, token, commit, branch, force);
     const run = recordMirror(co, { ...base, before: r.before, ok: true, upToDate: !r.pushed, forced: r.forced || undefined, at: Date.now() });
     // The mirror's tags follow main: a tag made since, or one whose commit only just got there.
@@ -211,7 +224,7 @@ export async function pushMain(co: Coord, url: string, branch: string, token: st
     if (e instanceof DivergedError) {
       return recordMirror(co, { ...base, before: e.theirs, ok: false, diverged: true, at: Date.now(), error: divergedError(url, branch) });
     }
-    return recordMirror(co, { ...base, before: null, ok: false, error: pushError(url, e), at: Date.now() });
+    return recordMirror(co, { ...base, before: null, ok: false, error: pushError(url, e), ...(pushing && pushRefused(e) ? { refused: true } : {}), at: Date.now() });
   }
 }
 

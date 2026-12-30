@@ -16,7 +16,7 @@ function mirrorSection(mir, when) {
   const short = (oid) => (oid ? `<span class="mono">${esc(oid.slice(0, 7))}</span>` : "");
   const lastLine = !last ? "" : last.ok
     ? `<p class="meta">Last push ${ago(last.at)} ago${last.byName ? ` by ${esc(last.byName)}` : ""}: ${last.upToDate ? `${esc(last.repo)} already had main (${short(last.commit)})` : `main (${short(last.commit)}) to <span class="mono">${esc(last.repo)}</span> ${esc(last.branch)}${last.forced ? ", overwriting what was there" : ""}`}.${last.commit && last.commit !== mir.mainHead && m?.auto ? " Main has moved since; the next push follows shortly." : ""}</p>`
-    : `<p class="meta"><b>The last push${m && last.url === m.url ? "" : ` to ${esc(last.repo)}`} failed</b> ${ago(last.at)} ago: ${esc(last.error ?? "no reason given")}.</p>`;
+    : `<p class="meta"><b>The last push${m && last.url === m.url ? "" : ` to ${esc(last.repo)}`} failed</b> ${ago(last.at)} ago: ${esc(last.error ?? "no reason given")}.${last.refused && m && last.url === m.url ? " <b>Mergery stopped pushing</b> until a new token is saved below (or Push now works); the next push brings everything that landed since." : ""}</p>`;
   const tokenHelp = `<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Make a fine-grained token</a> with access to only that repository and <b>Contents: read and write</b>. Create the repository on GitHub first (<a href="https://github.com/new" target="_blank" rel="noopener">github.com/new</a>); empty is fine, and the first push brings main's whole history.`;
   return `<h2 data-sec="mirror">Copy on GitHub</h2>
     <p class="meta">${m
