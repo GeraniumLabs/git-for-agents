@@ -65,7 +65,7 @@ import { events, heartbeat, inbox, listChanges, listTasks, me, message, taskView
 import { createHook, emailPerson, emailView, hookRows, queueStandin, hooksSoon, revokeHook, setEmail, setEmailPrefs, testEmail, testHook, testStandin, work, workFeed } from "./coordinator/notify";
 import { adminUsage, assertChangeQuota, assertInScope, chargeChecks, holdOverBudget, limitsOf, limitsView, outOfScope, setAgentLimits } from "./coordinator/quotas";
 import { READ_CACHE_TABLE, ReadCache, readKey } from "./readcache";
-import { TOOL_HEADER, TOOL_USAGE_TABLE, ToolUsage, codeTool, toolName } from "./toolusage";
+import { ORIGIN_HEADER, TOOL_HEADER, TOOL_USAGE_TABLE, ToolUsage, codeTool, toolName } from "./toolusage";
 import { OverviewCoalescer } from "./overview";
 import type { EffectBody, EffectReport, TrustJob } from "./effects";
 import { EFFECTS_SCHEMA, effectsStatus, onReport, queued, sendEffect, sweepEffects, trustEntry } from "./coordinator/effects";
@@ -1224,6 +1224,12 @@ export class ProjectCoordinator extends DurableObject<Env> {
     const body = (m === "POST" || m === "PUT") && !rawUpload ? await req.json<any>().catch(() => ({})) : {};
     // Where links in webhooks point; the Durable Object only learns its origin from requests.
     if (url.hostname !== "do" && this.meta("project") && this.meta("origin") !== url.origin) this.setMeta("origin", url.origin);
+    // A project used only over MCP never sees an outside request: the MCP endpoint says where it was reached.
+    // Trusted only on the Worker's own calls (host "do"), and only as a first origin, never over one seen from outside.
+    else if (url.hostname === "do" && this.meta("project") && !this.meta("origin")) {
+      const told = req.headers.get(ORIGIN_HEADER);
+      if (told && /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(told)) this.setMeta("origin", told);
+    }
     // The public origin for links we hand back. Calls from the MCP endpoint and the Worker arrive as "https://do",
     // which is no address anyone can open, so they get the origin the project last saw from outside.
     const origin = url.hostname !== "do" ? url.origin : this.meta("origin") ?? "";
