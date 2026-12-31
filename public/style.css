@@ -652,6 +652,10 @@ a.tile-link:hover span { color: var(--accent); text-decoration: underline; }
 .pill.rules { color: var(--info); border: 1px solid currentColor; font-weight: 600; }
 table.dir.tasks td:first-child { min-width: 220px; }
 table.dir.tasks .mono { font-size: var(--fs-11_5); }
+/* Intent: the plain-English description first, the file list under it, quieter. */
+.intent-what { margin-bottom: 4px; }
+.intent-files { font-size: var(--fs-11_5); color: var(--muted); overflow-wrap: anywhere; margin-bottom: 6px; }
+table.dir.tasks .intent-files { margin-bottom: 0; }
 #detail:has(table.tasks) { width: min(1100px, 96vw); }
 .task-page { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr); gap: 14px; align-items: start; }
 .task-main, .task-side { display: flex; flex-direction: column; gap: 14px; min-width: 0; }

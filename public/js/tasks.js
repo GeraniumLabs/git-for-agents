@@ -41,7 +41,7 @@ export async function showTasks(stage = "", q = "") {
       <td>${priorityPill(t.priority)} <a data-task="${t.id}">#${t.id} ${esc(t.title)}</a> ${t.kind === "deliverable" ? `<span class="pill lvl" title="Non-code work: an agent hands it in and a person approves it">Deliverable</span> ` : ""}${difficultyPill(t.difficulty)}${t.attempts ? ` <span class="meta">· contest of ${t.attempts}</span>` : ""}</td>
       <td>${taskStatus(t.status)}</td>
       <td>${t.assignee ? who(t.assignee) : `<span class="meta">nobody</span>`}</td>
-      <td>${t.intent ? `<span class="mono">${t.intent.paths.map(esc).join(", ")}</span>${t.intent.description ? ` <span class="meta">${esc(t.intent.description)}</span>` : ""}` : `<span class="meta">none declared</span>`}</td>
+      <td class="intent-cell">${t.intent ? `${t.intent.description ? `<div class="intent-what">${esc(t.intent.description)}</div>` : ""}<div class="mono intent-files">${t.intent.paths.map(esc).join(", ")}</div>` : `<span class="meta">none declared</span>`}</td>
       <td>${t.change ? `<a data-change="${t.change.id}">#${t.change.id}</a> ${taskStatus(t.change.status)}` : `<span class="meta">none yet</span>`}</td></tr>`).join("")
       || `<tr><td colspan="5" class="empty">No tasks here.</td></tr>`}</tbody></table>
     ${rows.length === 200 ? `<p class="meta">Showing the newest 200. Filter or search to find older ones.</p>` : ""}`;
