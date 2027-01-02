@@ -947,6 +947,16 @@ pre.out { max-height: 220px; overflow: auto; font-size: var(--fs-11_5); white-sp
 .md .md-table th { font-weight: 600; background: var(--code-bg, rgba(127,127,127,.08)); }
 .md blockquote { margin: 4px 0; padding-left: 10px; border-left: 3px solid var(--line, rgba(127,127,127,.4)); color: var(--muted, inherit); }
 .md a { color: var(--info); text-decoration: underline; }
+.code-md { padding: 18px 22px; background: var(--panel); line-height: 1.6; overflow-wrap: anywhere; }
+.code-md > p:first-of-type { display: block; }
+.code-md p { margin: 10px 0; }
+.code-md h1, .code-md h2, .code-md h3, .code-md h4 { margin: 18px 0 8px; line-height: 1.3; }
+.code-md h1:first-child, .code-md h2:first-child, .code-md h3:first-child { margin-top: 0; }
+.code-md ul, .code-md ol { margin: 8px 0; padding-left: 1.5em; }
+.code-md li { margin: 3px 0; }
+.code-md pre.md-code { margin: 12px 0; padding: 12px 14px; }
+.code-md .md-table { margin: 12px 0; }
+.rv-md { border-top: 1px solid var(--line); }
 .clone-cmd { margin: 6px 0 10px; }
 .clone-cmd pre { margin: 4px 0; }
 

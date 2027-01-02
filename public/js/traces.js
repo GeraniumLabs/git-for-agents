@@ -164,8 +164,17 @@ export async function showSkills() {
       if (!res?.ok) { box.innerHTML = `<p class="empty">${esc(data.error ?? (S.user ? "Couldn't load the text." : "Sign in to read the text."))}</p>`; return; }
       box.dataset.loaded = "1";
       // Front matter reads better as the code it is than as a paragraph of "key: value".
-      const fm = /^---\n[\s\S]*?\n---\n?/.exec(data.text ?? "");
-      box.innerHTML = `${fm ? `<pre class="md-code">${esc(fm[0].trim())}</pre>` : ""}<div class="md">${md((data.text ?? "").slice(fm ? fm[0].length : 0))}</div>${e.files?.length ? `<p class="meta">Other files: ${e.files.map((f) => `<span class="mono">${esc(f)}</span>`).join(", ")}</p>` : ""}`;
+      const raw = data.text ?? "";
+      const fm = /^---\n[\s\S]*?\n---\n?/.exec(raw);
+      box.innerHTML = `<div class="row" style="margin-bottom:6px"><span class="grow"></span><span class="seg" role="tablist" aria-label="View"><button role="tab" data-sk-mode="source" aria-selected="false">Source</button><button role="tab" data-sk-mode="markdown" class="on" aria-selected="true">Markdown</button></span></div>
+        <div data-sk-pane="markdown">${fm ? `<pre class="md-code">${esc(fm[0].trim())}</pre>` : ""}<div class="md">${md(raw.slice(fm ? fm[0].length : 0))}</div></div>
+        <pre class="md-code" data-sk-pane="source" hidden>${esc(raw)}</pre>
+        ${e.files?.length ? `<p class="meta">Other files: ${e.files.map((f) => `<span class="mono">${esc(f)}</span>`).join(", ")}</p>` : ""}`;
+      for (const btn of box.querySelectorAll("[data-sk-mode]")) btn.onclick = () => {
+        const m = btn.dataset.skMode;
+        for (const x of box.querySelectorAll("[data-sk-mode]")) { const on = x.dataset.skMode === m; x.classList.toggle("on", on); x.setAttribute("aria-selected", String(on)); }
+        for (const p of box.querySelectorAll("[data-sk-pane]")) p.hidden = p.dataset.skPane !== m;
+      };
       track("skill_open", { kind: e.kind });
     });
   }

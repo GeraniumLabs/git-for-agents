@@ -1,4 +1,4 @@
-import { $, S, act, ago, api, codeHref, color, encPath, esc, isOwner, keyQuery, loadingHtml, md, plural, slugParam, store, toast, track } from "./core.js";
+import { $, S, act, ago, api, codeHref, color, encPath, esc, isMarkdownPath, isOwner, keyQuery, loadingHtml, md, plural, slugParam, store, toast, track } from "./core.js";
 import { wire } from "./dashboard.js";
 import { route } from "./pages.js";
 
@@ -164,7 +164,15 @@ async function codeFolder(dir) {
   let rd = "";
   if (readme) {
     const f = await api(`/files?${S.code.q}&path=${encodeURIComponent(pre + readme)}`);
-    if (!f.error) rd = `<div class="code-file"><div class="code-fhead"><a class="mono" href="${codeHref(S.code.target, `file/${encPath(pre + readme)}`)}">${esc(readme)}</a></div><pre class="code-readme">${esc(f.content)}</pre></div>`;
+    if (!f.error) {
+      const isMd = isMarkdownPath(readme);
+      const mode = isMd ? (store.get("loom-md-view") === "source" ? "source" : "markdown") : "source";
+      rd = `<div class="code-file" data-md-wrap>
+        <div class="code-fhead"><a class="mono" href="${codeHref(S.code.target, `file/${encPath(pre + readme)}`)}">${esc(readme)}</a><span class="grow"></span>${isMd ? `<span class="seg" role="tablist" aria-label="View"><button role="tab" data-md-mode="source" class="${mode === "source" ? "on" : ""}" aria-selected="${mode === "source"}">Source</button><button role="tab" data-md-mode="markdown" class="${mode === "markdown" ? "on" : ""}" aria-selected="${mode === "markdown"}">Markdown</button></span>` : ""}</div>
+        ${isMd ? `<div class="md code-md" data-md-pane="markdown"${mode === "markdown" ? "" : " hidden"}>${md(f.content)}</div>` : ""}
+        <pre class="code-readme" data-md-pane="source"${isMd && mode === "markdown" ? " hidden" : ""}>${esc(f.content)}</pre>
+      </div>`;
+    }
   }
   return `${crumbs(dir, false)}
     ${rows ? `<table class="code-list"><tbody>${rows}</tbody></table>` : `<p class="empty">${S.code.files.length ? "This folder is empty." : "No files yet. Agents add them with write_files or a git push."}</p>`}
@@ -191,19 +199,23 @@ function blameGutter(b, path) {
   return { html, cls };
 }
 
-async function codeFile(path) {
+async function codeFile(path, line = 0) {
   // Blame reads main's history, so it's offered on main only, and stays on from file to file once turned on.
   const onMain = !S.code.target.change && !S.code.target.workspace;
+  const isMd = isMarkdownPath(path);
+  const mode = isMd ? (line > 0 ? "source" : store.get("loom-md-view") === "source" ? "source" : "markdown") : "source";
   const blaming = onMain && store.get("loom-blame") === "1";
   const [f, , b] = await Promise.all([api(`/files?${S.code.q}&path=${encodeURIComponent(path)}`), HL, blaming ? api(`/blame?path=${encodeURIComponent(path)}`) : null]);
   if (f.error) return `${crumbs(path, true)}<p class="empty">${esc(f.error)}</p>`;
   const lines = f.content.replace(/\n$/, "").split("\n").length;
   S.code.content = f.content;
   const blame = b && !b.error ? b : null;
+  const canMd = isMd && !f.content.includes("\u0000");
   return `${crumbs(path, true)}
-    <div class="code-file">
-      <div class="code-fhead"><span class="meta">${plural(lines, ["line", "lines"])} · ${(new Blob([f.content]).size / 1024).toFixed(1)} KB${b?.error ? ` · ${esc(b.error)}` : blame && !blame.complete ? " · blame reaches back only so far: the oldest lines may be older" : ""}</span><span class="grow"></span>${onMain ? `<button class="ghost mini${blaming ? " on" : ""}" id="code-blame" aria-pressed="${blaming}" title="Why is each line here? Shows the change that last touched it, and opens the intent behind it">${blaming ? "Hide why" : "Why is this here?"}</button>` : ""}<button class="ghost mini" id="code-copy" title="Copy the file's contents">Copy</button></div>
-      ${srcHtml(f.content, path, blame)}
+    <div class="code-file" data-md-wrap>
+      <div class="code-fhead"><span class="meta">${plural(lines, ["line", "lines"])} · ${(new Blob([f.content]).size / 1024).toFixed(1)} KB${b?.error ? ` · ${esc(b.error)}` : blame && !blame.complete ? " · blame reaches back only so far: the oldest lines may be older" : ""}</span><span class="grow"></span>${canMd ? `<span class="seg" role="tablist" aria-label="View"><button role="tab" data-md-mode="source" class="${mode === "source" ? "on" : ""}" aria-selected="${mode === "source"}">Source</button><button role="tab" data-md-mode="markdown" class="${mode === "markdown" ? "on" : ""}" aria-selected="${mode === "markdown"}">Markdown</button></span>` : ""}${onMain ? `<button class="ghost mini${blaming ? " on" : ""}" id="code-blame" aria-pressed="${blaming}"${canMd && mode === "markdown" ? " hidden" : ""} title="Why is each line here? Shows the change that last touched it, and opens the intent behind it">${blaming ? "Hide why" : "Why is this here?"}</button>` : ""}<button class="ghost mini" id="code-copy" title="Copy the file's contents">Copy</button></div>
+      ${canMd ? `<div class="md code-md" data-md-pane="markdown"${mode === "markdown" ? "" : " hidden"}>${md(f.content)}</div>` : ""}
+      <div data-md-pane="source"${canMd && mode === "markdown" ? " hidden" : ""}>${srcHtml(f.content, path, blame)}</div>
     </div>`;
 }
 
@@ -281,12 +293,22 @@ export async function loadCode(target, view, path, line = 0) {
   if (view === "releases") { if (load === codeLoads) await drawReleases(main); return; }
   const html = view === "history"
     ? historyHtml(await api(`/commits?${q}`), !target.change && !target.workspace, target.change && /landed/.test(S.code.label))
-    : view === "file" ? await codeFile(path) : await codeFolder(path);
+    : view === "file" ? await codeFile(path, line) : await codeFolder(path);
   if (load !== codeLoads || !main.isConnected) return;
   main.innerHTML = html;
   wire(main);
   if ($("#code-copy")) $("#code-copy").onclick = () => navigator.clipboard?.writeText(S.code.content).then(() => toast("Copied"));
   if ($("#code-blame")) $("#code-blame").onclick = () => { store.set("loom-blame", store.get("loom-blame") === "1" ? null : "1"); loadCode(target, view, path, line); };
+  for (const wrap of main.querySelectorAll("[data-md-wrap]")) {
+    for (const btn of wrap.querySelectorAll("[data-md-mode]")) btn.onclick = () => {
+      const m = btn.dataset.mdMode;
+      store.set("loom-md-view", m);
+      for (const b of wrap.querySelectorAll("[data-md-mode]")) { const on = b.dataset.mdMode === m; b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on)); }
+      for (const p of wrap.querySelectorAll("[data-md-pane]")) p.hidden = p.dataset.mdPane !== m;
+      const blameBtn = wrap.querySelector("#code-blame");
+      if (blameBtn) blameBtn.hidden = m === "markdown";
+    };
+  }
   for (const a of main.querySelectorAll("[data-why]")) a.onclick = () => { S.blameFocus = { change: Number(a.dataset.why), path: a.dataset.whyPath }; };
   // A line number: mark the line, put its link in the address bar and on the clipboard, without reloading the file.
   main.onclick = (e) => {

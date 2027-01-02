@@ -195,6 +195,8 @@ function tableCells(row) {
  * code, headings, bold, italics, links, lists, quotes, pipe tables and paragraphs. The text
  * is escaped first and only these tags are added back, so no HTML gets through.
  */
+export const isMarkdownPath = (p) => /\.(md|markdown|mdown|mkd|mdx)$/i.test(String(p ?? ""));
+
 export function md(text) {
   const blocks = [];
   let src = String(text ?? "").replace(/\r/g, "");

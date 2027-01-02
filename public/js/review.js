@@ -1,4 +1,4 @@
-import { $, S, act, ago, api, canReadTraces, changeShapeHtml, descriptionHtml, esc, isHuman, keyQuery, md, name, plural, slugParam, store, toast, track, who } from "./core.js";
+import { $, S, act, ago, api, canReadTraces, changeShapeHtml, descriptionHtml, esc, isHuman, isMarkdownPath, keyQuery, md, name, plural, slugParam, store, toast, track, who } from "./core.js";
 import { attachmentsHtml, personAskHtml, requestState, wire, wireAttachments } from "./dashboard.js";
 import { setTitle } from "./pages.js";
 import { actId, actsForFile, fileIntentHtml, intentHtml, showTraces, stepLabel, traceFetch } from "./traces.js";
@@ -245,10 +245,11 @@ function fileBlock(f, i, b, threads, canReview) {
     <div class="rv-fhead"><b class="mono">${esc(f.path)}</b>${f.added ? ` <span class="pill merged">new</span>` : f.deleted ? ` <span class="pill conflict">deleted</span>` : ""}
       ${(b?.flags ?? []).map((x) => `<span class="flag ${x.kind}">${esc(x.text)}</span>`).join("")}
       <span class="grow"></span><span class="add">+${f.plus}</span> <span class="del">−${f.minus}</span>
-      ${f.deleted ? "" : `<button class="ghost mini" data-open="${esc(f.path)}" title="The whole file as this change leaves it">View file</button>`}</div>
+      ${f.deleted ? "" : `${isMarkdownPath(f.path) ? `<button class="ghost mini" data-md-preview="${esc(f.path)}" title="Toggle rendered Markdown preview for this file">Markdown</button>` : ""}<button class="ghost mini" data-open="${esc(f.path)}" title="The whole file as this change leaves it">View file</button>`}</div>
     ${S.review.intent ? fileIntentHtml(f.path) : ""}
     ${elsewhere.length ? `<div class="rv-orphans">${elsewhere.map((t) => threadHtml(t, true)).join("")}</div>` : ""}
     <div class="diffview rv-dv ${S.review.view}">${body}</div>
+    ${!f.deleted && isMarkdownPath(f.path) ? `<div class="md code-md rv-md" hidden></div>` : ""}
   </div>`;
 }
 
@@ -423,9 +424,37 @@ function wireReview(canReview) {
     toast("Handed back; an agent will be asked");
     loadReview(c.id);
   };
+  for (const b of root.querySelectorAll("[data-md-preview]")) b.onclick = async () => {
+    const card = b.closest(".rv-file");
+    const dv = card?.querySelector(".rv-dv");
+    const pv = card?.querySelector(".rv-md");
+    if (!dv || !pv) return;
+    const showingMd = !pv.hidden;
+    if (showingMd) { pv.hidden = true; dv.hidden = false; b.textContent = "Markdown"; b.classList.remove("on"); return; }
+    if (!pv.dataset.loaded) {
+      pv.innerHTML = `<p class="meta">Loading…</p>`;
+      pv.hidden = false;
+      const f = await api(`/files?change=${c.id}&path=${encodeURIComponent(b.dataset.mdPreview)}`);
+      pv.innerHTML = f.error ? `<p class="empty">${esc(f.error)}</p>` : md(f.content);
+      pv.dataset.loaded = "1";
+    }
+    dv.hidden = true; pv.hidden = false; b.textContent = "Diff"; b.classList.add("on");
+  };
   for (const b of root.querySelectorAll("[data-open]")) b.onclick = async () => {
-    const f = await api(`/files?change=${c.id}&path=${encodeURIComponent(b.dataset.open)}`);
-    $("#detail-body").innerHTML = `<h3 class="mono">${esc(b.dataset.open)} <small class="meta">as change #${c.id} leaves it</small></h3><pre class="diff file-full">${f.error ? esc(f.error) : codeLines(f.content, b.dataset.open).map((l, i) => `<span class="ln">${i + 1}</span>${l}`).join("\n")}</pre>`;
+    const path = b.dataset.open;
+    const f = await api(`/files?change=${c.id}&path=${encodeURIComponent(path)}`);
+    const canMd = !f.error && isMarkdownPath(path);
+    const body = $("#detail-body");
+    body.innerHTML = `<div class="row" style="margin-bottom:8px"><h3 class="mono grow" style="margin:0">${esc(path)} <small class="meta">as change #${c.id} leaves it</small></h3>${canMd ? `<span class="seg" role="tablist" aria-label="View"><button role="tab" data-modal-md="source" class="on" aria-selected="true">Source</button><button role="tab" data-modal-md="markdown" aria-selected="false">Markdown</button></span>` : ""}</div>
+      ${canMd ? `<div class="md code-md" data-modal-pane="markdown" hidden>${md(f.content)}</div>` : ""}
+      <pre class="diff file-full" data-modal-pane="source">${f.error ? esc(f.error) : codeLines(f.content, path).map((l, i) => `<span class="ln">${i + 1}</span>${l}`).join("\n")}</pre>`;
+    if (canMd) {
+      for (const btn of body.querySelectorAll("[data-modal-md]")) btn.onclick = () => {
+        const m = btn.dataset.modalMd;
+        for (const x of body.querySelectorAll("[data-modal-md]")) { const on = x.dataset.modalMd === m; x.classList.toggle("on", on); x.setAttribute("aria-selected", String(on)); }
+        for (const p of body.querySelectorAll("[data-modal-pane]")) p.hidden = p.dataset.modalPane !== m;
+      };
+    }
     $("#detail").showModal();
   };
   for (const b of root.querySelectorAll("[data-ask]")) b.onclick = async () => { await act("POST", `/changes/${c.id}/reviewers`, { reviewers: [b.dataset.ask] }); loadReview(c.id); };
